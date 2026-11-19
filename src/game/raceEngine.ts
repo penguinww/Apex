@@ -1,0 +1,2216 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { F1AudioEngine } from './audio';
+import {
+  CAR_SERIES_SPECS,
+  applyLiveryToCarRig,
+  buildFallbackCarRig,
+  buildRealCarRig,
+  preloadF1CarModel,
+  updateCarRigAnimation,
+  type CarRig,
+  type CarSeries,
+} from './carFactory';
+import { DEFAULT_LIVERY, SHOWCASE_LIVERIES } from './liveries';
+import {
+  SERIES_PHYSICS,
+  applyLapTireWear,
+  createInitialCarState,
+  getTireHealthStatus,
+  stepCarPhysics,
+  type CarPhysicsState,
+  type ControlInputs,
+  type TireCompound,
+  type TireHealthStatus,
+} from './physics';
+import {
+  createRaceParticleSystem,
+  type RaceParticleSystem,
+} from './particles';
+import {
+  createRaceSession,
+  stepRaceSession,
+  type RacePhase,
+  type RaceSessionState,
+  type RemoteStandingInput,
+  type StandingEntry,
+} from './raceRules';
+import type { RemoteTelemetryUpdate } from './multiplayerClient';
+import type { PlayerTelemetryPacket, RoomPlayer } from '../multiplayer/types';
+import {
+  createRivalGrid,
+  getGridSlotSpec,
+  resolveCarCollisions,
+  stepRivals,
+  type AiDifficulty,
+  type CarCollisionEvent,
+  type RivalState,
+} from './rivals';
+import { buildTrackScenery, type SceneryRig } from './scenery';
+import {
+  createSkyDome,
+  createSpeedShaderOverlay,
+  type LightingPreset,
+} from './shaders';
+import { createProceduralTextures } from './textures';
+import {
+  TRACK,
+  fetchTrackData,
+  getTrackBounds,
+  sampleAt,
+  wrapU,
+  type TrackBounds,
+  type TrackData,
+} from './track';
+import {
+  DEFAULT_TRACK_SLUG,
+  getKitLabel,
+  getTrackCatalogEntry,
+  type TrackCatalogEntry,
+  type TrackKit,
+} from './tracksCatalog';
+
+export type CameraMode = 'chase' | 'tcam';
+
+export interface MiniCarDot {
+  u: number;
+  x: number;
+  y: number;
+  isPlayer: boolean;
+  isHuman?: boolean;
+  color: string;
+}
+
+export interface MinimapGeometry {
+  bounds: TrackBounds;
+  points: string;
+  startX: number;
+  startY: number;
+}
+
+export function projectPointToMinimap(
+  x: number,
+  z: number,
+  bounds: TrackBounds
+): { x: number; y: number } {
+  const span = Math.max(1, bounds.span);
+  const mx = 50 + ((x - bounds.centerX) / span) * 76;
+  const my = 50 + ((z - bounds.centerZ) / span) * 76;
+  return {
+    x: Math.round(mx * 10) / 10,
+    y: Math.round(my * 10) / 10,
+  };
+}
+
+export function buildMinimapGeometry(track: TrackData): MinimapGeometry {
+  const bounds = getTrackBounds(track);
+  const pts: string[] = [];
+  const step = Math.max(1, Math.floor(track.samples.length / 140));
+  for (let i = 0; i < track.samples.length; i += step) {
+    const s = track.samples[i];
+    const p = projectPointToMinimap(s.x, s.z, bounds);
+    pts.push(`${p.x},${p.y}`);
+  }
+  const s0 = sampleAt(track.startLineU ?? 0, track);
+  const startPt = projectPointToMinimap(s0.x, s0.z, bounds);
+  return {
+    bounds,
+    points: pts.join(' '),
+    startX: startPt.x,
+    startY: startPt.y,
+  };
+}
+
+export interface RaceHudSnapshot {
+  phase: RacePhase;
+  trackSlug: string;
+  round: number;
+  grandPrix: string;
+  circuitName: string;
+  city: string;
+  country: string;
+  lengthKm: number;
+  catalogLaps: number;
+  selectedLaps: number;
+  kit: TrackKit;
+  kitLabel: string;
+  series: CarSeries;
+  liveryId: string;
+  lighting: LightingPreset;
+  cameraMode: CameraMode;
+  muted: boolean;
+  modelLoaded: boolean;
+  loadingTrack: boolean;
+  aiDifficulty: AiDifficulty;
+
+  // Live race telemetry & tire wear status
+  speedKmh: number;
+  gear: number;
+  rpmNorm: number;
+  ersBattery: number;
+  ersActive: boolean;
+  inDrsZone: boolean;
+  drsActive: boolean;
+  slipstreamActive: boolean;
+  tireTemp: number;
+  tireCompound: TireCompound;
+  tireHealth: number;
+  tireStatus: TireHealthStatus;
+  damage: number;
+  frontWingDamage: number;
+  retired: boolean;
+  surface: string;
+  cornerName: string;
+
+  // Race progress & timing
+  position: number;
+  totalCars: number;
+  currentLap: number;
+  totalLaps: number;
+  raceTimeSec: number;
+  currentLapTimeSec: number;
+  bestLapTimeSec: number | null;
+  lastLapTimeSec: number | null;
+  redLights: number;
+  lightsOut: boolean;
+  lightsBannerTimer: number;
+  launchNotice: string;
+  lapNotice: string;
+  standings: StandingEntry[];
+  miniDots: MiniCarDot[];
+  mapTrackPoints: string;
+  mapStartX: number;
+  mapStartY: number;
+  battledRivalIds: string[];
+
+  // Debug / test inspection fields
+  playerX: number;
+  playerZ: number;
+  playerHeading: number;
+  playerLapProgress: number;
+  activeSparks?: number;
+  totalCollisionSparks?: number;
+  loadedAudioSamples?: number;
+  totalAudioSamples?: number;
+  multiplayerActive?: boolean;
+  remoteHumanCount?: number;
+}
+
+interface RemoteHumanEntity {
+  id: string;
+  name: string;
+  liveryId: string;
+  teamName: string;
+  swatchHex: string;
+  gridSlot: number;
+  rig: CarRig;
+  badgeSprite: THREE.Sprite;
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  targetHeading: number;
+  vx: number;
+  vz: number;
+  speedMs: number;
+  steerAngle: number;
+  drsActive: boolean;
+  brakeGlow: number;
+  u: number;
+  lapProgress: number;
+  finishTimeSec: number | null;
+  retired: boolean;
+  frontWingDamage: number;
+  detachedWheels: [boolean, boolean, boolean, boolean];
+  lastPacketAt: number;
+}
+
+function createDriverBadgeSprite(driverName: string, swatchHex: string): THREE.Sprite {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 256, 64);
+    ctx.fillStyle = 'rgba(9, 13, 20, 0.86)';
+    ctx.beginPath();
+    ctx.roundRect(10, 10, 236, 44, 10);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.9)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Team color bar
+    ctx.fillStyle = swatchHex || '#22d3ee';
+    ctx.fillRect(20, 19, 10, 26);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 24px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(driverName.slice(0, 12), 40, 33);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.position.set(0, 2.05, 0);
+  sprite.scale.set(2.9, 0.72, 1);
+  return sprite;
+}
+
+function shortestAngleDelta(from: number, to: number): number {
+  let d = (to - from) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export class ApexRaceEngine {
+  private container: HTMLElement;
+  private onSnapshot: (snap: RaceHudSnapshot) => void;
+  private onContextLost: (lost: boolean) => void;
+
+  public readonly isSoftwareGl: boolean;
+  public readonly renderer: THREE.WebGLRenderer;
+  public readonly scene: THREE.Scene;
+  public readonly camera: THREE.PerspectiveCamera;
+  public readonly audio: F1AudioEngine;
+
+  private hemiLight: THREE.HemisphereLight;
+  private sunLight: THREE.DirectionalLight;
+  private skyDome: ReturnType<typeof createSkyDome>;
+  private speedOverlay: ReturnType<typeof createSpeedShaderOverlay>;
+  private textures: ReturnType<typeof createProceduralTextures>;
+  private scenery: SceneryRig;
+  private particles: RaceParticleSystem;
+
+  private carTemplate: THREE.Group | null = null;
+  private playerRig: CarRig;
+  private rivalRigs: CarRig[] = [];
+
+  private activeCatalog: TrackCatalogEntry = getTrackCatalogEntry(DEFAULT_TRACK_SLUG);
+  private activeTrack: TrackData = TRACK;
+  private minimapGeo: MinimapGeometry = buildMinimapGeometry(TRACK);
+
+  private series: CarSeries = 'f1';
+  private liveryId = DEFAULT_LIVERY.id;
+  private tireCompound: TireCompound = 'soft';
+  private aiDifficulty: AiDifficulty = 'easy';
+  private lighting: LightingPreset = this.activeCatalog.defaultLighting;
+  private cameraMode: CameraMode = 'chase';
+  private selectedLaps = 3;
+  private modelLoaded = false;
+  private loadingTrack = false;
+  private trackLoadSeq = 0;
+  private rivalryHeatMap: Record<string, number> = {};
+
+  private playerPhysics!: CarPhysicsState;
+  private rivals: RivalState[] = [];
+  private remoteHumans = new Map<string, RemoteHumanEntity>();
+  private multiplayerActive = false;
+  private multiplayerAiCount = 22;
+  private multiplayerPlayerSlot = 22;
+  private session!: RaceSessionState;
+
+  private keys = new Set<string>();
+  private touchInputs: ControlInputs = { throttle: 0, brake: 0, steer: 0, ers: false };
+  private cameraTrauma = 0;
+  private collisionEvent: CarCollisionEvent = {
+    intensity: 0,
+    relativeSpeedKmh: 0,
+    contactX: 0,
+    contactY: 0,
+    contactZ: 0,
+    isNoseImpact: false,
+    rivalCode: '',
+    rivalId: '',
+  };
+  private smoothCamPos = new THREE.Vector3();
+  private smoothLookTarget = new THREE.Vector3();
+  private smoothLateralLean = 0;
+  private camInitialized = false;
+
+  // Scratch vectors (zero-GC in rAF)
+  private scratchCamGoal = new THREE.Vector3();
+  private scratchLookGoal = new THREE.Vector3();
+  private scratchUp = new THREE.Vector3(0, 1, 0);
+
+  private frameId = 0;
+  private timerId = 0;
+  private lastTime = performance.now();
+  private elapsed = 0;
+  private lastHudEmit = 0;
+  private disposed = false;
+
+  constructor(
+    container: HTMLElement,
+    onSnapshot: (snap: RaceHudSnapshot) => void,
+    onContextLost: (lost: boolean) => void
+  ) {
+    this.container = container;
+    this.onSnapshot = onSnapshot;
+    this.onContextLost = onContextLost;
+
+    this.isSoftwareGl = detectSoftwareWebGL();
+    this.audio = new F1AudioEngine();
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      alpha: false,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.16;
+    const targetDpr = this.isSoftwareGl
+      ? 1.25
+      : Math.min(2.5, Math.max(1.5, window.devicePixelRatio || 2));
+    this.renderer.setPixelRatio(targetDpr);
+    this.renderer.setSize(
+      container.clientWidth || window.innerWidth,
+      Math.max(1, container.clientHeight || window.innerHeight)
+    );
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xbcd3e6);
+    this.scene.fog = new THREE.Fog(0xbcd3e6, 560, 3550);
+
+    const aspect =
+      (container.clientWidth || window.innerWidth) /
+      Math.max(1, container.clientHeight || window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(56, aspect, 0.12, 7600);
+    this.scene.add(this.camera);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.85;
+    pmrem.dispose();
+
+    this.hemiLight = new THREE.HemisphereLight(0xd2e7ff, 0x456331, 0.96);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff0d4, 2.45);
+    this.sunLight.position.set(180, 290, 140);
+    this.sunLight.castShadow = !this.isSoftwareGl;
+    const shadowRes = this.isSoftwareGl ? 1024 : 2048;
+    this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
+    this.sunLight.shadow.camera.left = -62;
+    this.sunLight.shadow.camera.right = 62;
+    this.sunLight.shadow.camera.top = 62;
+    this.sunLight.shadow.camera.bottom = -62;
+    this.sunLight.shadow.camera.near = 20;
+    this.sunLight.shadow.camera.far = 750;
+    this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.018;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    this.skyDome = createSkyDome();
+    this.scene.add(this.skyDome.mesh);
+    this.speedOverlay = createSpeedShaderOverlay(this.camera);
+
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.textures = createProceduralTextures(maxAniso);
+    this.scenery = buildTrackScenery(
+      this.scene,
+      this.activeTrack,
+      this.activeCatalog,
+      this.textures,
+      this.isSoftwareGl
+    );
+    this.particles = createRaceParticleSystem(this.scene, this.isSoftwareGl);
+
+    const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
+    this.playerRig = buildFallbackCarRig(
+      playerLivery,
+      this.textures,
+      true,
+      this.isSoftwareGl,
+      this.series
+    );
+    this.scene.add(this.playerRig.root);
+
+    this.resetGridState('title');
+    this.applyLighting(this.activeCatalog.defaultLighting);
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    preloadF1CarModel().then((template) => {
+      if (this.disposed || !template) return;
+      this.carTemplate = template;
+      this.rebuildAllCarRigs();
+      this.modelLoaded = true;
+      this.emitSnapshot(true);
+      this.renderer.render(this.scene, this.camera);
+    });
+
+    this.attachEvents();
+    this.syncBodyState();
+    this.emitSnapshot(true);
+    this.renderer.render(this.scene, this.camera);
+    (window as unknown as { __apexEngine?: ApexRaceEngine }).__apexEngine = this;
+    this.startLoop();
+  }
+
+  private buildCarRigForLivery(
+    livery: (typeof SHOWCASE_LIVERIES)[number],
+    castShadow: boolean
+  ): CarRig {
+    if (this.carTemplate) {
+      return buildRealCarRig(
+        this.carTemplate,
+        livery,
+        this.textures,
+        castShadow,
+        this.isSoftwareGl,
+        this.series
+      );
+    }
+    return buildFallbackCarRig(
+      livery,
+      this.textures,
+      castShadow,
+      this.isSoftwareGl,
+      this.series
+    );
+  }
+
+  private rebuildAllCarRigs(): void {
+    const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
+
+    this.scene.remove(this.playerRig.root);
+    this.playerRig.dispose();
+    this.playerRig = this.buildCarRigForLivery(playerLivery, true);
+    this.scene.add(this.playerRig.root);
+
+    for (let i = 0; i < this.rivalRigs.length; i++) {
+      this.scene.remove(this.rivalRigs[i].root);
+      this.rivalRigs[i].dispose();
+    }
+    this.rivalRigs = this.rivals.map((r) => {
+      const rig = this.buildCarRigForLivery(r.livery, false);
+      this.scene.add(rig.root);
+      return rig;
+    });
+
+    for (const remote of this.remoteHumans.values()) {
+      const liv = SHOWCASE_LIVERIES.find((l) => l.id === remote.liveryId) ?? DEFAULT_LIVERY;
+      this.scene.remove(remote.rig.root);
+      remote.rig.dispose();
+      const nextRig = this.buildCarRigForLivery(liv, false);
+      nextRig.root.add(remote.badgeSprite);
+      remote.rig = nextRig;
+      this.scene.add(nextRig.root);
+    }
+
+    this.syncCarMeshes();
+  }
+
+  private resetGridState(targetPhase: RacePhase): void {
+    const track = this.activeTrack;
+    const startU = track.startLineU ?? 0;
+
+    const aiCount = this.multiplayerActive ? this.multiplayerAiCount : 22;
+    this.rivals = createRivalGrid(track, this.liveryId, aiCount, this.rivalryHeatMap);
+
+    // In multiplayer, human players start at the front slots (P1..P8) and AI fillers line up behind them
+    const totalGridCars = this.multiplayerActive
+      ? Math.max(1, this.remoteHumans.size + 1 + aiCount)
+      : this.rivals.length + 1;
+    const playerSlotIndex = this.multiplayerActive ? this.multiplayerPlayerSlot : 22;
+    const playerSlot = getGridSlotSpec(playerSlotIndex);
+    const playerRelU = playerSlot.distOffset / track.trackLength;
+    const playerU = wrapU(startU + playerRelU);
+    const s = sampleAt(playerU, track);
+    const heading = Math.atan2(s.tx, s.tz);
+    const startIdx = Math.floor(playerU * track.samples.length) % track.samples.length;
+
+    // If multiplayer has AI fillers, shift AI rivals behind human grid slots
+    if (this.multiplayerActive && this.rivals.length > 0) {
+      const humanCount = this.remoteHumans.size + 1;
+      for (let i = 0; i < this.rivals.length; i++) {
+        const slot = getGridSlotSpec(humanCount + i);
+        const relU = slot.distOffset / track.trackLength;
+        const u = wrapU(startU + relU);
+        const rs = sampleAt(u, track);
+        const rHead = Math.atan2(rs.tx, rs.tz);
+        const r = this.rivals[i];
+        r.u = u;
+        r.lapProgress = relU;
+        r.lateral = slot.lateralOffset;
+        r.x = rs.x + rs.rx * slot.lateralOffset;
+        r.y = rs.y;
+        r.z = rs.z + rs.rz * slot.lateralOffset;
+        r.heading = rHead;
+        r.phys.x = r.x;
+        r.phys.y = r.y;
+        r.phys.z = r.z;
+        r.phys.heading = rHead;
+        r.phys.u = u;
+        r.phys.lateralOffset = slot.lateralOffset;
+        r.phys.trackIdx = Math.floor(u * track.samples.length) % track.samples.length;
+      }
+    }
+
+    this.playerPhysics = createInitialCarState(
+      s.x + s.rx * playerSlot.lateralOffset,
+      s.y,
+      s.z + s.rz * playerSlot.lateralOffset,
+      heading,
+      startIdx,
+      playerU,
+      playerSlot.lateralOffset,
+      this.tireCompound
+    );
+
+    // Place remote human cars on their assigned starting grid slots
+    for (const remote of this.remoteHumans.values()) {
+      const slot = getGridSlotSpec(remote.gridSlot);
+      const relU = slot.distOffset / track.trackLength;
+      const ru = wrapU(startU + relU);
+      const rs = sampleAt(ru, track);
+      const rHead = Math.atan2(rs.tx, rs.tz);
+      remote.x = rs.x + rs.rx * slot.lateralOffset;
+      remote.y = rs.y;
+      remote.z = rs.z + rs.rz * slot.lateralOffset;
+      remote.heading = rHead;
+      remote.targetX = remote.x;
+      remote.targetY = remote.y;
+      remote.targetZ = remote.z;
+      remote.targetHeading = rHead;
+      remote.vx = 0;
+      remote.vz = 0;
+      remote.speedMs = 0;
+      remote.u = ru;
+      remote.lapProgress = relU;
+      remote.finishTimeSec = null;
+      remote.retired = false;
+      remote.frontWingDamage = 0;
+      remote.detachedWheels = [false, false, false, false];
+    }
+
+    // Use deterministic hold duration (0.85s) in multiplayer so all clients get Lights Out together
+    const holdOverride = this.multiplayerActive ? 0.85 : undefined;
+    this.session = createRaceSession(this.selectedLaps, startU, playerRelU, track, holdOverride);
+    this.session.totalCars = totalGridCars;
+    this.session.playerPosition = Math.min(totalGridCars, playerSlotIndex + 1);
+    this.session.phase = targetPhase;
+    this.session.previousActivePhase = targetPhase === 'racing' ? 'racing' : 'countdown';
+    this.scenery.setStartLights(0, false);
+
+    // Ensure rival rigs count matches rivals
+    if (this.rivalRigs.length !== this.rivals.length) {
+      this.rebuildAllCarRigs();
+    } else {
+      for (let i = 0; i < this.rivals.length; i++) {
+        applyLiveryToCarRig(this.rivalRigs[i], this.rivals[i].livery);
+      }
+      this.syncCarMeshes();
+    }
+
+    this.particles.clear();
+    this.cameraTrauma = 0;
+    this.camInitialized = false;
+    this.snapCameraImmediate();
+    this.syncBodyState();
+  }
+
+  private syncCarMeshes(): void {
+    this.playerRig.root.position.set(
+      this.playerPhysics.x,
+      this.playerPhysics.y,
+      this.playerPhysics.z
+    );
+    this.playerRig.root.rotation.set(0, this.playerPhysics.heading, 0);
+
+    for (let i = 0; i < this.rivals.length; i++) {
+      const r = this.rivals[i];
+      const rig = this.rivalRigs[i];
+      if (!rig) continue;
+      rig.root.position.set(r.x, r.y, r.z);
+      rig.root.rotation.set(0, r.heading, 0);
+    }
+
+    for (const remote of this.remoteHumans.values()) {
+      remote.rig.root.position.set(remote.x, remote.y, remote.z);
+      remote.rig.root.rotation.set(0, remote.heading, 0);
+    }
+  }
+
+  private syncBodyState(): void {
+    const phase = this.session.phase;
+    if (phase === 'title') {
+      document.body.dataset.state = 'title';
+    } else if (phase === 'paused') {
+      document.body.dataset.state = 'paused';
+    } else if (phase === 'finished') {
+      document.body.dataset.state = 'gameover';
+    } else {
+      document.body.dataset.state = 'playing';
+    }
+  }
+
+  private snapCameraImmediate(): void {
+    const fx = Math.sin(this.playerPhysics.heading);
+    const fz = Math.cos(this.playerPhysics.heading);
+    if (this.cameraMode === 'tcam') {
+      this.smoothCamPos.set(
+        this.playerPhysics.x - fx * 0.25,
+        this.playerPhysics.y + 1.18,
+        this.playerPhysics.z - fz * 0.25
+      );
+      this.smoothLookTarget.set(
+        this.playerPhysics.x + fx * 26,
+        this.playerPhysics.y + 0.88,
+        this.playerPhysics.z + fz * 26
+      );
+    } else {
+      this.smoothCamPos.set(
+        this.playerPhysics.x - fx * 6.9,
+        this.playerPhysics.y + 2.74,
+        this.playerPhysics.z - fz * 6.9
+      );
+      this.smoothLookTarget.set(
+        this.playerPhysics.x + fx * 11.2,
+        this.playerPhysics.y + 0.12,
+        this.playerPhysics.z + fz * 11.2
+      );
+    }
+    this.camera.position.copy(this.smoothCamPos);
+    this.camera.lookAt(this.smoothLookTarget);
+    this.camInitialized = true;
+  }
+
+  private updateCamera(dt: number): void {
+    const phase = this.session.phase;
+
+    if (phase === 'title') {
+      // Fixed Race-Day Starting-Grid View behind the player's car looking down all 23 F1 cars & FIA gantry (no orbit/showcase!)
+      const p = this.playerPhysics;
+      const fx = Math.sin(p.heading);
+      const fz = Math.cos(p.heading);
+      const rx = -fz;
+      const rz = fx;
+
+      this.scratchCamGoal.set(
+        p.x - fx * 7.8 + rx * 2.2,
+        p.y + 3.05,
+        p.z - fz * 7.8 + rz * 2.2
+      );
+      this.scratchLookGoal.set(
+        p.x + fx * 34,
+        p.y + 1.15,
+        p.z + fz * 34
+      );
+
+      this.smoothCamPos.copy(this.scratchCamGoal);
+      this.smoothLookTarget.copy(this.scratchLookGoal);
+      this.camInitialized = true;
+
+      this.camera.position.copy(this.smoothCamPos);
+      this.camera.lookAt(this.smoothLookTarget);
+      if (Math.abs(this.camera.fov - 54) > 0.1) {
+        this.camera.fov = 54;
+        this.camera.updateProjectionMatrix();
+      }
+      return;
+    }
+
+    const p = this.playerPhysics;
+    const fx = Math.sin(p.heading);
+    const fz = Math.cos(p.heading);
+    const rx = -fz;
+    const rz = fx;
+    const speedRatio = Math.min(1, Math.abs(p.speedMs) / 92);
+
+    // Smooth camera lean into corners
+    this.smoothLateralLean +=
+      (p.aLat * 0.015 - this.smoothLateralLean) * (1 - Math.exp(-8 * dt));
+
+    if (this.cameraMode === 'tcam') {
+      this.scratchCamGoal.set(
+        p.x - fx * 0.22 + rx * (this.smoothLateralLean * 0.18),
+        p.y + 1.16,
+        p.z - fz * 0.22 + rz * (this.smoothLateralLean * 0.18)
+      );
+      this.scratchLookGoal.set(
+        p.x + fx * 28 + rx * this.smoothLateralLean,
+        p.y + 0.84,
+        p.z + fz * 28 + rz * this.smoothLateralLean
+      );
+      const tcamDamp = 1 - Math.exp(-28 * dt);
+      this.smoothCamPos.lerp(this.scratchCamGoal, tcamDamp);
+      this.smoothLookTarget.lerp(this.scratchLookGoal, tcamDamp);
+    } else {
+      const distBack = 6.9 + speedRatio * 1.15;
+      const heightUp = 2.74 + speedRatio * 0.24;
+      this.scratchCamGoal.set(
+        p.x - fx * distBack + rx * (this.smoothLateralLean * 0.65),
+        p.y + heightUp,
+        p.z - fz * distBack + rz * (this.smoothLateralLean * 0.65)
+      );
+      this.scratchLookGoal.set(
+        p.x + fx * 11.2,
+        p.y + 0.12,
+        p.z + fz * 11.2
+      );
+
+      const chaseDamp = 1 - Math.exp(-15 * dt);
+      const lookDamp = 1 - Math.exp(-18 * dt);
+      this.smoothCamPos.lerp(this.scratchCamGoal, chaseDamp);
+      this.smoothLookTarget.lerp(this.scratchLookGoal, lookDamp);
+    }
+
+    // Subtle kerb/gravel/impact camera trauma shake
+    this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 2.8);
+    const roughShake =
+      (p.surface === 'gravel' ? 0.16 : p.surface === 'kerb' ? 0.055 : p.surface === 'grass' ? 0.1 : 0) *
+      speedRatio;
+    const totalShake = this.cameraTrauma * this.cameraTrauma * 0.18 + roughShake;
+
+    this.camera.position.copy(this.smoothCamPos);
+    if (totalShake > 0.002) {
+      this.camera.position.x += Math.sin(this.elapsed * 57) * totalShake;
+      this.camera.position.y += Math.cos(this.elapsed * 63) * totalShake * 0.7;
+    }
+
+    this.camera.up.copy(this.scratchUp);
+    this.camera.lookAt(this.smoothLookTarget);
+
+    // Speed-sensitive FOV widening + subtle roll feel
+    const targetFov =
+      (this.cameraMode === 'tcam' ? 62 : 56) +
+      speedRatio * 14 +
+      (p.ersActive ? 4.5 : 0) +
+      (p.drsActive ? 2.5 : 0);
+    this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-7 * dt));
+    this.camera.updateProjectionMatrix();
+  }
+
+  private applyLighting(preset: LightingPreset): void {
+    this.lighting = preset;
+    this.skyDome.setLightingPreset(preset);
+
+    if (preset === 'night') {
+      const fogColor = 0x111a2c;
+      (this.scene.background as THREE.Color).setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      this.hemiLight.color.setHex(0x6e8ec4);
+      this.hemiLight.groundColor.setHex(0x1f2836);
+      this.hemiLight.intensity = 1.15;
+      this.sunLight.color.setHex(0xdce8ff);
+      this.sunLight.intensity = 1.65;
+      this.scene.environmentIntensity = 0.72;
+      this.scenery.setFloodlights(3.6);
+    } else if (preset === 'golden') {
+      const fogColor = 0xe2b185;
+      (this.scene.background as THREE.Color).setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      this.hemiLight.color.setHex(0xffd7b0);
+      this.hemiLight.groundColor.setHex(0x3a4326);
+      this.hemiLight.intensity = 0.82;
+      this.sunLight.color.setHex(0xffba6b);
+      this.sunLight.intensity = 2.65;
+      this.scene.environmentIntensity = 0.68;
+      this.scenery.setFloodlights(2.6);
+    } else if (preset === 'desert') {
+      const fogColor = 0xe3d1b3;
+      (this.scene.background as THREE.Color).setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      this.hemiLight.color.setHex(0xfff0d6);
+      this.hemiLight.groundColor.setHex(0x8c704c);
+      this.hemiLight.intensity = 1.05;
+      this.sunLight.color.setHex(0xfff5de);
+      this.sunLight.intensity = 2.6;
+      this.scene.environmentIntensity = 0.72;
+      this.scenery.setFloodlights(0.4);
+    } else if (preset === 'coastal') {
+      const fogColor = 0xcbe6f6;
+      (this.scene.background as THREE.Color).setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      this.hemiLight.color.setHex(0xdcf0ff);
+      this.hemiLight.groundColor.setHex(0x46635a);
+      this.hemiLight.intensity = 0.98;
+      this.sunLight.color.setHex(0xfff6e0);
+      this.sunLight.intensity = 2.45;
+      this.scene.environmentIntensity = 0.72;
+      this.scenery.setFloodlights(0.5);
+    } else {
+      const fogColor = 0xbcd3e6;
+      (this.scene.background as THREE.Color).setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      this.hemiLight.color.setHex(0xd2e7ff);
+      this.hemiLight.groundColor.setHex(0x456331);
+      this.hemiLight.intensity = 0.92;
+      this.sunLight.color.setHex(0xfff0d4);
+      this.sunLight.intensity = 2.35;
+      this.scene.environmentIntensity = 0.68;
+      this.scenery.setFloodlights(0.75);
+    }
+
+    this.updateSunForPlayer();
+  }
+
+  private updateSunForPlayer(): void {
+    const p = this.playerPhysics;
+    if (this.lighting === 'golden') {
+      this.sunLight.position.set(p.x + 240, p.y + 110, p.z - 180);
+    } else if (this.lighting === 'night') {
+      this.sunLight.position.set(p.x - 120, p.y + 240, p.z - 140);
+    } else {
+      this.sunLight.position.set(p.x + 180, p.y + 290, p.z + 140);
+    }
+    this.sunLight.target.position.set(p.x, p.y, p.z);
+  }
+
+  // ---- Public Controls API ----
+
+  public startRace(skipCountdown = false, fromUserGesture = false): void {
+    this.clearMultiplayerState();
+    if (fromUserGesture) {
+      this.audio.unlock();
+    }
+    this.keys.clear();
+    this.resetGridState(skipCountdown ? 'racing' : 'countdown');
+    if (skipCountdown) {
+      this.session.lightsOut = true;
+      this.scenery.setStartLights(0, true);
+    }
+    this.emitSnapshot(true);
+  }
+
+  public async startCareerRace(opts: {
+    trackSlug: string;
+    series: CarSeries;
+    laps: number;
+    liveryId: string;
+    rivalryHeatMap: Record<string, number>;
+  }): Promise<void> {
+    this.clearMultiplayerState();
+    this.audio.unlock();
+    this.rivalryHeatMap = opts.rivalryHeatMap;
+    this.selectedLaps = Math.max(1, opts.laps);
+    this.liveryId = opts.liveryId;
+    const seriesChanged = this.series !== opts.series;
+    this.series = opts.series;
+
+    if (this.activeCatalog.slug !== opts.trackSlug) {
+      await this.setTrack(opts.trackSlug);
+    }
+    if (seriesChanged) {
+      this.rebuildAllCarRigs();
+    } else {
+      const livery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
+      applyLiveryToCarRig(this.playerRig, livery);
+    }
+    this.startRace(false, true);
+  }
+
+  public async startMultiplayerRace(opts: {
+    trackSlug: string;
+    series: CarSeries;
+    laps: number;
+    liveryId: string;
+    aiCount: number;
+    localPlayerId: string;
+    players: RoomPlayer[];
+  }): Promise<void> {
+    this.audio.unlock();
+    this.clearMultiplayerState();
+    this.multiplayerActive = true;
+    this.multiplayerAiCount = Math.max(0, Math.min(18, opts.aiCount));
+    this.selectedLaps = Math.max(1, opts.laps);
+    this.liveryId = opts.liveryId;
+
+    const localRoster = opts.players.find((p) => p.id === opts.localPlayerId);
+    this.multiplayerPlayerSlot = localRoster ? localRoster.gridSlot : 0;
+
+    const seriesChanged = this.series !== opts.series;
+    this.series = opts.series;
+
+    if (this.activeCatalog.slug !== opts.trackSlug) {
+      await this.setTrack(opts.trackSlug);
+    }
+
+    // Spawn 3D cars + driver name badges for all remote human drivers
+    this.syncMultiplayerRoster(opts.players, opts.localPlayerId);
+
+    if (seriesChanged) {
+      this.rebuildAllCarRigs();
+    } else {
+      const livery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
+      applyLiveryToCarRig(this.playerRig, livery);
+    }
+
+    this.keys.clear();
+    this.resetGridState('countdown');
+    this.emitSnapshot(true);
+  }
+
+  public syncMultiplayerRoster(players: RoomPlayer[], localPlayerId: string): void {
+    const activeRemoteIds = new Set<string>();
+    const track = this.activeTrack;
+    const startU = track.startLineU ?? 0;
+
+    for (const p of players) {
+      if (p.id === localPlayerId) continue;
+      activeRemoteIds.add(p.id);
+      const existing = this.remoteHumans.get(p.id);
+      if (existing) {
+        existing.gridSlot = p.gridSlot;
+        continue;
+      }
+
+      const liv = SHOWCASE_LIVERIES.find((l) => l.id === p.liveryId) ?? DEFAULT_LIVERY;
+      const rig = this.buildCarRigForLivery(liv, false);
+      const badgeSprite = createDriverBadgeSprite(p.name, liv.swatchHex);
+      rig.root.add(badgeSprite);
+      this.scene.add(rig.root);
+
+      const slot = getGridSlotSpec(p.gridSlot);
+      const relU = slot.distOffset / track.trackLength;
+      const ru = wrapU(startU + relU);
+      const rs = sampleAt(ru, track);
+      const rHead = Math.atan2(rs.tx, rs.tz);
+
+      this.remoteHumans.set(p.id, {
+        id: p.id,
+        name: p.name,
+        liveryId: liv.id,
+        teamName: liv.teamName,
+        swatchHex: liv.swatchHex,
+        gridSlot: p.gridSlot,
+        rig,
+        badgeSprite,
+        x: rs.x + rs.rx * slot.lateralOffset,
+        y: rs.y,
+        z: rs.z + rs.rz * slot.lateralOffset,
+        heading: rHead,
+        targetX: rs.x + rs.rx * slot.lateralOffset,
+        targetY: rs.y,
+        targetZ: rs.z + rs.rz * slot.lateralOffset,
+        targetHeading: rHead,
+        vx: 0,
+        vz: 0,
+        speedMs: 0,
+        steerAngle: 0,
+        drsActive: false,
+        brakeGlow: 0,
+        u: ru,
+        lapProgress: relU,
+        finishTimeSec: null,
+        retired: false,
+        frontWingDamage: 0,
+        detachedWheels: [false, false, false, false],
+        lastPacketAt: performance.now(),
+      });
+    }
+
+    for (const [id, ent] of this.remoteHumans.entries()) {
+      if (!activeRemoteIds.has(id)) {
+        this.disposeRemoteEntity(ent);
+        this.remoteHumans.delete(id);
+      }
+    }
+  }
+
+  public applyRemotePlayerTelemetry(updates: RemoteTelemetryUpdate[]): void {
+    const now = performance.now();
+    for (const upd of updates) {
+      let ent = this.remoteHumans.get(upd.playerId);
+      if (!ent) {
+        const liv = SHOWCASE_LIVERIES.find((l) => l.id === upd.liveryId) ?? DEFAULT_LIVERY;
+        const rig = this.buildCarRigForLivery(liv, false);
+        const badgeSprite = createDriverBadgeSprite(upd.name, liv.swatchHex);
+        rig.root.add(badgeSprite);
+        this.scene.add(rig.root);
+        ent = {
+          id: upd.playerId,
+          name: upd.name,
+          liveryId: liv.id,
+          teamName: liv.teamName,
+          swatchHex: liv.swatchHex,
+          gridSlot: upd.gridSlot,
+          rig,
+          badgeSprite,
+          x: upd.telemetry.x,
+          y: upd.telemetry.y,
+          z: upd.telemetry.z,
+          heading: upd.telemetry.heading,
+          targetX: upd.telemetry.x,
+          targetY: upd.telemetry.y,
+          targetZ: upd.telemetry.z,
+          targetHeading: upd.telemetry.heading,
+          vx: upd.telemetry.vx,
+          vz: upd.telemetry.vz,
+          speedMs: upd.telemetry.speedMs,
+          steerAngle: upd.telemetry.steerAngle,
+          drsActive: upd.telemetry.drsActive,
+          brakeGlow: upd.telemetry.brakeGlow,
+          u: upd.telemetry.u,
+          lapProgress: upd.telemetry.lapProgress,
+          finishTimeSec: upd.telemetry.finishTimeSec,
+          retired: upd.telemetry.retired,
+          frontWingDamage: upd.telemetry.frontWingDamage,
+          detachedWheels: upd.telemetry.detachedWheels,
+          lastPacketAt: now,
+        };
+        this.remoteHumans.set(upd.playerId, ent);
+      } else {
+        const pkt = upd.telemetry;
+        ent.targetX = pkt.x;
+        ent.targetY = pkt.y;
+        ent.targetZ = pkt.z;
+        ent.targetHeading = pkt.heading;
+        ent.vx = pkt.vx;
+        ent.vz = pkt.vz;
+        ent.speedMs = pkt.speedMs;
+        ent.steerAngle = pkt.steerAngle;
+        ent.drsActive = pkt.drsActive;
+        ent.brakeGlow = pkt.brakeGlow;
+        ent.u = pkt.u;
+        ent.lapProgress = pkt.lapProgress;
+        ent.finishTimeSec = pkt.finishTimeSec;
+        ent.retired = pkt.retired;
+        ent.frontWingDamage = pkt.frontWingDamage;
+        ent.detachedWheels = pkt.detachedWheels;
+        ent.lastPacketAt = now;
+      }
+    }
+  }
+
+  public getLocalTelemetryPacket(playerId: string): PlayerTelemetryPacket {
+    const p = this.playerPhysics;
+    return {
+      playerId,
+      x: p.x,
+      y: p.y,
+      z: p.z,
+      heading: p.heading,
+      vx: p.vx,
+      vz: p.vz,
+      speedMs: p.speedMs,
+      steerAngle: p.steerAngle,
+      rpmNorm: p.rpmNorm,
+      gear: p.gear,
+      drsActive: p.drsActive,
+      brakeGlow: p.brakeGlow,
+      u: p.u,
+      lapProgress: this.session.playerLapProgress,
+      finishTimeSec: this.session.playerFinishTimeSec,
+      retired: p.retired,
+      damage: p.damage,
+      frontWingDamage: p.frontWingDamage,
+      detachedWheels: [
+        p.detachedWheels[0],
+        p.detachedWheels[1],
+        p.detachedWheels[2],
+        p.detachedWheels[3],
+      ],
+      sentAt: Date.now(),
+    };
+  }
+
+  private disposeRemoteEntity(ent: RemoteHumanEntity): void {
+    this.scene.remove(ent.rig.root);
+    const mat = ent.badgeSprite.material as THREE.SpriteMaterial;
+    mat.map?.dispose();
+    mat.dispose();
+    ent.rig.dispose();
+  }
+
+  public clearMultiplayerState(): void {
+    this.multiplayerActive = false;
+    this.multiplayerAiCount = 22;
+    this.multiplayerPlayerSlot = 22;
+    for (const ent of this.remoteHumans.values()) {
+      this.disposeRemoteEntity(ent);
+    }
+    this.remoteHumans.clear();
+  }
+
+  private stepRemoteHumanCars(dt: number, canCollide: boolean): void {
+    if (this.remoteHumans.size === 0) return;
+    const p = this.playerPhysics;
+    const interpAlpha = 1 - Math.exp(-14 * dt);
+
+    for (const remote of this.remoteHumans.values()) {
+      // Smooth velocity-extrapolated dead reckoning (capped at 0.35s so cars never fly off-track on packet loss)
+      const sincePktSec = Math.min(0.35, Math.max(0, (performance.now() - remote.lastPacketAt) / 1000));
+      const predX = remote.targetX + remote.vx * sincePktSec;
+      const predZ = remote.targetZ + remote.vz * sincePktSec;
+
+      const dxErr = predX - remote.x;
+      const dzErr = predZ - remote.z;
+      if (dxErr * dxErr + dzErr * dzErr > 900) {
+        // Snap cleanly on teleport / grid reset
+        remote.x = predX;
+        remote.y = remote.targetY;
+        remote.z = predZ;
+        remote.heading = remote.targetHeading;
+      } else {
+        remote.x += dxErr * interpAlpha;
+        remote.y += (remote.targetY - remote.y) * interpAlpha;
+        remote.z += dzErr * interpAlpha;
+        remote.heading += shortestAngleDelta(remote.heading, remote.targetHeading) * interpAlpha;
+      }
+
+      updateCarRigAnimation(
+        remote.rig,
+        remote.speedMs,
+        remote.steerAngle,
+        0,
+        0,
+        remote.drsActive,
+        remote.brakeGlow > 0.12,
+        false,
+        dt,
+        this.elapsed,
+        remote.brakeGlow,
+        remote.frontWingDamage,
+        0,
+        remote.detachedWheels
+      );
+
+      // Car-to-car collision & 3D sparks against remote human opponent
+      if (canCollide && !p.retired && !remote.retired) {
+        const dx = p.x - remote.x;
+        const dz = p.z - remote.z;
+        const distSq = dx * dx + dz * dz;
+        const minDist = 2.15;
+        if (distSq > 0.0001 && distSq < minDist * minDist) {
+          const dist = Math.sqrt(distSq);
+          const nx = dx / dist;
+          const nz = dz / dist;
+          const overlap = minDist - dist;
+          p.x += nx * overlap * 0.72;
+          p.z += nz * overlap * 0.72;
+
+          const relVx = p.vx - remote.vx;
+          const relVz = p.vz - remote.vz;
+          const approach = -(relVx * nx + relVz * nz);
+          if (approach > 0.5) {
+            const impulse = Math.min(18, approach * 0.65);
+            p.vx += nx * impulse;
+            p.vz += nz * impulse;
+            const intensity = Math.min(1, approach / 26);
+            p.damage = Math.min(100, p.damage + intensity * 12);
+            this.cameraTrauma = Math.min(1, this.cameraTrauma + intensity * 0.62);
+            this.audio.playImpactThud(Math.max(0.25, intensity));
+            this.particles.emitCollisionSparks({
+              x: (p.x + remote.x) * 0.5,
+              y: p.y + 0.35,
+              z: (p.z + remote.z) * 0.5,
+              normalX: nx,
+              normalZ: nz,
+              carVx: p.vx,
+              carVz: p.vz,
+              intensity: Math.max(0.38, intensity),
+              source: 'opponent',
+            });
+          }
+        }
+      }
+    }
+  }
+
+  public restartRace(): void {
+    this.audio.unlock();
+    this.keys.clear();
+    this.resetGridState('countdown');
+    this.emitSnapshot(true);
+  }
+
+  public returnToTitle(): void {
+    this.clearMultiplayerState();
+    this.keys.clear();
+    this.audio.silenceEngine();
+    this.resetGridState('title');
+    this.emitSnapshot(true);
+  }
+
+  public togglePause(): void {
+    const p = this.session.phase;
+    if (p === 'countdown' || p === 'racing') {
+      this.session.previousActivePhase = p;
+      this.session.phase = 'paused';
+      this.keys.clear();
+      this.audio.silenceEngine();
+      this.syncBodyState();
+      this.emitSnapshot(true);
+    } else if (p === 'paused') {
+      this.session.phase = this.session.previousActivePhase;
+      this.lastTime = performance.now();
+      this.syncBodyState();
+      this.emitSnapshot(true);
+    }
+  }
+
+  public toggleCameraMode(): void {
+    this.cameraMode = this.cameraMode === 'chase' ? 'tcam' : 'chase';
+    if (this.session.phase !== 'title') {
+      this.snapCameraImmediate();
+    }
+    this.emitSnapshot(true);
+  }
+
+  public toggleMuted(): void {
+    this.audio.unlock();
+    this.audio.setMuted(!this.audio.isMuted());
+    this.emitSnapshot(true);
+  }
+
+  public setSeries(series: CarSeries): void {
+    if (this.series === series) return;
+    this.series = series;
+    this.rebuildAllCarRigs();
+    this.emitSnapshot(true);
+  }
+
+  public setTireCompound(compound: TireCompound): void {
+    this.tireCompound = compound;
+    if (this.playerPhysics) {
+      this.playerPhysics.tireCompound = compound;
+    }
+    this.emitSnapshot(true);
+  }
+
+  public setAiDifficulty(difficulty: AiDifficulty): void {
+    this.aiDifficulty = difficulty;
+    this.emitSnapshot(true);
+  }
+
+  public setLivery(liveryId: string): void {
+    const livery = SHOWCASE_LIVERIES.find((l) => l.id === liveryId);
+    if (!livery) return;
+    this.liveryId = livery.id;
+    applyLiveryToCarRig(this.playerRig, livery);
+    this.rivals = createRivalGrid(this.activeTrack, this.liveryId, 22, this.rivalryHeatMap);
+    if (this.rivalRigs.length !== this.rivals.length) {
+      this.rebuildAllCarRigs();
+    } else {
+      for (let i = 0; i < this.rivals.length; i++) {
+        if (this.rivalRigs[i]) {
+          applyLiveryToCarRig(this.rivalRigs[i], this.rivals[i].livery);
+        }
+      }
+    }
+    this.syncCarMeshes();
+    this.emitSnapshot(true);
+  }
+
+  public setRaceLaps(laps: number): void {
+    this.selectedLaps = Math.max(1, Math.min(78, Math.round(laps)));
+    this.session.totalLaps = this.selectedLaps;
+    this.emitSnapshot(true);
+  }
+
+  public async setTrack(slug: string): Promise<void> {
+    if (slug === this.activeCatalog.slug && !this.loadingTrack) return;
+    const seq = ++this.trackLoadSeq;
+    this.loadingTrack = true;
+    this.emitSnapshot(true);
+
+    try {
+      const nextTrack = await fetchTrackData(slug);
+      if (this.disposed || seq !== this.trackLoadSeq) return;
+
+      const nextCatalog = getTrackCatalogEntry(slug);
+      this.activeTrack = nextTrack;
+      this.activeCatalog = nextCatalog;
+      this.minimapGeo = buildMinimapGeometry(nextTrack);
+
+      this.scenery.dispose();
+      this.scenery = buildTrackScenery(
+        this.scene,
+        this.activeTrack,
+        this.activeCatalog,
+        this.textures,
+        this.isSoftwareGl
+      );
+
+      this.applyLighting(nextCatalog.defaultLighting);
+      this.resetGridState(this.session.phase === 'title' ? 'title' : 'countdown');
+      this.loadingTrack = false;
+      this.emitSnapshot(true);
+    } catch (err) {
+      console.error('Failed to switch track:', err);
+      if (seq === this.trackLoadSeq && !this.disposed) {
+        this.loadingTrack = false;
+        this.emitSnapshot(true);
+      }
+    }
+  }
+
+  public setTouchInputs(next: Partial<ControlInputs>): void {
+    if (
+      (next.throttle && next.throttle > 0) ||
+      (next.brake && next.brake > 0) ||
+      (next.steer && next.steer !== 0) ||
+      next.ers
+    ) {
+      this.audio.unlock();
+    }
+    if (next.throttle !== undefined) this.touchInputs.throttle = next.throttle;
+    if (next.brake !== undefined) this.touchInputs.brake = next.brake;
+    if (next.steer !== undefined) this.touchInputs.steer = next.steer;
+    if (next.ers !== undefined) this.touchInputs.ers = next.ers;
+  }
+
+  private computePlayerSlipstream(): number {
+    const trackLen = this.activeTrack.trackLength;
+    const pProg = this.session.playerLapProgress;
+    const pLat = this.playerPhysics.lateralOffset;
+    let best = 0;
+    for (let i = 0; i < this.rivals.length; i++) {
+      const r = this.rivals[i];
+      const gapM = (r.lapProgress - pProg) * trackLen;
+      if (gapM > 2.5 && gapM < 34 && Math.abs(r.lateral - pLat) < 1.95) {
+        const strength = (1 - (gapM - 2.5) / 31.5) * (1 - Math.abs(r.lateral - pLat) / 2.2);
+        if (strength > best) best = strength;
+      }
+    }
+    return best;
+  }
+
+  private gatherInputs(): ControlInputs {
+    const k = this.keys;
+    const keyThrottle = k.has('KeyW') || k.has('ArrowUp') ? 1 : 0;
+    const keyBrake = k.has('KeyS') || k.has('ArrowDown') ? 1 : 0;
+    const keyLeft = k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0;
+    const keyRight = k.has('KeyD') || k.has('ArrowRight') ? 1 : 0;
+    const keyErs = k.has('Space') || k.has('ShiftLeft') || k.has('ShiftRight');
+
+    return {
+      throttle: Math.max(keyThrottle, this.touchInputs.throttle),
+      brake: Math.max(keyBrake, this.touchInputs.brake),
+      steer: Math.max(-1, Math.min(1, keyRight - keyLeft + this.touchInputs.steer)),
+      ers: keyErs || this.touchInputs.ers,
+      drsRequested: true,
+      slipstreamFactor: this.computePlayerSlipstream(),
+      currentLap: this.session?.currentLap ?? 1,
+    };
+  }
+
+  private emitSnapshot(force = false): void {
+    const now = performance.now();
+    if (!force && now - this.lastHudEmit < 65) return;
+    this.lastHudEmit = now;
+
+    const p = this.playerPhysics;
+    const s = this.session;
+    const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
+    const bounds = this.minimapGeo.bounds;
+
+    const miniDots: MiniCarDot[] = this.rivals.map((r) => {
+      const pt = projectPointToMinimap(r.x, r.z, bounds);
+      return {
+        u: r.u,
+        x: pt.x,
+        y: pt.y,
+        isPlayer: false,
+        isHuman: false,
+        color: r.livery.swatchHex,
+      };
+    });
+    for (const remote of this.remoteHumans.values()) {
+      const pt = projectPointToMinimap(remote.x, remote.z, bounds);
+      miniDots.push({
+        u: remote.u,
+        x: pt.x,
+        y: pt.y,
+        isPlayer: false,
+        isHuman: true,
+        color: remote.swatchHex,
+      });
+    }
+    const playerPt = projectPointToMinimap(p.x, p.z, bounds);
+    miniDots.push({
+      u: p.u,
+      x: playerPt.x,
+      y: playerPt.y,
+      isPlayer: true,
+      isHuman: true,
+      color: playerLivery.swatchHex,
+    });
+
+    this.onSnapshot({
+      phase: s.phase,
+      trackSlug: this.activeCatalog.slug,
+      round: this.activeCatalog.round,
+      grandPrix: this.activeCatalog.grandPrix,
+      circuitName: this.activeCatalog.circuitName,
+      city: this.activeCatalog.city,
+      country: this.activeCatalog.country,
+      lengthKm: this.activeCatalog.lengthKm,
+      catalogLaps: this.activeCatalog.laps,
+      selectedLaps: s.totalLaps,
+      kit: this.activeCatalog.kit,
+      kitLabel: getKitLabel(this.activeCatalog.kit),
+      series: this.series,
+      liveryId: this.liveryId,
+      lighting: this.lighting,
+      cameraMode: this.cameraMode,
+      muted: this.audio.isMuted(),
+      modelLoaded: this.modelLoaded,
+      loadingTrack: this.loadingTrack,
+      aiDifficulty: this.aiDifficulty,
+
+      speedKmh: Math.round(Math.abs(p.speedMs) * 3.6),
+      gear: p.gear,
+      rpmNorm: p.rpmNorm,
+      ersBattery: Math.round(p.ersBattery),
+      ersActive: p.ersActive,
+      inDrsZone: p.inDrsZone,
+      drsActive: p.drsActive,
+      slipstreamActive: p.slipstreamActive,
+      tireTemp: Math.round(p.tireTemp * 100),
+      tireCompound: p.tireCompound,
+      tireHealth: Math.round(p.tireHealth),
+      tireStatus: p.tireStatus,
+      damage: Math.round(p.damage),
+      frontWingDamage: Math.round(p.frontWingDamage * 100),
+      retired: p.retired,
+      surface: p.surface,
+      cornerName: s.cornerName,
+
+      position: s.playerPosition,
+      totalCars: s.totalCars,
+      currentLap: s.currentLap,
+      totalLaps: s.totalLaps,
+      raceTimeSec: s.raceTimeSec,
+      currentLapTimeSec: s.currentLapTimeSec,
+      bestLapTimeSec: s.bestLapTimeSec,
+      lastLapTimeSec: s.lastLapTimeSec,
+      redLights: s.redLights,
+      lightsOut: s.lightsOut,
+      lightsBannerTimer: s.lightsBannerTimer,
+      launchNotice: s.launchNotice,
+      lapNotice: s.lapNotice,
+      standings: s.standings,
+      miniDots,
+      mapTrackPoints: this.minimapGeo.points,
+      mapStartX: this.minimapGeo.startX,
+      mapStartY: this.minimapGeo.startY,
+      battledRivalIds: this.rivals.filter((r) => r.battledPlayer).map((r) => r.id),
+
+      playerX: p.x,
+      playerZ: p.z,
+      playerHeading: p.heading,
+      playerLapProgress: s.playerLapProgress,
+      activeSparks: this.particles ? this.particles.getActiveSparkCount() : 0,
+      totalCollisionSparks: this.particles ? this.particles.getTotalCollisionSparksEmitted() : 0,
+      loadedAudioSamples: this.audio.getLoadedSampleCount(),
+      totalAudioSamples: this.audio.getTotalSampleCount(),
+      multiplayerActive: this.multiplayerActive,
+      remoteHumanCount: this.remoteHumans.size,
+    });
+  }
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    this.audio.unlock();
+    this.keys.add(e.code);
+    if (e.repeat) return;
+
+    const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
+      return;
+    }
+
+    if (
+      e.code === 'ArrowUp' ||
+      e.code === 'ArrowDown' ||
+      e.code === 'ArrowLeft' ||
+      e.code === 'ArrowRight' ||
+      e.code === 'Space'
+    ) {
+      e.preventDefault();
+    }
+
+    if (this.session.phase === 'title') {
+      return;
+    }
+
+    if (e.code === 'KeyP' || e.code === 'Escape') {
+      if (
+        this.session.phase === 'countdown' ||
+        this.session.phase === 'racing' ||
+        this.session.phase === 'paused'
+      ) {
+        this.togglePause();
+      }
+    } else if (e.code === 'KeyM') {
+      this.toggleMuted();
+    } else if (e.code === 'KeyR' && this.session.phase !== 'countdown') {
+      this.restartRace();
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    this.keys.delete(e.code);
+  };
+
+  private handleBlur = (): void => {
+    this.keys.clear();
+    this.touchInputs = { throttle: 0, brake: 0, steer: 0, ers: false };
+    this.audio.silenceEngine();
+  };
+
+  private handleVisibility = (): void => {
+    if (document.hidden) {
+      this.handleBlur();
+    }
+  };
+
+  private attachEvents(): void {
+    window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleBlur);
+    document.addEventListener('visibilitychange', this.handleVisibility);
+
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener('webglcontextlost', this.handleContextLost);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
+  }
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.onContextLost(true);
+  };
+
+  private handleContextRestored = (): void => {
+    this.onContextLost(false);
+  };
+
+  public handleResize = (): void => {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    const targetDpr = this.isSoftwareGl
+      ? 1.25
+      : Math.min(2.5, Math.max(1.5, window.devicePixelRatio || 2));
+    this.renderer.setPixelRatio(targetDpr);
+    this.renderer.setSize(w, h);
+    if (this.scene && this.camera) {
+      this.renderer.render(this.scene, this.camera);
+    }
+  };
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (!gl || typeof gl.fenceSync !== 'function') {
+      this.timerId = window.setTimeout(cb, 16);
+      return;
+    }
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const status = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (status === gl.UNSIGNALED) {
+        this.timerId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.timerId = window.setTimeout(cb, 16);
+      }
+    };
+    this.timerId = window.setTimeout(poll, 5);
+  }
+
+  private startLoop(): void {
+    const tick = () => {
+      if (this.disposed) return;
+
+      const now = performance.now();
+      const maxDt = this.isSoftwareGl ? 0.14 : 0.05;
+      const dt = Math.min(maxDt, Math.max(0.001, (now - this.lastTime) / 1000));
+      this.lastTime = now;
+      this.elapsed += dt;
+
+      const phase = this.session.phase;
+      const inputs = this.gatherInputs();
+      const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
+
+      if (phase === 'countdown' || phase === 'racing') {
+        const canMove = phase === 'racing';
+
+        stepCarPhysics(
+          this.playerPhysics,
+          inputs,
+          this.activeTrack,
+          this.series,
+          dt,
+          canMove
+        );
+
+        stepRivals(
+          this.rivals,
+          this.playerPhysics,
+          this.session.playerLapProgress,
+          this.activeTrack,
+          this.series,
+          dt,
+          canMove,
+          this.aiDifficulty
+        );
+
+        if (canMove) {
+          const bump = resolveCarCollisions(this.playerPhysics, this.rivals, this.collisionEvent);
+          if (bump > 0) {
+            this.cameraTrauma = Math.min(1, this.cameraTrauma + bump * 0.65);
+            this.audio.playImpactThud(bump * 0.85);
+
+            const ce = this.collisionEvent;
+            // Dedicated 3D collision spark burst + impact flash at the exact opponent contact point
+            this.particles.emitCollisionSparks({
+              x: ce.contactX,
+              y: ce.contactY,
+              z: ce.contactZ,
+              normalX: ce.normalX ?? 0,
+              normalZ: ce.normalZ ?? 1,
+              carVx: this.playerPhysics.vx,
+              carVz: this.playerPhysics.vz,
+              intensity: Math.max(0.35, bump),
+              source: 'opponent',
+            });
+
+            // Emit carbon-fiber debris shards from BOTH player and struck opponent
+            const struckRival = this.rivals.find((rv) => rv.id === ce.rivalId);
+            const oppColor = struckRival ? struckRival.livery.bodyColor : 0xe2e8f0;
+            const shardCount = bump > 0.55 ? 8 : 5;
+            for (let d = 0; d < shardCount; d++) {
+              const colorHex =
+                d % 3 === 0
+                  ? 0x1a1e24
+                  : d % 3 === 1
+                  ? oppColor
+                  : playerLivery.bodyColor;
+              this.particles.emitDebris(
+                ce.contactX + (Math.random() - 0.5) * 0.9,
+                ce.contactY + Math.random() * 0.35,
+                ce.contactZ + (Math.random() - 0.5) * 0.9,
+                this.playerPhysics.vx * 0.42 + (Math.random() - 0.5) * 15,
+                2.6 + Math.random() * 5.6,
+                this.playerPhysics.vz * 0.42 + (Math.random() - 0.5) * 15,
+                colorHex,
+                0.8 + Math.random() * 0.75
+              );
+            }
+          }
+
+          // Spawn flying 3D detached F1 wheel(s) and carbon shards when an OPPONENT loses a wheel in a high-speed crash
+          for (let ri = 0; ri < this.rivals.length; ri++) {
+            const rv = this.rivals[ri];
+            const rp = rv.phys;
+            if (rp.wheelJustDetached !== 0) {
+              const rfx = Math.sin(rp.heading);
+              const rfz = Math.cos(rp.heading);
+              const rrx = -rfz;
+              const rrz = rfx;
+              const rMask = rp.wheelJustDetached;
+              rp.wheelJustDetached = 0;
+
+              for (let wIdx = 0; wIdx < 4; wIdx++) {
+                if ((rMask & (1 << wIdx)) === 0) continue;
+                const isFront = wIdx < 2;
+                const isRight = wIdx === 1 || wIdx === 3;
+                const sideSign = isRight ? 1 : -1;
+                const fwdOffset = isFront ? 1.55 : -1.55;
+                const latOffset = sideSign * 0.85;
+                const wx = rp.x + rfx * fwdOffset + rrx * latOffset;
+                const wy = rp.y + 0.38;
+                const wz = rp.z + rfz * fwdOffset + rrz * latOffset;
+
+                this.particles.emitDetachedWheel(
+                  wx,
+                  wy,
+                  wz,
+                  rp.vx * 0.72 + rfx * 9 + rrx * sideSign * (6.5 + Math.random() * 5),
+                  6.8 + Math.random() * 3.5,
+                  rp.vz * 0.72 + rfz * 9 + rrz * sideSign * (6.5 + Math.random() * 5)
+                );
+
+                this.particles.emitCollisionSparks({
+                  x: wx,
+                  y: wy - 0.15,
+                  z: wz,
+                  normalX: rrx * sideSign,
+                  normalZ: rrz * sideSign,
+                  carVx: rp.vx,
+                  carVz: rp.vz,
+                  intensity: 1.0,
+                  source: 'opponent',
+                });
+
+                for (let s = 0; s < 6; s++) {
+                  this.particles.emitDebris(
+                    wx,
+                    wy,
+                    wz,
+                    rp.vx * 0.4 + (Math.random() - 0.5) * 16,
+                    3.0 + Math.random() * 5.5,
+                    rp.vz * 0.4 + (Math.random() - 0.5) * 16,
+                    s % 2 === 0 ? rv.livery.bodyColor : 0x1a1e24,
+                    0.9 + Math.random() * 0.7
+                  );
+                }
+              }
+            }
+          }
+
+          // Dedicated barrier collision & wall-scraping spark system at the exact barrier contact point
+          if (this.playerPhysics.wallImpact > 0.04 || this.playerPhysics.wallScrape > 0.08) {
+            const p = this.playerPhysics;
+            const wi = p.wallImpact;
+            const sparkIntensity = Math.max(wi, p.wallScrape * 0.65);
+
+            this.particles.emitCollisionSparks({
+              x: p.wallContactX,
+              y: p.wallContactY,
+              z: p.wallContactZ,
+              normalX: p.wallNormalX,
+              normalZ: p.wallNormalZ,
+              carVx: p.vx,
+              carVz: p.vz,
+              intensity: sparkIntensity,
+              source: 'barrier',
+            });
+
+            if (wi > 0.08) {
+              this.cameraTrauma = Math.min(1, this.cameraTrauma + wi * 0.82);
+              this.audio.playImpactThud(wi);
+            }
+
+            // Burst carbon-fiber aero shards on medium/heavy barrier hits
+            if (wi > 0.25) {
+              const shardCount = wi > 0.6 ? 7 : 4;
+              for (let d = 0; d < shardCount; d++) {
+                const shardColor = d % 3 === 0 ? playerLivery.accentColor : 0x1a1e24;
+                this.particles.emitDebris(
+                  p.wallContactX + (Math.random() - 0.5) * 0.8,
+                  p.wallContactY + Math.random() * 0.25,
+                  p.wallContactZ + (Math.random() - 0.5) * 0.8,
+                  p.vx * 0.35 + (Math.random() - 0.5) * 15,
+                  2.4 + Math.random() * 5.8,
+                  p.vz * 0.35 + (Math.random() - 0.5) * 15,
+                  shardColor,
+                  0.8 + Math.random() * 0.75
+                );
+              }
+            }
+          }
+
+          // 200+ km/h terminal crash: spawn full-size 3D detached F1 tire(s) flying & bouncing off the car!
+          if (this.playerPhysics.wheelJustDetached !== 0) {
+            const p = this.playerPhysics;
+            const fx = Math.sin(p.heading);
+            const fz = Math.cos(p.heading);
+            const rx = -fz;
+            const rz = fx;
+            const mask = p.wheelJustDetached;
+            p.wheelJustDetached = 0;
+
+            for (let wIdx = 0; wIdx < 4; wIdx++) {
+              if ((mask & (1 << wIdx)) === 0) continue;
+              const isFront = wIdx < 2;
+              const isRight = wIdx === 1 || wIdx === 3;
+              const sideSign = isRight ? 1 : -1;
+              const fwdOffset = isFront ? 1.55 : -1.55;
+              const latOffset = sideSign * 0.85;
+              const wx = p.x + fx * fwdOffset + rx * latOffset;
+              const wy = p.y + 0.38;
+              const wz = p.z + fz * fwdOffset + rz * latOffset;
+
+              // Launch the 3D F1 tire forward + upward + outward so it bounces down the track
+              this.particles.emitDetachedWheel(
+                wx,
+                wy,
+                wz,
+                p.vx * 0.75 + fx * 11 + rx * sideSign * (7 + Math.random() * 5),
+                7.2 + Math.random() * 3.5,
+                p.vz * 0.75 + fz * 11 + rz * sideSign * (7 + Math.random() * 5)
+              );
+
+              // Shower of suspension carbon shards & sparks from the sheared wheel hub
+              for (let s = 0; s < 7; s++) {
+                this.particles.emitDebris(
+                  wx,
+                  wy,
+                  wz,
+                  p.vx * 0.45 + (Math.random() - 0.5) * 18,
+                  3.2 + Math.random() * 6.0,
+                  p.vz * 0.45 + (Math.random() - 0.5) * 18,
+                  s % 2 === 0 ? 0x1a1e24 : playerLivery.bodyColor,
+                  0.95 + Math.random() * 0.75
+                );
+                this.particles.emitSpark(
+                  wx,
+                  wy - 0.2,
+                  wz,
+                  (Math.random() - 0.5) * 22,
+                  2.5 + Math.random() * 4.5,
+                  (Math.random() - 0.5) * 22,
+                  p.heading,
+                  1.2
+                );
+              }
+            }
+
+            this.cameraTrauma = 1.0;
+            this.audio.playImpactThud(1.0);
+            this.emitSnapshot(true);
+          }
+        }
+
+        const remoteStandings: RemoteStandingInput[] = [];
+        for (const remote of this.remoteHumans.values()) {
+          remoteStandings.push({
+            id: remote.id,
+            label: remote.name,
+            teamName: remote.teamName,
+            lapProgress: remote.lapProgress,
+            finishTimeSec: remote.finishTimeSec,
+            swatchHex: remote.swatchHex,
+          });
+        }
+
+        this.stepRemoteHumanCars(dt, canMove);
+
+        const events = stepRaceSession(
+          this.session,
+          this.playerPhysics.u,
+          this.playerPhysics.rpmNorm,
+          this.rivals,
+          playerLivery.teamName,
+          playerLivery.swatchHex,
+          this.activeTrack,
+          dt,
+          remoteStandings
+        );
+
+        // Transition to RETIRED (finished) once the crippled 3-wheeled car skids to a halt (or after 1.5s)
+        if (this.playerPhysics.retired && this.session.phase === 'racing') {
+          if (
+            this.playerPhysics.retiredTimer >= 1.5 ||
+            (this.playerPhysics.retiredTimer >= 0.25 && this.playerPhysics.totalSpeedMs < 2.0)
+          ) {
+            this.session.phase = 'finished';
+            this.audio.silenceEngine();
+            this.syncBodyState();
+            this.emitSnapshot(true);
+          }
+        }
+
+        if (events.lapCompleted !== null) {
+          this.playerPhysics.tireHealth = applyLapTireWear(
+            this.playerPhysics.tireHealth,
+            events.lapCompleted,
+            this.playerPhysics.tireCompound
+          );
+          this.playerPhysics.tireStatus = getTireHealthStatus(this.playerPhysics.tireHealth);
+          if (Math.abs(this.playerPhysics.speedMs) > 45) {
+            this.audio.playRivalFlyby(Math.abs(this.playerPhysics.speedMs) * 0.65, 0);
+          }
+          this.emitSnapshot(true);
+        }
+
+        if (events.lightJustIlluminated !== null) {
+          this.scenery.setStartLights(this.session.redLights, false);
+          this.audio.playStartLightTone(false);
+          this.emitSnapshot(true);
+        }
+
+        if (events.lightsOutJustTriggered) {
+          this.scenery.setStartLights(0, true);
+          this.audio.playStartLightTone(true);
+          if (events.launchSpeedMs !== null) {
+            const fx = Math.sin(this.playerPhysics.heading);
+            const fz = Math.cos(this.playerPhysics.heading);
+            this.playerPhysics.vx = fx * events.launchSpeedMs;
+            this.playerPhysics.vz = fz * events.launchSpeedMs;
+            this.playerPhysics.speedMs = events.launchSpeedMs;
+          }
+          // AI launch speed scaled by difficulty & applied to shared physics velocity vector
+          const aiBaseLaunch =
+            this.aiDifficulty === 'easy' ? 5.6 : this.aiDifficulty === 'medium' ? 7.4 : 8.8;
+          const aiStepLaunch =
+            this.aiDifficulty === 'easy' ? 0.14 : this.aiDifficulty === 'medium' ? 0.22 : 0.28;
+          for (let i = 0; i < this.rivals.length; i++) {
+            const r = this.rivals[i];
+            const launchSpd = aiBaseLaunch + (this.rivals.length - i) * aiStepLaunch;
+            const rfx = Math.sin(r.phys.heading);
+            const rfz = Math.cos(r.phys.heading);
+            r.phys.vx = rfx * launchSpd;
+            r.phys.vz = rfz * launchSpd;
+            r.phys.speedMs = launchSpd;
+            r.phys.totalSpeedMs = launchSpd;
+            r.speedMs = launchSpd;
+          }
+          this.syncBodyState();
+          this.emitSnapshot(true);
+        }
+
+        if (events.raceJustFinished) {
+          this.audio.playFinishFanfare();
+          this.audio.silenceEngine();
+          this.syncBodyState();
+          this.emitSnapshot(true);
+        }
+
+        const engineActive =
+          (phase === 'countdown' || phase === 'racing') && !this.playerPhysics.retired;
+        this.audio.updateEngine(
+          this.playerPhysics.rpmNorm,
+          inputs.throttle,
+          this.playerPhysics.gear,
+          this.playerPhysics.speedMs,
+          this.playerPhysics.slipRatio,
+          this.playerPhysics.surface,
+          this.playerPhysics.ersActive,
+          engineActive
+        );
+        this.audio.updateScrape(
+          engineActive ? this.playerPhysics.wallScrape : 0,
+          this.playerPhysics.speedMs
+        );
+
+        // Stereo rival F1 pass-by / overtake flyby sound when closely passing or being passed at high speed delta
+        if (phase === 'racing' && !this.playerPhysics.retired) {
+          const p = this.playerPhysics;
+          for (let i = 0; i < this.rivals.length; i++) {
+            const rv = this.rivals[i];
+            const dx = rv.x - p.x;
+            const dz = rv.z - p.z;
+            const distSq = dx * dx + dz * dz;
+            if (distSq < 85) {
+              const relSpd = Math.abs(p.speedMs - rv.speedMs);
+              if (relSpd > 14) {
+                const rx = -Math.cos(p.heading);
+                const rz = Math.sin(p.heading);
+                const latSide = (dx * rx + dz * rz) / Math.max(1, Math.sqrt(distSq));
+                this.audio.playRivalFlyby(relSpd, Math.max(-1, Math.min(1, latSide)));
+                break;
+              }
+            }
+          }
+        }
+      } else {
+        this.audio.silenceEngine();
+      }
+
+      // Sync visual 3D cars & animations
+      this.syncCarMeshes();
+      const rough =
+        this.playerPhysics.surface === 'kerb' ||
+        this.playerPhysics.surface === 'gravel' ||
+        this.playerPhysics.surface === 'grass';
+      updateCarRigAnimation(
+        this.playerRig,
+        this.playerPhysics.speedMs,
+        this.playerPhysics.steerAngle,
+        this.playerPhysics.aLong,
+        this.playerPhysics.aLat,
+        this.playerPhysics.drsActive,
+        inputs.brake > 0.15,
+        rough,
+        dt,
+        this.elapsed,
+        this.playerPhysics.brakeGlow,
+        this.playerPhysics.frontWingDamage,
+        this.playerPhysics.impactJolt,
+        this.playerPhysics.detachedWheels
+      );
+
+      // Distance-culled rival rig animation for fast 23-car performance on mobile GPUs (Realme 7i)
+      const px = this.playerPhysics.x;
+      const pz = this.playerPhysics.z;
+      const maxAnimDistSq = 210 * 210;
+      for (let i = 0; i < this.rivals.length; i++) {
+        const r = this.rivals[i];
+        const rig = this.rivalRigs[i];
+        if (!rig) continue;
+        const dSq = (r.x - px) * (r.x - px) + (r.z - pz) * (r.z - pz);
+        if (dSq > maxAnimDistSq) continue;
+        updateCarRigAnimation(
+          rig,
+          r.speedMs,
+          r.steerAngle,
+          r.phys.aLong,
+          r.phys.aLat,
+          r.drsActive,
+          r.braking,
+          r.phys.surface !== 'asphalt',
+          dt,
+          this.elapsed,
+          r.brakeGlow,
+          r.phys.frontWingDamage,
+          r.phys.impactJolt,
+          r.phys.detachedWheels
+        );
+      }
+
+      // Pooled Zero-GC particle effects: titanium floor sparks + tire lockup smoke + gravel dust
+      if (phase === 'racing') {
+        const p = this.playerPhysics;
+        const fx = Math.sin(p.heading);
+        const fz = Math.cos(p.heading);
+        const rx = -fz;
+        const rz = fx;
+        if (p.bottoming > 0.34 || p.wallImpact > 0.12) {
+          const sparkCount = p.wallImpact > 0.12 ? 4 : 1;
+          for (let sp = 0; sp < sparkCount; sp++) {
+            const side = (Math.random() - 0.5) * 0.7;
+            this.particles.emitSpark(
+              p.x - fx * 1.45 + rx * side,
+              p.y + 0.12,
+              p.z - fz * 1.45 + rz * side,
+              -fx * (14 + Math.random() * 10) + (Math.random() - 0.5) * 3,
+              1.6 + Math.random() * 2.8,
+              -fz * (14 + Math.random() * 10) + (Math.random() - 0.5) * 3,
+              p.heading,
+              0.85 + Math.random() * 0.65
+            );
+          }
+        }
+        if ((p.surface === 'gravel' || p.surface === 'grass') && Math.abs(p.speedMs) > 6) {
+          const dustCol = p.surface === 'gravel' ? 0xc2ab87 : 0x5c7544;
+          const side = Math.random() > 0.5 ? 0.8 : -0.8;
+          this.particles.emitDust(
+            p.x - fx * 1.7 + rx * side,
+            p.y + 0.24,
+            p.z - fz * 1.7 + rz * side,
+            -fx * 2 + (Math.random() - 0.5) * 2.2,
+            1.4 + Math.random() * 1.2,
+            -fz * 2 + (Math.random() - 0.5) * 2.2,
+            dustCol,
+            1.25
+          );
+        } else if (p.brakeLockup > 0.22 && Math.abs(p.speedMs) > 14) {
+          // Front tire brake lockup white smoke plume
+          const frontSide = Math.random() > 0.5 ? 0.82 : -0.82;
+          this.particles.emitDust(
+            p.x + fx * 1.45 + rx * frontSide,
+            p.y + 0.20,
+            p.z + fz * 1.45 + rz * frontSide,
+            (Math.random() - 0.5) * 1.4,
+            0.8 + Math.random() * 0.7,
+            (Math.random() - 0.5) * 1.4,
+            0xf1f5f9,
+            1.05
+          );
+        } else if ((p.slipRatio > 0.22 || p.powerOversteer > 0.24) && Math.abs(p.speedMs) > 10) {
+          const side = p.aLat >= 0 ? -0.75 : 0.75;
+          this.particles.emitDust(
+            p.x - fx * 1.6 + rx * side,
+            p.y + 0.22,
+            p.z - fz * 1.6 + rz * side,
+            (Math.random() - 0.5) * 1.2,
+            0.9 + Math.random() * 0.8,
+            (Math.random() - 0.5) * 1.2,
+            0xe2e8f0,
+            0.95
+          );
+        }
+      }
+      this.particles.update(dt);
+
+      this.updateSunForPlayer();
+      this.updateCamera(dt);
+
+      const speedNorm =
+        this.session.phase === 'racing'
+          ? Math.min(1, Math.max(0, (Math.abs(this.playerPhysics.speedMs) - 38) / 56))
+          : 0;
+      this.speedOverlay.update(
+        this.elapsed,
+        speedNorm,
+        this.playerPhysics.drsActive || this.playerPhysics.ersActive
+      );
+      this.skyDome.update(this.elapsed, this.camera.position);
+      this.renderer.render(this.scene, this.camera);
+
+      if (this.session.phase === 'countdown' || this.session.phase === 'racing') {
+        this.emitSnapshot(false);
+      }
+
+      if (this.isSoftwareGl) {
+        this.afterDraw(tick);
+      } else {
+        this.frameId = requestAnimationFrame(tick);
+      }
+    };
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(tick);
+    } else {
+      this.frameId = requestAnimationFrame(tick);
+    }
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.timerId);
+    window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleBlur);
+    document.addEventListener('visibilitychange', this.handleVisibility);
+
+    const canvas = this.renderer.domElement;
+    canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+
+    this.audio.dispose();
+    this.particles.dispose();
+    this.skyDome.dispose();
+    this.speedOverlay.dispose();
+    this.playerRig.dispose();
+    this.rivalRigs.forEach((r) => r.dispose());
+    for (const remote of this.remoteHumans.values()) {
+      this.disposeRemoteEntity(remote);
+    }
+    this.remoteHumans.clear();
+    this.scenery.dispose();
+    this.textures.dispose();
+    this.renderer.dispose();
+    if (canvas.parentElement === this.container) {
+      this.container.removeChild(canvas);
+    }
+  }
+}
+
+export { SERIES_PHYSICS, CAR_SERIES_SPECS };

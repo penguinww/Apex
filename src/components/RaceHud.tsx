@@ -1,0 +1,558 @@
+import { Pause, RotateCcw, Smartphone, Volume2, VolumeX } from 'lucide-react';
+import { TIRE_COMPOUNDS } from '../game/physics';
+import { formatRaceTime } from '../game/raceRules';
+import type { RaceHudSnapshot } from '../game/raceEngine';
+
+interface RaceHudProps {
+  snapshot: RaceHudSnapshot;
+  showTouchControls: boolean;
+  careerBadge?: string | null;
+  multiplayerBadge?: string | null;
+  manualRotate: boolean;
+  onToggleRotate: () => void;
+  onToggleMuted: () => void;
+  onTogglePause: () => void;
+  onRestart: () => void;
+}
+
+const RPM_SEGMENTS = 12;
+
+function getTireHealthColorHex(health: number): string {
+  if (health >= 75) return '#22c55e'; // Optimal green
+  if (health >= 45) return '#eab308'; // Good yellow
+  if (health >= 20) return '#f97316'; // Worn orange
+  return '#ef4444'; // Critical red
+}
+
+function getTireStatusClass(status: RaceHudSnapshot['tireStatus']): string {
+  switch (status) {
+    case 'OPTIMAL':
+      return 'text-emerald-400';
+    case 'GOOD':
+      return 'text-amber-300';
+    case 'WORN':
+      return 'text-orange-400';
+    case 'CRITICAL':
+      return 'text-red-400 animate-pulse';
+  }
+}
+
+export function RaceHud({
+  snapshot,
+  showTouchControls,
+  careerBadge,
+  multiplayerBadge,
+  manualRotate,
+  onToggleRotate,
+  onToggleMuted,
+  onTogglePause,
+  onRestart,
+}: RaceHudProps) {
+  const showStartLights =
+    snapshot.phase === 'countdown' || snapshot.lightsBannerTimer > 0;
+  const activeRpmCount = Math.round(snapshot.rpmNorm * RPM_SEGMENTS);
+  const gearLabel =
+    snapshot.gear < 0 ? 'R' : snapshot.gear === 0 ? 'N' : String(snapshot.gear);
+
+  // Optimal launch RPM window: 65%..91%
+  const launchInSweetSpot = snapshot.rpmNorm >= 0.65 && snapshot.rpmNorm <= 0.91;
+
+  const compoundSpec = TIRE_COMPOUNDS[snapshot.tireCompound];
+  const tireHex = getTireHealthColorHex(snapshot.tireHealth);
+  const surfaceHighWear = snapshot.surface !== 'asphalt';
+
+  return (
+    <div
+      data-testid="race-hud"
+      className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between p-2 sm:p-3.5"
+    >
+      {/* Top Perimeter Row: Left Position/Lap + 2D Circuit Map | Center Start Lights | Right Timing/Utility */}
+      <div className="flex items-start justify-between gap-2">
+        {/* Top-Left Stack: Broadcast Position/Lap Strip + 2D Circuit Minimap */}
+        <div className="flex flex-col items-start gap-1.5">
+          <div className="flex items-center gap-2.5 rounded-md border border-white/15 bg-[#0b0f16]/88 px-3 py-1.5 shadow-lg">
+            <div className="flex items-baseline gap-1">
+              <span className="text-[10px] font-bold tracking-widest text-slate-400">POS</span>
+              <span
+                data-testid="hud-position"
+                className="font-display text-2xl font-bold leading-none text-white tabular-nums"
+              >
+                P{snapshot.position}
+              </span>
+              <span className="font-telemetry text-xs text-slate-400">/{snapshot.totalCars}</span>
+            </div>
+
+            <div className="h-5 w-px bg-white/12" />
+
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-[10px] font-bold tracking-widest text-slate-400">LAP</span>
+              <span
+                data-testid="hud-lap"
+                className="font-display text-xl font-bold leading-none text-white tabular-nums"
+              >
+                {snapshot.currentLap}/{snapshot.totalLaps}
+              </span>
+            </div>
+
+            <div className="hidden h-5 w-px bg-white/12 lg:block" />
+
+            <div className="hidden max-w-[175px] truncate text-xs font-semibold tracking-wide text-slate-200 lg:block">
+              {snapshot.cornerName}
+            </div>
+
+            {careerBadge && (
+              <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-telemetry text-[10px] font-bold tracking-wider text-amber-300 border border-amber-400/40">
+                {careerBadge}
+              </span>
+            )}
+
+            {multiplayerBadge && (
+              <span
+                data-testid="hud-multiplayer-badge"
+                className="rounded border border-cyan-400/50 bg-cyan-500/20 px-1.5 py-0.5 font-telemetry text-[10px] font-bold tracking-wider text-cyan-200"
+              >
+                {multiplayerBadge}
+              </span>
+            )}
+
+            {snapshot.inDrsZone && (
+              <span
+                className={`rounded px-1.5 py-0.5 font-telemetry text-[10px] font-bold tracking-wider ${
+                  snapshot.drsActive
+                    ? 'bg-emerald-400 text-slate-950'
+                    : 'border border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                }`}
+              >
+                DRS
+              </span>
+            )}
+
+            {snapshot.slipstreamActive && (
+              <span className="rounded bg-amber-400 px-1.5 py-0.5 font-telemetry text-[10px] font-bold tracking-wider text-slate-950">
+                TOW
+              </span>
+            )}
+          </div>
+
+          {/* 2D Circuit Minimap with Live Car Telemetry Dots */}
+          <div
+            data-testid="circuit-minimap"
+            className="flex items-center gap-2 rounded-lg border border-white/15 bg-[#0b0f16]/84 p-1.5 shadow-lg"
+          >
+            <svg
+              viewBox="0 0 100 100"
+              className="h-16 w-16 shrink-0 sm:h-20 sm:w-20"
+              aria-label={`${snapshot.circuitName} 2D Circuit Map`}
+            >
+              {/* Track Asphalt Border */}
+              <polygon
+                points={snapshot.mapTrackPoints}
+                fill="none"
+                stroke="rgba(15, 23, 42, 0.95)"
+                strokeWidth="6.5"
+                strokeLinejoin="round"
+              />
+              {/* Track Centerline Ribbon */}
+              <polygon
+                points={snapshot.mapTrackPoints}
+                fill="none"
+                stroke="rgba(226, 232, 240, 0.72)"
+                strokeWidth="2.8"
+                strokeLinejoin="round"
+              />
+              {/* Start/Finish Marker */}
+              <circle
+                cx={snapshot.mapStartX}
+                cy={snapshot.mapStartY}
+                r="3.1"
+                fill="#ffffff"
+                stroke="#090d14"
+                strokeWidth="1.2"
+              />
+              {/* Live Rival, Remote Human & Player Markers */}
+              {snapshot.miniDots.map((dot, idx) =>
+                dot.isPlayer ? null : dot.isHuman ? (
+                  <g key={`human-${idx}`}>
+                    <circle
+                      cx={dot.x}
+                      cy={dot.y}
+                      r="4.6"
+                      fill="rgba(34, 211, 238, 0.32)"
+                    />
+                    <circle
+                      cx={dot.x}
+                      cy={dot.y}
+                      r="3.0"
+                      fill={dot.color}
+                      stroke="#22d3ee"
+                      strokeWidth="1.2"
+                    />
+                  </g>
+                ) : (
+                  <circle
+                    key={`rival-${idx}`}
+                    cx={dot.x}
+                    cy={dot.y}
+                    r="2.4"
+                    fill={dot.color}
+                    stroke="#090d14"
+                    strokeWidth="0.8"
+                  />
+                )
+              )}
+              {snapshot.miniDots
+                .filter((d) => d.isPlayer)
+                .map((dot, idx) => (
+                  <g key={`player-${idx}`}>
+                    <circle
+                      cx={dot.x}
+                      cy={dot.y}
+                      r="5.2"
+                      fill="rgba(220, 7, 0, 0.35)"
+                    />
+                    <circle
+                      cx={dot.x}
+                      cy={dot.y}
+                      r="3.4"
+                      fill="#dc0700"
+                      stroke="#ffffff"
+                      strokeWidth="1.3"
+                    />
+                  </g>
+                ))}
+            </svg>
+
+            <div className="hidden flex-col gap-0.5 pr-1 sm:flex">
+              <span className="text-[9px] font-bold tracking-widest text-slate-400 uppercase">
+                {snapshot.circuitName}
+              </span>
+              <span className="max-w-[115px] truncate font-telemetry text-[10px] font-semibold text-slate-200">
+                {snapshot.cornerName}
+              </span>
+              <span className="font-telemetry text-[10px] text-slate-400">
+                AI: <strong className="text-slate-200 uppercase">{snapshot.aiDifficulty}</strong>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Top-Center: FIA 5-Red-Light Start Gantry + Launch RPM */}
+        {showStartLights && (
+          <div
+            data-testid="fia-start-lights"
+            className="flex flex-col items-center rounded-lg border border-white/20 bg-[#0b0f16]/94 px-3.5 py-2 shadow-2xl"
+          >
+            <div className="flex items-center gap-2">
+              {[1, 2, 3, 4, 5].map((pod) => {
+                const litRed = snapshot.phase === 'countdown' && pod <= snapshot.redLights;
+                const litGreen = snapshot.lightsOut && snapshot.lightsBannerTimer > 0;
+                return (
+                  <div
+                    key={pod}
+                    className="flex flex-col gap-1 rounded border border-white/15 bg-[#151a22] p-1"
+                  >
+                    <span
+                      className={`h-3 w-3 rounded-full transition-colors sm:h-3.5 sm:w-3.5 ${
+                        litGreen
+                          ? 'bg-[#22ff55] shadow-[0_0_12px_#22ff55]'
+                          : litRed
+                          ? 'bg-[#ff1b1b] shadow-[0_0_12px_#ff1b1b]'
+                          : 'bg-[#2b1012]'
+                      }`}
+                    />
+                    <span
+                      className={`h-3 w-3 rounded-full transition-colors sm:h-3.5 sm:w-3.5 ${
+                        litGreen
+                          ? 'bg-[#22ff55] shadow-[0_0_12px_#22ff55]'
+                          : litRed
+                          ? 'bg-[#ff1b1b] shadow-[0_0_12px_#ff1b1b]'
+                          : 'bg-[#2b1012]'
+                      }`}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            {snapshot.phase === 'countdown' ? (
+              <div className="mt-1.5 flex w-full flex-col items-center gap-1">
+                <div className="flex w-full items-center justify-between gap-3 whitespace-nowrap text-[10px] font-bold tracking-wider">
+                  <span className="text-slate-400">HOLD GAS FOR LAUNCH</span>
+                  <span className={launchInSweetSpot ? 'text-emerald-400' : 'text-amber-300'}>
+                    {launchInSweetSpot ? 'OPTIMAL RPM' : `${Math.round(snapshot.rpmNorm * 100)}%`}
+                  </span>
+                </div>
+                <div className="relative h-1.5 w-44 overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="absolute inset-y-0 bg-emerald-500/35"
+                    style={{ left: '65%', width: '26%' }}
+                  />
+                  <div
+                    className={`h-full transition-all duration-75 ${
+                      launchInSweetSpot
+                        ? 'bg-emerald-400'
+                        : snapshot.rpmNorm > 0.91
+                        ? 'bg-red-500'
+                        : 'bg-amber-400'
+                    }`}
+                    style={{ width: `${Math.round(snapshot.rpmNorm * 100)}%` }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="mt-1 font-display text-sm font-bold tracking-widest text-emerald-400">
+                LIGHTS OUT!
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Top-Right: Live Lap Timer + Compact Utility Controls */}
+        <div className="flex shrink-0 items-center gap-2">
+          <div className="hidden items-center gap-3 whitespace-nowrap rounded-md border border-white/15 bg-[#0b0f16]/86 px-3 py-1.5 shadow-lg lg:flex">
+            <div className="text-right">
+              <div className="text-[9px] font-bold tracking-widest text-slate-400">LAP TIME</div>
+              <div
+                data-testid="hud-lap-time"
+                className="font-telemetry text-sm font-bold tabular-nums text-white"
+              >
+                {formatRaceTime(snapshot.currentLapTimeSec)}
+              </div>
+            </div>
+            <div className="h-6 w-px bg-white/12" />
+            <div className="text-right">
+              <div className="text-[9px] font-bold tracking-widest text-slate-400">BEST</div>
+              <div className="font-telemetry text-sm font-bold tabular-nums text-emerald-300">
+                {formatRaceTime(snapshot.bestLapTimeSec)}
+              </div>
+            </div>
+          </div>
+
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleRotate();
+              }}
+              aria-label={manualRotate ? 'Exit Rotated Landscape' : 'Rotate Landscape'}
+              aria-pressed={manualRotate}
+              title="Rotate Screen"
+              data-testid="hud-rotate-btn"
+              className={`flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border ${
+                manualRotate
+                  ? 'border-amber-400 bg-amber-400/25 text-amber-200'
+                  : 'border-white/18 bg-[#0b0f16]/88 text-slate-200 hover:bg-[#192130] hover:text-white'
+              }`}
+            >
+              <Smartphone className="h-4 w-4 rotate-90" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleMuted();
+              }}
+              aria-label={snapshot.muted ? 'Unmute Audio' : 'Mute Audio'}
+              title="Toggle Sound [M]"
+              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border border-white/18 bg-[#0b0f16]/88 text-slate-200 hover:bg-[#192130] hover:text-white"
+            >
+              {snapshot.muted ? (
+                <VolumeX className="h-4 w-4 text-slate-400" aria-hidden="true" />
+              ) : (
+                <Volume2 className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onRestart();
+              }}
+              aria-label="Restart Race"
+              title="Restart [R]"
+              className="hidden h-9 w-9 cursor-pointer items-center justify-center rounded-md border border-white/18 bg-[#0b0f16]/88 text-slate-200 hover:bg-[#192130] hover:text-white lg:flex"
+            >
+              <RotateCcw className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onTogglePause();
+              }}
+              aria-label="Pause Race"
+              title="Pause [P / Esc]"
+              data-testid="hud-pause-btn"
+              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border border-white/18 bg-[#0b0f16]/88 text-slate-200 hover:bg-[#192130] hover:text-white"
+            >
+              <Pause className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Transient Event Callouts (Launch Rating / Lap Banner) */}
+      {(snapshot.launchNotice || snapshot.lapNotice) && (
+        <div
+          data-testid="hud-event-banner"
+          className="mx-auto mt-1 rounded border border-white/20 bg-[#0b0f16]/90 px-4 py-1 text-center font-display text-xs font-bold tracking-widest text-amber-300 shadow-lg sm:text-sm"
+        >
+          {snapshot.launchNotice || snapshot.lapNotice}
+        </div>
+      )}
+
+      {/* Bottom Telemetry & Tire Strategy Pod: Centered cleanly between left & right touch controllers */}
+      <div
+        className={`mx-auto flex w-fit flex-col items-center gap-1 rounded-lg border border-white/16 bg-[#0b0f16]/90 px-2.5 py-1.5 shadow-xl sm:px-3.5 sm:py-2 ${
+          showTouchControls ? 'mb-0' : 'mb-1'
+        }`}
+      >
+        {/* 12-LED F1 Shift Lights Strip */}
+        <div className="flex items-center gap-1" aria-hidden="true">
+          {Array.from({ length: RPM_SEGMENTS }, (_, idx) => {
+            const lit = idx < activeRpmCount;
+            const color =
+              idx < 4
+                ? lit
+                  ? 'bg-emerald-400'
+                  : 'bg-emerald-950/60'
+                : idx < 8
+                ? lit
+                  ? 'bg-[#ff2b2b]'
+                  : 'bg-red-950/60'
+                : lit
+                ? 'bg-sky-400'
+                : 'bg-sky-950/60';
+            return <span key={idx} className={`h-1.5 w-2 rounded-xs sm:w-3 ${color}`} />;
+          })}
+        </div>
+
+        {/* Speed · Gear · ERS · Tire Wear Strategy Pod */}
+        <div className="flex items-center gap-2 sm:gap-3">
+          {/* Speed Readout */}
+          <div className="flex items-baseline gap-1">
+            <span
+              data-testid="hud-speed"
+              className="font-display text-2xl font-bold leading-none text-white tabular-nums sm:text-3xl"
+            >
+              {snapshot.speedKmh}
+            </span>
+            <span className="text-[9px] font-bold tracking-wider text-slate-400">KM/H</span>
+          </div>
+
+          <div className="h-6 w-px bg-white/14" />
+
+          {/* Gear Readout */}
+          <div className="flex flex-col items-center">
+            <span className="text-[8px] font-bold tracking-widest text-slate-400">GEAR</span>
+            <span
+              data-testid="hud-gear"
+              className="font-display text-lg font-bold leading-none text-amber-400 tabular-nums sm:text-xl"
+            >
+              {gearLabel}
+            </span>
+          </div>
+
+          {!showTouchControls && (
+            <>
+              <div className="hidden h-6 w-px bg-white/14 sm:block" />
+
+              {/* ERS Battery */}
+              <div className="hidden w-16 sm:block sm:w-20">
+                <div className="flex items-center justify-between text-[9px] font-bold tracking-wider">
+                  <span className={snapshot.ersActive ? 'text-cyan-300' : 'text-slate-400'}>ERS</span>
+                  <span className="font-telemetry text-slate-200">{snapshot.ersBattery}%</span>
+                </div>
+                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/12">
+                  <div
+                    className={`h-full transition-all duration-100 ${
+                      snapshot.ersActive ? 'bg-cyan-300' : 'bg-cyan-500'
+                    }`}
+                    style={{ width: `${snapshot.ersBattery}%` }}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          <div className="h-6 w-px bg-white/14" />
+
+          {/* Tire Wear & Surface Strategy Status Pod */}
+          <div
+            data-testid="hud-tire-pod"
+            className="flex items-center gap-2"
+          >
+            {/* 4-Wheel F1 Tire Condition Diagram + Compound Badge */}
+            <div className="relative flex items-center justify-center">
+              <div className="grid grid-cols-2 gap-0.5 rounded border border-white/10 bg-slate-900/90 p-1">
+                {[0, 1, 2, 3].map((wheelIdx) => (
+                  <span
+                    key={wheelIdx}
+                    className="h-2 w-1.5 rounded-[1px] transition-colors"
+                    style={{ backgroundColor: tireHex }}
+                  />
+                ))}
+              </div>
+              <span
+                title={`${compoundSpec.label} Compound`}
+                className="ml-1 flex h-4 w-4 items-center justify-center rounded-full border text-[9px] font-extrabold"
+                style={{
+                  borderColor: compoundSpec.colorHex,
+                  color: compoundSpec.colorHex,
+                }}
+              >
+                {compoundSpec.badge}
+              </span>
+            </div>
+
+            {/* Tire Health % + Status + Surface Wear Factor */}
+            <div className="flex min-w-[70px] flex-col sm:min-w-[80px]">
+              <div className="flex items-center justify-between gap-1 text-[9px] font-bold tracking-wider">
+                <span
+                  data-testid="hud-tire-status"
+                  className={getTireStatusClass(snapshot.tireStatus)}
+                >
+                  {snapshot.tireStatus}
+                </span>
+                <span
+                  data-testid="hud-tire-health"
+                  className="font-telemetry text-slate-100 tabular-nums"
+                >
+                  {snapshot.tireHealth}%
+                </span>
+              </div>
+              <div className="mt-0.5 h-1.5 w-full overflow-hidden rounded-full bg-white/12">
+                <div
+                  className="h-full transition-all duration-150"
+                  style={{
+                    width: `${snapshot.tireHealth}%`,
+                    backgroundColor: tireHex,
+                  }}
+                />
+              </div>
+              <div className="mt-0.5 flex items-center justify-between text-[8px] font-semibold tracking-wider">
+                <span
+                  data-testid="hud-surface"
+                  className={
+                    surfaceHighWear ? 'text-amber-300 uppercase' : 'text-slate-400 uppercase'
+                  }
+                >
+                  {snapshot.surface}
+                </span>
+                <span className="text-slate-400">{snapshot.tireTemp}°C</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

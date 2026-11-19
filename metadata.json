@@ -1,0 +1,6 @@
+{
+  "name": "Apex GP — Silverstone 3D",
+  "description": "3D Formula 1 car and Silverstone GP circuit visual showcase with GLB car model, procedural PBR scenery, custom GLSL sky and speed shaders, and free orbit camera.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

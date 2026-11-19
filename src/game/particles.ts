@@ -1,0 +1,689 @@
+import * as THREE from 'three';
+
+interface ParticleSlot {
+  active: boolean;
+  life: number;
+  maxLife: number;
+  px: number;
+  py: number;
+  pz: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  yaw: number;
+  scale: number;
+  heat: number; // 1.0 = white-hot collision spark, 0.7 = floor skid spark
+}
+
+function createSlots(count: number): ParticleSlot[] {
+  const arr: ParticleSlot[] = [];
+  for (let i = 0; i < count; i++) {
+    arr.push({
+      active: false,
+      life: 0,
+      maxLife: 0.3,
+      px: 0,
+      py: -999,
+      pz: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      yaw: 0,
+      scale: 0,
+      heat: 1.0,
+    });
+  }
+  return arr;
+}
+
+export interface CollisionSparkBurstOptions {
+  x: number;
+  y: number;
+  z: number;
+  normalX: number;
+  normalZ: number;
+  carVx: number;
+  carVz: number;
+  intensity: number; // 0..1 normalized collision or scrape intensity
+  source: 'opponent' | 'barrier';
+}
+
+export interface RaceParticleSystem {
+  emitSpark: (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    yaw: number,
+    scale?: number,
+    heat?: number
+  ) => void;
+  emitCollisionSparks: (opts: CollisionSparkBurstOptions) => number;
+  emitDust: (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    colorHex: number,
+    scale?: number
+  ) => void;
+  emitDebris: (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    colorHex?: number,
+    scale?: number
+  ) => void;
+  emitDetachedWheel: (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number
+  ) => void;
+  getActiveSparkCount: () => number;
+  getTotalCollisionSparksEmitted: () => number;
+  update: (dt: number) => void;
+  clear: () => void;
+  dispose: () => void;
+}
+
+/**
+ * Zero-GC pooled InstancedMesh particle emitters for:
+ * - High-velocity 3D velocity-aligned collision sparks (with thermal white->gold->ember color cooling & asphalt ricochet bounce)
+ * - Additive collision impact flash bursts at the point of contact with opponents or barriers
+ * - Titanium floor skid sparks
+ * - Tire smoke / off-track gravel dust puffs
+ * - Tumbling carbon-fiber crash debris shards
+ * - Full-size 3D detached F1 tires that bounce down the track on 200+ km/h crashes.
+ */
+export function createRaceParticleSystem(
+  scene: THREE.Scene,
+  isSoftwareGl: boolean
+): RaceParticleSystem {
+  const sparkCapacity = isSoftwareGl ? 110 : 220;
+  const flashCapacity = isSoftwareGl ? 12 : 24;
+  const dustCapacity = isSoftwareGl ? 24 : 48;
+  const debrisCapacity = isSoftwareGl ? 20 : 40;
+  const wheelCapacity = 8;
+
+  // Elongated 3D spark streak aligned along +Z (oriented dynamically along velocity vector)
+  const sparkGeo = new THREE.BoxGeometry(0.052, 0.042, 0.58);
+  const sparkMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.96,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const sparkMesh = new THREE.InstancedMesh(sparkGeo, sparkMat, sparkCapacity);
+  sparkMesh.frustumCulled = false;
+  scene.add(sparkMesh);
+
+  // Additive impact flash burst at the exact collision contact point (opponent or barrier)
+  const flashGeo = new THREE.IcosahedronGeometry(0.42, 1);
+  const flashMat = new THREE.MeshBasicMaterial({
+    color: 0xfff3b0,
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const flashMesh = new THREE.InstancedMesh(flashGeo, flashMat, flashCapacity);
+  flashMesh.frustumCulled = false;
+  scene.add(flashMesh);
+
+  const dustGeo = new THREE.DodecahedronGeometry(0.28, 1);
+  const dustMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.30,
+    depthWrite: false,
+  });
+  const dustMesh = new THREE.InstancedMesh(dustGeo, dustMat, dustCapacity);
+  dustMesh.frustumCulled = false;
+  scene.add(dustMesh);
+
+  // Sharp carbon-fiber / aero winglet shard geometry for crash debris
+  const debrisGeo = new THREE.BoxGeometry(0.16, 0.025, 0.24);
+  const debrisMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.38,
+    metalness: 0.32,
+  });
+  const debrisMesh = new THREE.InstancedMesh(debrisGeo, debrisMat, debrisCapacity);
+  debrisMesh.frustumCulled = false;
+  scene.add(debrisMesh);
+
+  // Full-size 3D F1 tire + inner wheel rim for 200+ km/h wheel detachment crashes
+  const wheelGeo = new THREE.CylinderGeometry(0.355, 0.355, 0.34, 18);
+  wheelGeo.rotateZ(Math.PI / 2);
+  const wheelMat = new THREE.MeshStandardMaterial({
+    color: 0x16181c,
+    roughness: 0.86,
+    metalness: 0.08,
+  });
+  const wheelMesh = new THREE.InstancedMesh(wheelGeo, wheelMat, wheelCapacity);
+  wheelMesh.frustumCulled = false;
+  scene.add(wheelMesh);
+
+  const rimGeo = new THREE.CylinderGeometry(0.21, 0.21, 0.36, 14);
+  rimGeo.rotateZ(Math.PI / 2);
+  const rimMat = new THREE.MeshStandardMaterial({
+    color: 0xdc0700,
+    roughness: 0.32,
+    metalness: 0.78,
+  });
+  const rimMesh = new THREE.InstancedMesh(rimGeo, rimMat, wheelCapacity);
+  rimMesh.frustumCulled = false;
+  scene.add(rimMesh);
+
+  const sparkSlots = createSlots(sparkCapacity);
+  const flashSlots = createSlots(flashCapacity);
+  const dustSlots = createSlots(dustCapacity);
+  const debrisSlots = createSlots(debrisCapacity);
+  const wheelSlots = createSlots(wheelCapacity);
+  let sparkCursor = 0;
+  let flashCursor = 0;
+  let dustCursor = 0;
+  let debrisCursor = 0;
+  let wheelCursor = 0;
+  let totalCollisionSparksEmitted = 0;
+
+  const dummy = new THREE.Object3D();
+  const tempColor = new THREE.Color();
+  const colWhiteHot = new THREE.Color(0xffffff);
+  const colGoldHot = new THREE.Color(0xffbe0b);
+  const colEmberCool = new THREE.Color(0xff4d00);
+
+  // Initialize hidden matrices cleanly
+  const hideAll = () => {
+    dummy.position.set(0, -999, 0);
+    dummy.scale.setScalar(0);
+    dummy.updateMatrix();
+    for (let i = 0; i < sparkCapacity; i++) {
+      sparkSlots[i].active = false;
+      sparkMesh.setMatrixAt(i, dummy.matrix);
+      tempColor.setHex(0xffe17d);
+      sparkMesh.setColorAt(i, tempColor);
+    }
+    for (let i = 0; i < flashCapacity; i++) {
+      flashSlots[i].active = false;
+      flashMesh.setMatrixAt(i, dummy.matrix);
+      tempColor.setHex(0xfff3b0);
+      flashMesh.setColorAt(i, tempColor);
+    }
+    for (let i = 0; i < dustCapacity; i++) {
+      dustSlots[i].active = false;
+      dustMesh.setMatrixAt(i, dummy.matrix);
+      tempColor.setHex(0xd4d8de);
+      dustMesh.setColorAt(i, tempColor);
+    }
+    for (let i = 0; i < debrisCapacity; i++) {
+      debrisSlots[i].active = false;
+      debrisMesh.setMatrixAt(i, dummy.matrix);
+      tempColor.setHex(0x1b2028);
+      debrisMesh.setColorAt(i, tempColor);
+    }
+    for (let i = 0; i < wheelCapacity; i++) {
+      wheelSlots[i].active = false;
+      wheelMesh.setMatrixAt(i, dummy.matrix);
+      rimMesh.setMatrixAt(i, dummy.matrix);
+    }
+    sparkMesh.instanceMatrix.needsUpdate = true;
+    flashMesh.instanceMatrix.needsUpdate = true;
+    dustMesh.instanceMatrix.needsUpdate = true;
+    debrisMesh.instanceMatrix.needsUpdate = true;
+    wheelMesh.instanceMatrix.needsUpdate = true;
+    rimMesh.instanceMatrix.needsUpdate = true;
+    if (sparkMesh.instanceColor) sparkMesh.instanceColor.needsUpdate = true;
+    if (flashMesh.instanceColor) flashMesh.instanceColor.needsUpdate = true;
+    if (dustMesh.instanceColor) dustMesh.instanceColor.needsUpdate = true;
+    if (debrisMesh.instanceColor) debrisMesh.instanceColor.needsUpdate = true;
+  };
+  hideAll();
+
+  const spawnSingleSpark = (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    yaw: number,
+    scale = 1,
+    heat = 1.0,
+    maxLifeOverride?: number
+  ) => {
+    const idx = sparkCursor;
+    sparkCursor = (sparkCursor + 1) % sparkCapacity;
+    const slot = sparkSlots[idx];
+    slot.active = true;
+    slot.life = 0;
+    slot.maxLife = maxLifeOverride ?? (0.26 + Math.random() * 0.24);
+    slot.px = x;
+    slot.py = Math.max(0.05, y);
+    slot.pz = z;
+    slot.vx = vx;
+    slot.vy = vy;
+    slot.vz = vz;
+    slot.yaw = yaw;
+    slot.scale = scale;
+    slot.heat = heat;
+
+    // Initial white-hot or golden-hot spark color
+    tempColor.copy(heat > 0.85 ? colWhiteHot : colGoldHot);
+    sparkMesh.setColorAt(idx, tempColor);
+    if (sparkMesh.instanceColor) sparkMesh.instanceColor.needsUpdate = true;
+  };
+
+  const spawnImpactFlash = (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vz: number,
+    scale: number,
+    colorHex: number
+  ) => {
+    const idx = flashCursor;
+    flashCursor = (flashCursor + 1) % flashCapacity;
+    const slot = flashSlots[idx];
+    slot.active = true;
+    slot.life = 0;
+    slot.maxLife = 0.14;
+    slot.px = x;
+    slot.py = Math.max(0.18, y);
+    slot.pz = z;
+    slot.vx = vx * 0.25;
+    slot.vy = 0.4;
+    slot.vz = vz * 0.25;
+    slot.yaw = Math.random() * Math.PI * 2;
+    slot.scale = scale;
+    tempColor.setHex(colorHex);
+    flashMesh.setColorAt(idx, tempColor);
+    if (flashMesh.instanceColor) flashMesh.instanceColor.needsUpdate = true;
+  };
+
+  return {
+    emitSpark: (x, y, z, vx, vy, vz, yaw, scale = 1, heat = 0.78) => {
+      spawnSingleSpark(x, y, z, vx, vy, vz, yaw, scale, heat);
+    },
+
+    emitCollisionSparks: (opts: CollisionSparkBurstOptions): number => {
+      const clampedIntensity = Math.max(0.18, Math.min(1.25, opts.intensity));
+      const nLen = Math.hypot(opts.normalX, opts.normalZ) || 1;
+      const nx = opts.normalX / nLen;
+      const nz = opts.normalZ / nLen;
+      // Tangent vector perpendicular to collision normal
+      const tx = -nz;
+      const tz = nx;
+
+      // Number of sparks scales with collision intensity and source
+      const baseCount = opts.source === 'opponent' ? 16 : 14;
+      const extraCount = Math.round(clampedIntensity * (opts.source === 'opponent' ? 26 : 22));
+      const count = isSoftwareGl
+        ? Math.max(8, Math.round((baseCount + extraCount) * 0.6))
+        : baseCount + extraCount;
+
+      // Emit an immediate bright impact flash at the exact collision contact point
+      if (clampedIntensity >= 0.25) {
+        const flashColor = opts.source === 'opponent' ? 0xfff6cc : 0xffd166;
+        spawnImpactFlash(
+          opts.x,
+          opts.y,
+          opts.z,
+          opts.carVx,
+          opts.carVz,
+          0.75 + clampedIntensity * 1.45,
+          flashColor
+        );
+      }
+
+      const carSpeed = Math.hypot(opts.carVx, opts.carVz);
+      const baseHeading = Math.atan2(opts.carVx || nx, opts.carVz || nz);
+
+      for (let i = 0; i < count; i++) {
+        // Fan of high-speed titanium sparks spraying outward along normal, tangent, and forward momentum
+        const fanAngle = (Math.random() - 0.5) * 2.5;
+        const cosA = Math.cos(fanAngle);
+        const sinA = Math.sin(fanAngle);
+        const dirX = nx * cosA + tx * sinA;
+        const dirZ = nz * cosA + tz * sinA;
+
+        const burstSpeed = (6.5 + Math.random() * 19.5) * (0.55 + clampedIntensity * 0.75);
+        const carryFactor = 0.35 + Math.random() * 0.38;
+        const vx = opts.carVx * carryFactor + dirX * burstSpeed + (Math.random() - 0.5) * 5.5;
+        const vz = opts.carVz * carryFactor + dirZ * burstSpeed + (Math.random() - 0.5) * 5.5;
+        const vy =
+          (1.8 + Math.random() * 7.6) * (0.65 + clampedIntensity * 0.65) +
+          Math.min(2.5, carSpeed * 0.03);
+
+        const jitterR = 0.25 + clampedIntensity * 0.35;
+        const sx = opts.x + (Math.random() - 0.5) * jitterR;
+        const sy = opts.y + (Math.random() - 0.3) * 0.28;
+        const sz = opts.z + (Math.random() - 0.5) * jitterR;
+
+        const sparkScale = (0.95 + Math.random() * 0.95) * (0.8 + clampedIntensity * 0.5);
+        const sparkLife = 0.28 + Math.random() * 0.34;
+        const sparkHeat = i % 3 === 0 ? 1.0 : 0.9;
+
+        spawnSingleSpark(
+          sx,
+          sy,
+          sz,
+          vx,
+          vy,
+          vz,
+          baseHeading,
+          sparkScale,
+          sparkHeat,
+          sparkLife
+        );
+      }
+
+      totalCollisionSparksEmitted += count;
+      return count;
+    },
+
+    emitDust: (x, y, z, vx, vy, vz, colorHex, scale = 1) => {
+      const idx = dustCursor;
+      dustCursor = (dustCursor + 1) % dustCapacity;
+      const slot = dustSlots[idx];
+      slot.active = true;
+      slot.life = 0;
+      slot.maxLife = 0.42 + Math.random() * 0.24;
+      slot.px = x;
+      slot.py = y;
+      slot.pz = z;
+      slot.vx = vx;
+      slot.vy = vy;
+      slot.vz = vz;
+      slot.yaw = Math.random() * Math.PI * 2;
+      slot.scale = scale;
+      tempColor.setHex(colorHex);
+      dustMesh.setColorAt(idx, tempColor);
+      if (dustMesh.instanceColor) dustMesh.instanceColor.needsUpdate = true;
+    },
+
+    emitDebris: (x, y, z, vx, vy, vz, colorHex = 0x1a1e24, scale = 1) => {
+      const idx = debrisCursor;
+      debrisCursor = (debrisCursor + 1) % debrisCapacity;
+      const slot = debrisSlots[idx];
+      slot.active = true;
+      slot.life = 0;
+      slot.maxLife = 0.65 + Math.random() * 0.35;
+      slot.px = x;
+      slot.py = y;
+      slot.pz = z;
+      slot.vx = vx;
+      slot.vy = vy;
+      slot.vz = vz;
+      slot.yaw = Math.random() * Math.PI * 2;
+      slot.scale = scale;
+      tempColor.setHex(colorHex);
+      debrisMesh.setColorAt(idx, tempColor);
+      if (debrisMesh.instanceColor) debrisMesh.instanceColor.needsUpdate = true;
+    },
+
+    emitDetachedWheel: (x, y, z, vx, vy, vz) => {
+      const idx = wheelCursor;
+      wheelCursor = (wheelCursor + 1) % wheelCapacity;
+      const slot = wheelSlots[idx];
+      slot.active = true;
+      slot.life = 0;
+      slot.maxLife = 5.5;
+      slot.px = x;
+      slot.py = Math.max(0.36, y);
+      slot.pz = z;
+      slot.vx = vx;
+      slot.vy = vy;
+      slot.vz = vz;
+      slot.yaw = Math.random() * Math.PI * 2;
+      slot.scale = 1.0;
+    },
+
+    getActiveSparkCount: () => {
+      let active = 0;
+      for (let i = 0; i < sparkCapacity; i++) {
+        if (sparkSlots[i].active) active++;
+      }
+      return active;
+    },
+
+    getTotalCollisionSparksEmitted: () => totalCollisionSparksEmitted,
+
+    update: (dt: number) => {
+      let sparkDirty = false;
+      let sparkColorDirty = false;
+      for (let i = 0; i < sparkCapacity; i++) {
+        const s = sparkSlots[i];
+        if (!s.active) continue;
+        sparkDirty = true;
+        s.life += dt;
+        if (s.life >= s.maxLife) {
+          s.active = false;
+          dummy.position.set(0, -999, 0);
+          dummy.scale.setScalar(0);
+          dummy.updateMatrix();
+          sparkMesh.setMatrixAt(i, dummy.matrix);
+          continue;
+        }
+        // Aerodynamic drag + gravity on flying titanium sparks
+        const drag = Math.max(0, 1 - dt * 1.4);
+        s.vx *= drag;
+        s.vz *= drag;
+        s.vy -= 14.2 * dt;
+        s.px += s.vx * dt;
+        s.py += s.vy * dt;
+        s.pz += s.vz * dt;
+
+        // Real asphalt ricochet bounce when sparks hit the track surface
+        if (s.py < 0.04 && s.vy < 0) {
+          s.py = 0.04;
+          s.vy = -s.vy * (0.42 + Math.random() * 0.24);
+          s.vx = s.vx * 0.82 + (Math.random() - 0.5) * 2.4;
+          s.vz = s.vz * 0.82 + (Math.random() - 0.5) * 2.4;
+        }
+
+        const t = s.life / s.maxLife;
+        const fade = 1 - t;
+
+        // Thermal color shift: White-Hot (0..0.28) -> Golden Amber (0.28..0.68) -> Fiery Orange-Red (0.68..1.0)
+        if (t < 0.28 && s.heat > 0.85) {
+          tempColor.copy(colWhiteHot).lerp(colGoldHot, t / 0.28);
+        } else {
+          const coolT = Math.min(1, Math.max(0, (t - 0.25) / 0.75));
+          tempColor.copy(colGoldHot).lerp(colEmberCool, coolT);
+        }
+        sparkMesh.setColorAt(i, tempColor);
+        sparkColorDirty = true;
+
+        // Align 3D spark streak along its instantaneous velocity vector (vx, vy, vz)
+        const horizSpd = Math.hypot(s.vx, s.vz);
+        const totalSpd = Math.hypot(horizSpd, s.vy);
+        const velYaw = horizSpd > 0.1 ? Math.atan2(s.vx, s.vz) : s.yaw;
+        const velPitch = horizSpd > 0.1 ? -Math.atan2(s.vy, horizSpd) : 0;
+        const streakStretch = Math.min(2.6, 0.7 + totalSpd * 0.048);
+
+        dummy.position.set(s.px, s.py, s.pz);
+        dummy.rotation.set(velPitch, velYaw, 0);
+        dummy.scale.set(
+          s.scale * (0.45 + fade * 0.65),
+          s.scale * (0.45 + fade * 0.65),
+          s.scale * streakStretch * (0.45 + fade * 0.75)
+        );
+        dummy.updateMatrix();
+        sparkMesh.setMatrixAt(i, dummy.matrix);
+      }
+      if (sparkDirty) {
+        sparkMesh.instanceMatrix.needsUpdate = true;
+      }
+      if (sparkColorDirty && sparkMesh.instanceColor) {
+        sparkMesh.instanceColor.needsUpdate = true;
+      }
+
+      let flashDirty = false;
+      for (let i = 0; i < flashCapacity; i++) {
+        const f = flashSlots[i];
+        if (!f.active) continue;
+        flashDirty = true;
+        f.life += dt;
+        if (f.life >= f.maxLife) {
+          f.active = false;
+          dummy.position.set(0, -999, 0);
+          dummy.scale.setScalar(0);
+          dummy.updateMatrix();
+          flashMesh.setMatrixAt(i, dummy.matrix);
+          continue;
+        }
+        f.px += f.vx * dt;
+        f.py += f.vy * dt;
+        f.pz += f.vz * dt;
+        const t = f.life / f.maxLife;
+        // Rapid flash expansion and decay
+        const pulse = Math.sin(t * Math.PI);
+        const sc = f.scale * (0.45 + pulse * 1.15) * (1 - t * 0.55);
+        dummy.position.set(f.px, f.py, f.pz);
+        dummy.rotation.set(f.life * 8, f.yaw + f.life * 10, f.life * 6);
+        dummy.scale.setScalar(Math.max(0.01, sc));
+        dummy.updateMatrix();
+        flashMesh.setMatrixAt(i, dummy.matrix);
+      }
+      if (flashDirty) {
+        flashMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      let dustDirty = false;
+      for (let i = 0; i < dustCapacity; i++) {
+        const d = dustSlots[i];
+        if (!d.active) continue;
+        dustDirty = true;
+        d.life += dt;
+        if (d.life >= d.maxLife) {
+          d.active = false;
+          dummy.position.set(0, -999, 0);
+          dummy.scale.setScalar(0);
+          dummy.updateMatrix();
+          dustMesh.setMatrixAt(i, dummy.matrix);
+          continue;
+        }
+        const t = d.life / d.maxLife;
+        d.vx *= 1 - Math.min(0.9, dt * 2.4);
+        d.vz *= 1 - Math.min(0.9, dt * 2.4);
+        d.py += d.vy * dt;
+        d.px += d.vx * dt;
+        d.pz += d.vz * dt;
+        const grow = (0.65 + t * 1.35) * (1 - t * 0.45) * d.scale;
+        dummy.position.set(d.px, d.py, d.pz);
+        dummy.rotation.set(0, d.yaw + d.life * 2, 0);
+        dummy.scale.setScalar(Math.max(0.01, grow));
+        dummy.updateMatrix();
+        dustMesh.setMatrixAt(i, dummy.matrix);
+      }
+      if (dustDirty) {
+        dustMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      let debrisDirty = false;
+      for (let i = 0; i < debrisCapacity; i++) {
+        const b = debrisSlots[i];
+        if (!b.active) continue;
+        debrisDirty = true;
+        b.life += dt;
+        if (b.life >= b.maxLife) {
+          b.active = false;
+          dummy.position.set(0, -999, 0);
+          dummy.scale.setScalar(0);
+          dummy.updateMatrix();
+          debrisMesh.setMatrixAt(i, dummy.matrix);
+          continue;
+        }
+        b.vy -= 14.5 * dt;
+        b.px += b.vx * dt;
+        b.py += b.vy * dt;
+        b.pz += b.vz * dt;
+        // Ground bounce off asphalt
+        if (b.py < 0.05 && b.vy < 0) {
+          b.py = 0.05;
+          b.vy = -b.vy * 0.42;
+          b.vx *= 0.72;
+          b.vz *= 0.72;
+        }
+        const fade = 1 - Math.pow(b.life / b.maxLife, 2);
+        dummy.position.set(b.px, b.py, b.pz);
+        dummy.rotation.set(b.life * 11.5 + b.yaw, b.yaw + b.life * 8.2, b.life * 14.0);
+        dummy.scale.setScalar(Math.max(0.01, b.scale * fade));
+        dummy.updateMatrix();
+        debrisMesh.setMatrixAt(i, dummy.matrix);
+      }
+      if (debrisDirty) {
+        debrisMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      let wheelDirty = false;
+      for (let i = 0; i < wheelCapacity; i++) {
+        const w = wheelSlots[i];
+        if (!w.active) continue;
+        wheelDirty = true;
+        w.life += dt;
+        if (w.life >= w.maxLife) {
+          w.active = false;
+          dummy.position.set(0, -999, 0);
+          dummy.scale.setScalar(0);
+          dummy.updateMatrix();
+          wheelMesh.setMatrixAt(i, dummy.matrix);
+          rimMesh.setMatrixAt(i, dummy.matrix);
+          continue;
+        }
+        w.vy -= 16.5 * dt;
+        w.px += w.vx * dt;
+        w.py += w.vy * dt;
+        w.pz += w.vz * dt;
+        // High-restitution rubber tire bounce off the track surface
+        if (w.py < 0.355 && w.vy < 0) {
+          w.py = 0.355;
+          w.vy = -w.vy * 0.64;
+          w.vx *= 0.86;
+          w.vz *= 0.86;
+        }
+        dummy.position.set(w.px, w.py, w.pz);
+        dummy.rotation.set(w.life * 16.5, w.yaw + w.life * 4.2, Math.sin(w.life * 9.0) * 0.65);
+        dummy.scale.setScalar(w.scale);
+        dummy.updateMatrix();
+        wheelMesh.setMatrixAt(i, dummy.matrix);
+        rimMesh.setMatrixAt(i, dummy.matrix);
+      }
+      if (wheelDirty) {
+        wheelMesh.instanceMatrix.needsUpdate = true;
+        rimMesh.instanceMatrix.needsUpdate = true;
+      }
+    },
+
+    clear: hideAll,
+
+    dispose: () => {
+      scene.remove(sparkMesh, flashMesh, dustMesh, debrisMesh, wheelMesh, rimMesh);
+      sparkGeo.dispose();
+      sparkMat.dispose();
+      flashGeo.dispose();
+      flashMat.dispose();
+      dustGeo.dispose();
+      dustMat.dispose();
+      debrisGeo.dispose();
+      debrisMat.dispose();
+      wheelGeo.dispose();
+      wheelMat.dispose();
+      rimGeo.dispose();
+      rimMat.dispose();
+    },
+  };
+}

@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no"/>
+<meta name="color-scheme" content="dark"/>
+<link rel="icon" href="data:,">
+<title>APEX GP 3D — F1 Game Rework</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js"></script>
+<style>
+  :root{--red:#e10600;--red-dark:#8f0400;--panel:#12161c;--panel2:#1a2029;--line:#2a323e;--text:#f2f4f6;--muted:#9aa7b4;--gold:#f5c518;--green:#00c853;}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+  html,body{margin:0;height:100%;background:#050607;color:var(--text);font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;overflow:hidden;}
+  button{min-height:44px;}
+  #app{position:fixed;inset:0;display:flex;flex-direction:column;background:#050607;}
+  #topbar{height:52px;flex:0 0 52px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;background:#0b0d10;border-bottom:3px solid var(--red);z-index:30;}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:900;letter-spacing:.08em;font-style:italic;font-size:18px;}
+  .brand b{color:var(--red);font-size:22px;}
+  .brand span{font-weight:600;color:var(--muted);font-size:11px;letter-spacing:.16em;font-style:normal;}
+  .top-actions{display:flex;gap:8px;align-items:center;}
+  .icon-btn{width:44px;height:44px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);color:#fff;display:grid;place-items:center;font-size:18px;cursor:pointer;}
+  .pill{border:1px solid var(--line);background:var(--panel2);padding:8px 12px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.05em;}
+  #stage{position:relative;flex:1;min-height:0;background:#000;overflow:hidden;}
+  #gl{position:absolute;inset:0;}
+  #gl canvas{display:block;width:100%;height:100%;touch-action:none;}
+  /* Speed-effect GLSL overlay canvas sits above WebGL, below HUD */
+  #fx{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:5;}
+  #hud{position:absolute;inset:0;pointer-events:none;z-index:10;display:none;}
+  #hud.on{display:block;}
+  .hud-top{position:absolute;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;}
+  .hud-box{background:rgba(8,10,13,.84);border:1px solid rgba(255,255,255,.14);border-left:5px solid var(--red);padding:8px 12px;border-radius:6px;min-width:92px;}
+  .hud-box .label{font-size:10px;letter-spacing:.18em;color:var(--muted);font-weight:800;}
+  .hud-box .value{font-size:26px;line-height:1;font-weight:900;font-style:italic;}
+  .hud-box .value small{font-size:13px;color:var(--muted);font-style:normal;font-weight:700;}
+  .hud-center{text-align:center;}
+  .hud-center .value{font-size:20px;}
+  #speedo{position:absolute;right:14px;bottom:14px;width:148px;height:148px;}
+  #speedo .dial{position:absolute;inset:0;border-radius:50%;background:radial-gradient(circle at 50% 45%, #1c232e 0 58%, #0a0d11 60%);border:3px solid #2c3644;box-shadow:0 10px 30px rgba(0,0,0,.6);}
+  #needle{position:absolute;left:50%;bottom:50%;width:4px;height:58px;background:var(--red);transform-origin:50% 100%;transform:translateX(-50%) rotate(-120deg);border-radius:4px;z-index:2;}
+  #speedVal{position:absolute;left:0;right:0;bottom:26px;text-align:center;font-size:34px;font-weight:900;font-style:italic;line-height:1;}
+  #speedUnit{position:absolute;left:0;right:0;bottom:12px;text-align:center;font-size:10px;letter-spacing:.2em;color:var(--muted);font-weight:800;}
+  #gear{position:absolute;top:22px;left:0;right:0;text-align:center;font-size:13px;font-weight:900;color:var(--gold);}
+  #boostWrap{position:absolute;right:22px;bottom:172px;width:132px;background:rgba(8,10,13,.8);border:1px solid rgba(255,255,255,.14);border-radius:6px;padding:6px 8px;}
+  #boostWrap .label{font-size:9px;letter-spacing:.18em;color:var(--muted);font-weight:800;}
+  #boostBar{height:8px;background:#242c37;border-radius:99px;margin-top:4px;overflow:hidden;}
+  #boostFill{height:100%;width:100%;background:linear-gradient(90deg,#ff8a00,#ffd60a);border-radius:99px;}
+  #progressWrap{position:absolute;left:14px;bottom:14px;width:min(360px,42vw);background:rgba(8,10,13,.85);border:1px solid rgba(255,255,255,.14);border-radius:8px;padding:10px 12px;}
+  #progressWrap .label{font-size:10px;letter-spacing:.14em;color:var(--muted);font-weight:800;display:flex;justify-content:space-between;gap:8px;}
+  .trackbar{height:10px;background:#242c37;border-radius:999px;margin-top:8px;position:relative;}
+  .dot{position:absolute;top:50%;width:14px;height:14px;border-radius:50%;transform:translate(-50%,-50%);border:2px solid #fff;}
+  #message{position:absolute;top:22%;left:50%;transform:translateX(-50%);text-align:center;font-size:clamp(28px,6vw,64px);font-weight:900;font-style:italic;text-shadow:0 4px 0 #000,0 10px 30px rgba(0,0,0,.7);white-space:nowrap;}
+  #subMessage{position:absolute;top:calc(22% + 74px);left:50%;transform:translateX(-50%);font-size:14px;font-weight:700;letter-spacing:.14em;text-shadow:0 2px 8px #000;white-space:nowrap;}
+  #lights{position:absolute;top:13%;left:50%;transform:translateX(-50%);display:none;gap:10px;background:#0a0a0a;padding:14px 16px;border-radius:12px;border:2px solid #222;box-shadow:0 16px 40px rgba(0,0,0,.7);}
+  #lights.on{display:flex;}
+  .light{width:clamp(28px,5vw,44px);height:clamp(28px,5vw,44px);border-radius:50%;background:#2a0d0d;border:2px solid #111;}
+  .light.on{background:var(--red);box-shadow:0 0 22px var(--red);}
+  /* Touch controls live OUTSIDE the rotated #app box (see markup below) so the
+     manual screen-turn never rotates them: they always stay upright, pinned to
+     the bottom of the phone screen. Shown automatically on touch devices
+     whenever a race is running — no first tap needed to reveal them. */
+  #touch{position:fixed;left:0;right:0;bottom:0;z-index:60;display:none;justify-content:space-between;align-items:flex-end;padding:0 12px 86px;pointer-events:none;}
+  body.turned #touch{padding-bottom:calc(12px + env(safe-area-inset-bottom,0px));}
+  body.touch-capable #touch.racing{display:flex;}
+  @media(pointer:coarse){ #touch.racing{display:flex;} }
+  .cluster{display:flex;gap:12px;align-items:flex-end;pointer-events:auto;}
+  .tbtn{width:72px;height:72px;border-radius:50%;border:2px solid rgba(255,255,255,.35);background:rgba(10,12,15,.62);color:#fff;font-size:28px;display:grid;place-items:center;user-select:none;touch-action:none;}
+  .tbtn.pressed{background:var(--red);border-color:#fff;}
+  .tbtn.gas{width:86px;height:86px;background:rgba(0,120,40,.55);}
+  .tbtn.gas.pressed{background:var(--green);}
+  .tbtn.brake{background:rgba(140,10,5,.55);}
+  .tbtn.boost{width:64px;height:64px;font-size:11px;font-weight:900;letter-spacing:.06em;background:rgba(180,120,0,.55);}
+  .tbtn small{font-size:10px;letter-spacing:.1em;font-weight:900;}
+  .screen{position:absolute;inset:0;z-index:25;display:none;overflow:auto;background:linear-gradient(180deg,rgba(5,6,7,.93),rgba(5,6,7,.97));}
+  .screen.on{display:block;}
+  .wrap{max-width:1020px;margin:0 auto;padding:22px 18px 44px;}
+  .hero{display:grid;grid-template-columns:1.15fr .85fr;gap:18px;align-items:start;}
+  @media(max-width:760px){.hero{grid-template-columns:1fr;} #speedo{width:112px;height:112px;bottom:168px;right:10px;} #boostWrap{bottom:292px;right:10px;width:112px;} #progressWrap{bottom:168px;left:10px;} #needle{height:42px;} #speedVal{font-size:26px;bottom:20px;}}
+  .kicker{color:var(--red);font-weight:900;letter-spacing:.22em;font-size:11px;}
+  h1{font-size:clamp(36px,7vw,68px);line-height:.92;margin:8px 0 10px;font-style:italic;font-weight:900;letter-spacing:-.02em;}
+  h1 span{color:var(--red);}
+  .lead{color:#cbd5e1;font-size:15.5px;line-height:1.6;max-width:58ch;}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;}
+  .card h3{margin:0 0 10px;font-size:13px;letter-spacing:.16em;color:var(--muted);}
+  .btn{appearance:none;border:0;cursor:pointer;border-radius:10px;padding:14px 20px;font-weight:900;letter-spacing:.06em;font-size:15px;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:52px;}
+  .btn-primary{background:var(--red);color:#fff;box-shadow:0 8px 0 var(--red-dark);width:100%;font-size:17px;}
+  .btn-primary:active{transform:translateY(4px);box-shadow:0 4px 0 var(--red-dark);}
+  .btn-ghost{background:var(--panel2);color:#fff;border:1px solid var(--line);width:100%;}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+  .swatches{display:flex;gap:10px;flex-wrap:wrap;}
+  .sw{width:52px;height:52px;border-radius:12px;border:3px solid transparent;cursor:pointer;}
+  .sw.sel{border-color:#fff;box-shadow:0 0 0 3px var(--red);}
+  .seg{display:flex;background:#0a0d11;border:1px solid var(--line);border-radius:10px;overflow:hidden;}
+  .seg button{flex:1;background:transparent;color:var(--muted);border:0;padding:12px 6px;font-weight:800;cursor:pointer;font-size:13px;}
+  .seg button.sel{background:var(--red);color:#fff;}
+  .field{width:100%;background:#0a0d11;border:1px solid var(--line);color:#fff;border-radius:10px;padding:12px 10px;font-size:14px;font-weight:700;min-height:48px;}
+  .field:focus{outline:2px solid var(--red);}
+  #careerHub table{margin-top:6px;}
+  #careerHub p{margin:6px 0;font-size:13.5px;color:#cbd5e1;}
+  #careerHub .btn{margin-top:8px;}
+  .controls-list{display:grid;grid-template-columns:1fr 1fr;gap:8px 16px;font-size:13px;color:#cbd5e1;}
+  .key{display:inline-block;background:#fff;color:#000;border-radius:5px;padding:2px 7px;font-weight:900;font-size:11px;margin-right:6px;box-shadow:0 2px 0 #888;}
+  table{width:100%;border-collapse:collapse;font-size:14px;}
+  th{text-align:left;color:var(--muted);font-size:11px;letter-spacing:.14em;padding:10px 8px;border-bottom:1px solid var(--line);}
+  td{padding:11px 8px;border-bottom:1px solid #202834;font-weight:700;}
+  tr.you td{background:rgba(225,6,0,.14);}
+  #rotateHint{display:none;position:absolute;inset:0;z-index:40;background:rgba(0,0,0,.88);place-items:center;text-align:center;padding:20px;}
+  @media(orientation:portrait) and (max-width:700px){ body.racing #rotateHint{display:grid;} }
+  body.racing.turned #rotateHint, body.racing.portrait-ok #rotateHint{display:none;}
+  /* Manual screen turn: the game itself rotates 90° so the phone does not have to.
+     #app box is sized vh x vw and rotated about its top-left corner to fill the screen. */
+  body.turned #app{left:100vw;top:0;right:auto;bottom:auto;width:100vh;height:100vw;transform-origin:0 0;transform:rotate(90deg);}
+  .hint-btns{display:flex;flex-direction:column;gap:10px;margin-top:18px;min-width:min(320px,84vw);}
+  #rotateBtn[aria-pressed="true"]{background:var(--red);border-color:#fff;}
+  .mini{font-size:12px;color:var(--muted);line-height:1.6;}
+  .stat-row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;}
+  .stat{flex:1;min-width:104px;background:#0a0d11;border:1px solid var(--line);border-radius:10px;padding:10px;}
+  .stat b{display:block;font-size:19px;font-style:italic;}
+  .stat span{font-size:10px;letter-spacing:.13em;color:var(--muted);font-weight:800;}
+  .lang{display:flex;gap:10px;padding:9px 0;border-bottom:1px solid #202834;}
+  .lang:last-child{border-bottom:0;}
+  .lang .tag{flex:0 0 92px;font-weight:900;font-size:12px;}
+  .lang .what{font-size:12.5px;color:#cbd5e1;line-height:1.5;}
+  code{background:#0a0d11;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:11.5px;color:#ffd60a;}
+  pre{background:#07090c;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto;font-size:11px;line-height:1.55;color:#a5d6a7;max-height:220px;}
+  details summary{cursor:pointer;font-weight:800;font-size:13px;padding:6px 0;min-height:36px;}
+  pre{white-space:pre-wrap;word-break:break-word;}
+  @media(max-width:600px){
+    #topbar{padding:0 8px;gap:6px;}
+    .brand{font-size:14px;gap:6px;white-space:nowrap;}
+    .brand b{font-size:18px;}
+    .brand span{display:none;}
+    .pill{display:none;}
+    .top-actions{gap:6px;}
+    .icon-btn{width:40px;height:40px;font-size:16px;}
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="topbar">
+    <div class="brand"><b>F1</b> APEX GP 3D <span>CAREER • 25 TRACKS • 23 CARS</span></div>
+    <div class="top-actions">
+      <div class="pill" id="bestPill">BEST —</div>
+      <button class="icon-btn" id="soundBtn" aria-label="Toggle sound">🔊</button>
+      <button class="icon-btn" id="rotateBtn" aria-label="Turn screen sideways" aria-pressed="false" title="Turn screen sideways">↻</button>
+      <button class="icon-btn" id="pauseBtn" aria-label="Pause">⏸</button>
+      <button class="icon-btn" id="fsBtn" aria-label="Fullscreen">⛶</button>
+    </div>
+  </div>
+
+  <div id="stage">
+    <div id="gl"></div>
+    <canvas id="fx" width="640" height="360"></canvas>
+
+    <div id="hud">
+      <div class="hud-top">
+        <div class="hud-box"><div class="label">POSITION</div><div class="value"><span id="posVal">23</span><small id="posTotal"> / 23</small></div></div>
+        <div class="hud-box hud-center"><div class="label">LAP</div><div class="value"><span id="lapVal">1 / 3</span></div><div class="label" style="margin-top:4px;" id="timeVal">00:00.000</div></div>
+        <div class="hud-box" style="text-align:right;"><div class="label">LAP TIME</div><div class="value" style="font-size:18px;" id="lapTimeVal">--:--.---</div><div class="label" style="margin-top:4px;">BEST <span id="bestVal" style="color:#fff;">--:--</span></div></div>
+      </div>
+      <div id="lights"><div class="light"></div><div class="light"></div><div class="light"></div><div class="light"></div><div class="light"></div></div>
+      <div id="message"></div><div id="subMessage"></div>
+      <div id="progressWrap"><div class="label"><span>TRACK — LAP <span id="progLap">1</span> • <span id="cornerVal">—</span></span><span id="drsBadge" style="display:none;color:#00e676;font-weight:900;">DRS</span><span id="gapVal">—</span></div><div class="trackbar"><div id="rivalDots"></div><div id="playerDot"></div></div></div>
+      <div id="boostWrap"><div class="label">⚡ BOOST</div><div id="boostBar"><div id="boostFill"></div></div></div>
+      <div id="speedo"><div class="dial"></div><div id="gear">N</div><div id="needle"></div><div id="speedVal">0</div><div id="speedUnit">KM/H</div></div>
+    </div>
+
+    <div id="rotateHint"><div><div style="font-size:44px;">📱↻</div><h2 style="font-style:italic;margin:10px 0 6px;">Rotate your phone sideways</h2><p class="mini">This 3D rework is built for horizontal / landscape play.<br>Can't turn your phone? Use one of these instead:</p><div class="hint-btns"><button class="btn btn-primary" id="hintTurnBtn">↻ &nbsp;TURN THE SCREEN FOR ME</button><button class="btn btn-ghost" id="hintPortraitBtn">▶ &nbsp;Play like this (portrait)</button></div><p class="mini" style="margin-top:12px;">"Turn the screen" rotates the game itself — then just hold your phone sideways. Tap ↻ in the top bar any time to turn it back. You can also change this later from Pause.</p></div></div>
+
+    <!-- MENU -->
+    <div class="screen on" id="menuScreen">
+      <div class="wrap">
+        <div class="hero">
+          <div>
+            <div class="kicker">MASSIVE UPDATE • 22 RIVALS • 25 REAL TRACKS • F4 → F1 CAREER</div>
+            <h1>APEX <span>GP</span> 3D<br>REWORK</h1>
+            <p class="lead">Real-time 3D racing in Three.js on all 25 real grand-prix circuits — drive the full 2026 calendar plus Sepang, race 22 rivals on the real grid, and climb the ladder from F4 to F1. Real driving physics, live positions, boost and DRS, and a chase camera that leans into corners.</p>
+            <div class="stat-row">
+              <div class="stat"><b>25 TRACKS</b><span>REAL 2026 CALENDAR + SEPANG</span></div>
+              <div class="stat"><b>F4 → F1</b><span>CAREER LADDER</span></div>
+              <div class="stat"><b>23 CARS</b><span>YOU + 22 RIVALS</span></div>
+              <div class="stat"><b>~345</b><span>KM/H TOP SPEED (F1)</span></div>
+            </div>
+            <div style="height:16px"></div>
+            <div class="card" style="margin-bottom:12px;">
+              <h3>QUICK RACE</h3>
+              <select class="field" id="trackSelect" aria-label="Track"></select>
+              <div style="height:10px"></div>
+              <div class="seg" id="seriesSeg">
+                <button data-series="F4">F4</button>
+                <button data-series="F3">F3</button>
+                <button data-series="F2">F2</button>
+                <button data-series="F1" class="sel">F1</button>
+              </div>
+              <div style="height:10px"></div>
+              <div class="seg" id="lengthSeg">
+                <button data-length="short" class="sel">SHORT RACE</button>
+                <button data-length="full">FULL RACE</button>
+              </div>
+              <p class="mini" style="margin:8px 0 0;" id="raceInfo">Silverstone • 5.891 km • 52 laps full • 5 laps short (F1)</p>
+            </div>
+            <button class="btn btn-primary" id="startBtn">🏁 &nbsp;START RACE</button>
+            <div style="height:10px"></div>
+            <div class="grid2">
+              <button class="btn btn-ghost" id="howBtn">How to play</button>
+              <button class="btn btn-ghost" id="resetBestBtn">Reset best lap</button>
+            </div>
+            <p class="mini" style="margin-top:12px;">Stay on the dark tarmac between the red-white kerbs. Grass slows you hard. Brake for the hairpin, boost down the main straight. The sky, sun glow and speed streaks are live GLSL shaders — watch the light change as you race.</p>
+            <p class="mini" id="bootStatus" style="margin-top:8px;color:#9aa7b4;">Boot: starting…</p>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="card" id="careerCard">
+              <h3>🏆 CAREER — F4 → F1</h3>
+              <div id="careerHub"></div>
+              <div id="careerNew">
+                <input class="field" id="driverName" type="text" placeholder="Your driver name" maxlength="24" autocomplete="off"/>
+                <div style="height:10px"></div>
+                <button class="btn btn-primary" id="startCareerBtn">▶ &nbsp;START CAREER IN F4</button>
+                <p class="mini" style="margin:8px 0 0;">Start in F4 at Melbourne. Finish top 3 to move up — champions must move up. Win F2 for the 40 Super Licence points you need for F1.</p>
+              </div>
+            </div>
+            <div class="card">
+              <h3>YOUR CAR COLOUR</h3>
+              <div class="swatches" id="swatches">
+                <button class="sw sel" data-color="#e10600" style="background:#e10600" aria-label="Red"></button>
+                <button class="sw" data-color="#005aff" style="background:#005aff" aria-label="Blue"></button>
+                <button class="sw" data-color="#00a651" style="background:#00a651" aria-label="Green"></button>
+                <button class="sw" data-color="#ff6a00" style="background:#ff6a00" aria-label="Orange"></button>
+                <button class="sw" data-color="#161616" style="background:#161616;border:1px solid #444" aria-label="Black"></button>
+                <button class="sw" data-color="#f5c518" style="background:#f5c518" aria-label="Yellow"></button>
+              </div>
+              <p class="mini" id="colorName" style="margin:10px 0 0;">Scarlet Red — classic race livery</p>
+            </div>
+            <div class="card">
+              <h3>DIFFICULTY — RIVAL SPEED</h3>
+              <div class="seg" id="diffSeg">
+                <button data-diff="0.84">ROOKIE</button>
+                <button data-diff="0.93" class="sel">PRO</button>
+                <button data-diff="1.0">LEGEND</button>
+              </div>
+              <p class="mini" style="margin:8px 0 0;">First race on phone? Pick Rookie. Legend rivals brake very late.</p>
+            </div>
+            <div class="card" id="howCard">
+              <h3>CONTROLS</h3>
+              <div class="controls-list">
+                <div><span class="key">◀ ▶</span> / <span class="key">A D</span> Steer</div>
+                <div><span class="key">▲</span> / <span class="key">W</span> Accelerate</div>
+                <div><span class="key">▼</span> / <span class="key">S</span> Brake</div>
+                <div><span class="key">SPACE</span> Boost</div>
+                <div><span class="key">P</span> Pause</div>
+                <div><span class="key">R</span> Restart</div>
+                <div><span class="key">T</span> Turn screen</div>
+                <div><span class="key">↻</span> Top-bar button turns the screen too</div>
+              </div>
+              <p class="mini" style="margin-top:10px;">On mobile: ◀ ▶ buttons on the left, GAS / BRAKE / BOOST on the right — they appear on their own as soon as a race starts. Best in landscape — if your phone won't turn, tap the ↻ button in the top bar and the game turns the screen itself; the buttons stay upright at the bottom of your phone either way. Or choose "Play like this" to race in portrait.</p>
+            </div>
+
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- FINISH -->
+    <div class="screen" id="finishScreen">
+      <div class="wrap" style="max-width:720px;">
+        <div style="text-align:center;padding-top:10px;">
+          <div style="font-size:42px;">🏁</div>
+          <div class="kicker">RACE FINISHED</div>
+          <h1 style="font-size:clamp(34px,6vw,56px);">YOU FINISHED <span id="finalPos">P1</span></h1>
+          <p class="lead" id="finalMsg" style="margin:0 auto;"></p>
+        </div>
+        <div class="card" style="margin-top:18px;">
+          <h3>CLASSIFICATION</h3>
+          <table><thead><tr><th>POS</th><th>DRIVER</th><th>TIME / GAP</th><th>BEST LAP</th></tr></thead><tbody id="resultsBody"></tbody></table>
+          <p class="mini" id="resultsNote" style="margin:8px 0 0;"></p>
+          <p class="mini" id="careerScoreNote" style="margin:4px 0 0;color:#7dd3a8;"></p>
+        </div>
+        <div class="stat-row">
+          <div class="stat"><b id="statTime">—</b><span>YOUR TOTAL TIME</span></div>
+          <div class="stat"><b id="statBest">—</b><span>YOUR BEST LAP</span></div>
+          <div class="stat"><b id="statTop">—</b><span>TOP SPEED</span></div>
+        </div>
+        <div style="height:16px"></div>
+        <button class="btn btn-primary" id="againBtn">↻ &nbsp;RACE AGAIN</button>
+        <div style="height:10px"></div>
+        <button class="btn btn-ghost" id="menuBtn">Back to menu</button>
+        <div style="height:10px"></div>
+        <button class="btn btn-ghost" id="careerNextBtn" style="display:none;">🏆 Back to career hub</button>
+      </div>
+    </div>
+
+    <!-- PAUSE -->
+    <div class="screen" id="pauseScreen" style="background:rgba(0,0,0,.78);">
+      <div class="wrap" style="max-width:420px;text-align:center;padding-top:12vh;">
+        <h1 style="font-size:44px;">PAUSED</h1>
+        <p class="mini">Race is frozen right here — position and lap kept.</p>
+        <button class="btn btn-primary" id="resumeBtn">▶ RESUME</button>
+        <div style="height:10px"></div>
+        <button class="btn btn-ghost" id="rotateBtn2">↻ Turn screen sideways</button>
+        <div style="height:10px"></div>
+        <button class="btn btn-ghost" id="restartBtn2">↻ Restart race</button>
+        <div style="height:10px"></div>
+        <button class="btn btn-ghost" id="quitBtn">Quit to menu</button>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- Touch controls: deliberately OUTSIDE #app. The manual screen-turn rotates
+     #app 90°, so anything inside it rotates too — out here the buttons stay
+     upright and pinned to the bottom of the phone in every orientation. -->
+<div id="touch">
+  <div class="cluster"><div class="tbtn" id="btnLeft">◀</div><div class="tbtn" id="btnRight">▶</div></div>
+  <div class="cluster"><div class="tbtn boost" id="btnBoost">BOOST</div><div class="tbtn brake" id="btnBrake">▼<small>BRAKE</small></div><div class="tbtn gas" id="btnGas">▲<small>GAS</small></div></div>
+</div>
+
+<!-- ================================================================
+  TYPESCRIPT GAME LOGIC (typed source, transpiled 1:1 to the JS below)
+
+  interface Vec2 { x: number; z: number }
+  interface CarState {
+    s: number;            // metres along the circuit spline
+    lat: number;          // lateral offset from centre line (m)
+    speed: number;        // m/s
+    lap: number;
+    finished: boolean;
+    finishTime: number;   // ms
+    bestLap: number;      // ms
+  }
+  interface RivalAI extends CarState {
+    name: string; color: string; skill: number;
+    lanePhase: number; mesh: THREE.Group;
+  }
+  interface RaceState {
+    phase: "menu" | "lights" | "racing" | "paused" | "finished";
+    timeMs: number; lapStartMs: number; currentLap: number;
+    totalLaps: number; position: number; topSpeedKmh: number;
+  }
+  // Physics constants (typed)
+  const PHYS = {
+    maxSpeed: 92,          // m/s  (~331 km/h with boost)
+    accel: 26, brake: 48, drag: 0.35,
+    gripLat: 14,           // m/s lateral steering speed
+    grassMax: 22, boostMult: 1.22, boostDrain: 34, boostRegen: 13
+  } as const;
+================================================================= -->
+<script src="js/f1-physics.js"></script>
+<script src="js/f1-rivals.js"></script>
+<script src="js/career.js"></script>
+<script src="js/tracks-data.js"></script>
+<script src="js/seasons-data.js"></script>
+<script src="js/series.js"></script>
+<script src="js/game.js"></script>
+</body>
+</html>
