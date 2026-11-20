@@ -1,9 +1,9 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { F1AudioEngine } from './audio';
 import {
   CAR_SERIES_SPECS,
   applyLiveryToCarRig,
+  applyTireCompoundToCarRig,
   buildFallbackCarRig,
   buildRealCarRig,
   preloadF1CarModel,
@@ -11,6 +11,15 @@ import {
   type CarRig,
   type CarSeries,
 } from './carFactory';
+import {
+  GRAPHICS_PRESETS,
+  createDynamicSkyEnvMap,
+  createPostProcessingPipeline,
+  resolveInitialGraphicsQuality,
+  saveGraphicsQuality,
+  type GraphicsQuality,
+  type PostProcessingPipeline,
+} from './graphics';
 import { DEFAULT_LIVERY, SHOWCASE_LIVERIES } from './liveries';
 import {
   SERIES_PHYSICS,
@@ -137,6 +146,7 @@ export interface RaceHudSnapshot {
   series: CarSeries;
   liveryId: string;
   lighting: LightingPreset;
+  graphicsQuality: GraphicsQuality;
   cameraMode: CameraMode;
   muted: boolean;
   modelLoaded: boolean;
@@ -301,6 +311,12 @@ export class ApexRaceEngine {
 
   private hemiLight: THREE.HemisphereLight;
   private sunLight: THREE.DirectionalLight;
+  private rimLight: THREE.DirectionalLight;
+  private dynamicFloodLights: THREE.PointLight[] = [];
+  private carActionLight: THREE.PointLight;
+  private carLightFlash = 0;
+  private envMapCache = new Map<LightingPreset, THREE.Texture>();
+  private postFx: PostProcessingPipeline;
   private skyDome: ReturnType<typeof createSkyDome>;
   private speedOverlay: ReturnType<typeof createSpeedShaderOverlay>;
   private textures: ReturnType<typeof createProceduralTextures>;
@@ -320,6 +336,7 @@ export class ApexRaceEngine {
   private tireCompound: TireCompound = 'soft';
   private aiDifficulty: AiDifficulty = 'easy';
   private lighting: LightingPreset = this.activeCatalog.defaultLighting;
+  private graphicsQuality: GraphicsQuality;
   private cameraMode: CameraMode = 'chase';
   private selectedLaps = 3;
   private modelLoaded = false;
@@ -338,6 +355,7 @@ export class ApexRaceEngine {
   private keys = new Set<string>();
   private touchInputs: ControlInputs = { throttle: 0, brake: 0, steer: 0, ers: false };
   private cameraTrauma = 0;
+  private skidMarkAccum = 0;
   private collisionEvent: CarCollisionEvent = {
     intensity: 0,
     relativeSpeedKmh: 0,
@@ -375,6 +393,8 @@ export class ApexRaceEngine {
     this.onContextLost = onContextLost;
 
     this.isSoftwareGl = detectSoftwareWebGL();
+    this.graphicsQuality = resolveInitialGraphicsQuality(this.isSoftwareGl);
+    const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
     this.audio = new F1AudioEngine();
 
     this.renderer = new THREE.WebGLRenderer({
@@ -384,16 +404,13 @@ export class ApexRaceEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.16;
-    const targetDpr = this.isSoftwareGl
-      ? 1.25
-      : Math.min(2.5, Math.max(1.5, window.devicePixelRatio || 2));
+    this.renderer.toneMappingExposure = 1.14;
+    const targetDpr = this.computeTargetDpr();
+    const initW = container.clientWidth || window.innerWidth;
+    const initH = Math.max(1, container.clientHeight || window.innerHeight);
     this.renderer.setPixelRatio(targetDpr);
-    this.renderer.setSize(
-      container.clientWidth || window.innerWidth,
-      Math.max(1, container.clientHeight || window.innerHeight)
-    );
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.setSize(initW, initH);
+    this.renderer.shadowMap.enabled = gfxCfg.shadowsEnabled && !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
@@ -401,35 +418,48 @@ export class ApexRaceEngine {
     this.scene.background = new THREE.Color(0xbcd3e6);
     this.scene.fog = new THREE.Fog(0xbcd3e6, 560, 3550);
 
-    const aspect =
-      (container.clientWidth || window.innerWidth) /
-      Math.max(1, container.clientHeight || window.innerHeight);
+    const aspect = initW / initH;
     this.camera = new THREE.PerspectiveCamera(56, aspect, 0.12, 7600);
     this.scene.add(this.camera);
-
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.85;
-    pmrem.dispose();
 
     this.hemiLight = new THREE.HemisphereLight(0xd2e7ff, 0x456331, 0.96);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff0d4, 2.45);
+    this.sunLight = new THREE.DirectionalLight(0xfff0d4, 2.55);
     this.sunLight.position.set(180, 290, 140);
-    this.sunLight.castShadow = !this.isSoftwareGl;
-    const shadowRes = this.isSoftwareGl ? 1024 : 2048;
+    this.sunLight.castShadow = gfxCfg.shadowsEnabled && !this.isSoftwareGl;
+    const shadowRes = this.isSoftwareGl ? 1024 : gfxCfg.shadowMapSize;
+    const frustumHalf = gfxCfg.shadowFrustumHalf;
     this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
-    this.sunLight.shadow.camera.left = -62;
-    this.sunLight.shadow.camera.right = 62;
-    this.sunLight.shadow.camera.top = 62;
-    this.sunLight.shadow.camera.bottom = -62;
+    this.sunLight.shadow.camera.left = -frustumHalf;
+    this.sunLight.shadow.camera.right = frustumHalf;
+    this.sunLight.shadow.camera.top = frustumHalf;
+    this.sunLight.shadow.camera.bottom = -frustumHalf;
     this.sunLight.shadow.camera.near = 20;
     this.sunLight.shadow.camera.far = 750;
-    this.sunLight.shadow.bias = -0.0004;
-    this.sunLight.shadow.normalBias = 0.018;
+    this.sunLight.shadow.bias = -0.00035;
+    this.sunLight.shadow.normalBias = 0.016;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
+
+    // Sculpted 3-point automotive fill / rim light opposite the sun for crisp sidepod & wing definition
+    this.rimLight = new THREE.DirectionalLight(0xaad2ff, 0.65);
+    this.rimLight.position.set(-160, 120, -140);
+    this.scene.add(this.rimLight);
+    this.scene.add(this.rimLight.target);
+
+    // Pooled dynamic overhead stadium floodlights for live specular gleams on night & golden-hour circuits
+    for (let i = 0; i < 4; i++) {
+      const fl = new THREE.PointLight(0xfff2d6, 0, 58, 1.65);
+      fl.position.set(0, -100, 0);
+      this.scene.add(fl);
+      this.dynamicFloodLights.push(fl);
+    }
+
+    // Dynamic car underbody / rear action light (illuminates asphalt during spark showers, flames & impacts)
+    this.carActionLight = new THREE.PointLight(0xffae42, 0, 15, 2.0);
+    this.carActionLight.position.set(0, -100, 0);
+    this.scene.add(this.carActionLight);
 
     this.skyDome = createSkyDome();
     this.scene.add(this.skyDome.mesh);
@@ -442,9 +472,28 @@ export class ApexRaceEngine {
       this.activeTrack,
       this.activeCatalog,
       this.textures,
-      this.isSoftwareGl
+      this.isSoftwareGl,
+      {
+        sceneryShadows: gfxCfg.sceneryShadows,
+        volumetricFloodCones: gfxCfg.volumetricFloodCones,
+      }
     );
-    this.particles = createRaceParticleSystem(this.scene, this.isSoftwareGl);
+    this.particles = createRaceParticleSystem(
+      this.scene,
+      this.isSoftwareGl,
+      this.textures.smokeSprite,
+      gfxCfg.particleScale
+    );
+
+    this.postFx = createPostProcessingPipeline(
+      this.renderer,
+      this.scene,
+      this.camera,
+      initW,
+      initH,
+      targetDpr,
+      this.graphicsQuality
+    );
 
     const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
     this.playerRig = buildFallbackCarRig(
@@ -452,7 +501,8 @@ export class ApexRaceEngine {
       this.textures,
       true,
       this.isSoftwareGl,
-      this.series
+      this.series,
+      this.tireCompound
     );
     this.scene.add(this.playerRig.root);
 
@@ -469,54 +519,84 @@ export class ApexRaceEngine {
       this.rebuildAllCarRigs();
       this.modelLoaded = true;
       this.emitSnapshot(true);
-      this.renderer.render(this.scene, this.camera);
+      this.postFx.render();
     });
 
     this.attachEvents();
     this.syncBodyState();
     this.emitSnapshot(true);
-    this.renderer.render(this.scene, this.camera);
+    this.postFx.render();
     (window as unknown as { __apexEngine?: ApexRaceEngine }).__apexEngine = this;
     this.startLoop();
   }
 
+  private computeTargetDpr(): number {
+    if (this.isSoftwareGl) return 1.25;
+    const cfg = GRAPHICS_PRESETS[this.graphicsQuality];
+    return Math.min(cfg.maxDpr, Math.max(cfg.minDpr, window.devicePixelRatio || 2));
+  }
+
+  private getOrCreateEnvMap(preset: LightingPreset): THREE.Texture {
+    let tex = this.envMapCache.get(preset);
+    if (!tex) {
+      tex = createDynamicSkyEnvMap(this.renderer, preset);
+      this.envMapCache.set(preset, tex);
+    }
+    return tex;
+  }
+
   private buildCarRigForLivery(
     livery: (typeof SHOWCASE_LIVERIES)[number],
-    castShadow: boolean
+    castShadow: boolean,
+    isPlayer = false,
+    compound: TireCompound = 'soft'
   ): CarRig {
+    const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
+    const shouldCast = castShadow && gfxCfg.shadowsEnabled && !this.isSoftwareGl;
     if (this.carTemplate) {
       return buildRealCarRig(
         this.carTemplate,
         livery,
         this.textures,
-        castShadow,
+        shouldCast,
         this.isSoftwareGl,
-        this.series
+        this.series,
+        compound,
+        isPlayer && gfxCfg.wingtipVortices
       );
     }
     return buildFallbackCarRig(
       livery,
       this.textures,
-      castShadow,
+      shouldCast,
       this.isSoftwareGl,
-      this.series
+      this.series,
+      compound
     );
   }
 
   private rebuildAllCarRigs(): void {
     const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
+    const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
+    const rivalCastShadow = gfxCfg.rivalShadows && gfxCfg.shadowsEnabled;
+    const rivalCompounds: TireCompound[] = ['soft', 'medium', 'hard'];
 
     this.scene.remove(this.playerRig.root);
     this.playerRig.dispose();
-    this.playerRig = this.buildCarRigForLivery(playerLivery, true);
+    this.playerRig = this.buildCarRigForLivery(playerLivery, true, true, this.tireCompound);
     this.scene.add(this.playerRig.root);
 
     for (let i = 0; i < this.rivalRigs.length; i++) {
       this.scene.remove(this.rivalRigs[i].root);
       this.rivalRigs[i].dispose();
     }
-    this.rivalRigs = this.rivals.map((r) => {
-      const rig = this.buildCarRigForLivery(r.livery, false);
+    this.rivalRigs = this.rivals.map((r, idx) => {
+      const rig = this.buildCarRigForLivery(
+        r.livery,
+        rivalCastShadow,
+        false,
+        rivalCompounds[idx % rivalCompounds.length]
+      );
       this.scene.add(rig.root);
       return rig;
     });
@@ -525,7 +605,7 @@ export class ApexRaceEngine {
       const liv = SHOWCASE_LIVERIES.find((l) => l.id === remote.liveryId) ?? DEFAULT_LIVERY;
       this.scene.remove(remote.rig.root);
       remote.rig.dispose();
-      const nextRig = this.buildCarRigForLivery(liv, false);
+      const nextRig = this.buildCarRigForLivery(liv, rivalCastShadow, false, 'soft');
       nextRig.root.add(remote.badgeSprite);
       remote.rig = nextRig;
       this.scene.add(nextRig.root);
@@ -818,61 +898,73 @@ export class ApexRaceEngine {
   private applyLighting(preset: LightingPreset): void {
     this.lighting = preset;
     this.skyDome.setLightingPreset(preset);
+    this.scene.environment = this.getOrCreateEnvMap(preset);
+    this.postFx.setLightingPreset(preset);
 
     if (preset === 'night') {
-      const fogColor = 0x111a2c;
+      const fogColor = 0x0e1728;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
-      this.hemiLight.color.setHex(0x6e8ec4);
-      this.hemiLight.groundColor.setHex(0x1f2836);
-      this.hemiLight.intensity = 1.15;
+      this.hemiLight.color.setHex(0x6e90c8);
+      this.hemiLight.groundColor.setHex(0x1b2434);
+      this.hemiLight.intensity = 1.12;
       this.sunLight.color.setHex(0xdce8ff);
-      this.sunLight.intensity = 1.65;
-      this.scene.environmentIntensity = 0.72;
-      this.scenery.setFloodlights(3.6);
+      this.sunLight.intensity = 1.75;
+      this.rimLight.color.setHex(0x4ea8ff);
+      this.rimLight.intensity = 0.85;
+      this.scene.environmentIntensity = 0.92;
+      this.scenery.setFloodlights(4.4);
     } else if (preset === 'golden') {
-      const fogColor = 0xe2b185;
+      const fogColor = 0xe8ad7a;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xffd7b0);
       this.hemiLight.groundColor.setHex(0x3a4326);
-      this.hemiLight.intensity = 0.82;
-      this.sunLight.color.setHex(0xffba6b);
-      this.sunLight.intensity = 2.65;
-      this.scene.environmentIntensity = 0.68;
-      this.scenery.setFloodlights(2.6);
+      this.hemiLight.intensity = 0.86;
+      this.sunLight.color.setHex(0xffb866);
+      this.sunLight.intensity = 2.85;
+      this.rimLight.color.setHex(0x94a8e8);
+      this.rimLight.intensity = 0.72;
+      this.scene.environmentIntensity = 0.88;
+      this.scenery.setFloodlights(3.0);
     } else if (preset === 'desert') {
-      const fogColor = 0xe3d1b3;
+      const fogColor = 0xe8d5b6;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xfff0d6);
       this.hemiLight.groundColor.setHex(0x8c704c);
       this.hemiLight.intensity = 1.05;
       this.sunLight.color.setHex(0xfff5de);
-      this.sunLight.intensity = 2.6;
-      this.scene.environmentIntensity = 0.72;
+      this.sunLight.intensity = 2.75;
+      this.rimLight.color.setHex(0xb8d4f0);
+      this.rimLight.intensity = 0.58;
+      this.scene.environmentIntensity = 0.88;
       this.scenery.setFloodlights(0.4);
     } else if (preset === 'coastal') {
-      const fogColor = 0xcbe6f6;
+      const fogColor = 0xcce8fa;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xdcf0ff);
-      this.hemiLight.groundColor.setHex(0x46635a);
-      this.hemiLight.intensity = 0.98;
+      this.hemiLight.groundColor.setHex(0x3f635a);
+      this.hemiLight.intensity = 1.0;
       this.sunLight.color.setHex(0xfff6e0);
-      this.sunLight.intensity = 2.45;
-      this.scene.environmentIntensity = 0.72;
+      this.sunLight.intensity = 2.6;
+      this.rimLight.color.setHex(0x90cdf4);
+      this.rimLight.intensity = 0.68;
+      this.scene.environmentIntensity = 0.90;
       this.scenery.setFloodlights(0.5);
     } else {
-      const fogColor = 0xbcd3e6;
+      const fogColor = 0xc2d8ec;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xd2e7ff);
       this.hemiLight.groundColor.setHex(0x456331);
-      this.hemiLight.intensity = 0.92;
-      this.sunLight.color.setHex(0xfff0d4);
-      this.sunLight.intensity = 2.35;
-      this.scene.environmentIntensity = 0.68;
+      this.hemiLight.intensity = 0.94;
+      this.sunLight.color.setHex(0xfff1d6);
+      this.sunLight.intensity = 2.55;
+      this.rimLight.color.setHex(0x9fc4f0);
+      this.rimLight.intensity = 0.65;
+      this.scene.environmentIntensity = 0.86;
       this.scenery.setFloodlights(0.75);
     }
 
@@ -881,14 +973,66 @@ export class ApexRaceEngine {
 
   private updateSunForPlayer(): void {
     const p = this.playerPhysics;
+    const fx = Math.sin(p.heading);
+    const fz = Math.cos(p.heading);
+    // Lead shadow frustum slightly ahead of the car so crisp 4K shadows cover the car, battling rivals & apex ahead
+    const leadX = p.x + fx * 14;
+    const leadZ = p.z + fz * 14;
+
     if (this.lighting === 'golden') {
-      this.sunLight.position.set(p.x + 240, p.y + 110, p.z - 180);
+      this.sunLight.position.set(leadX + 240, p.y + 110, leadZ - 180);
+      this.rimLight.position.set(leadX - 180, p.y + 95, leadZ + 150);
     } else if (this.lighting === 'night') {
-      this.sunLight.position.set(p.x - 120, p.y + 240, p.z - 140);
+      this.sunLight.position.set(leadX - 120, p.y + 240, leadZ - 140);
+      this.rimLight.position.set(leadX + 140, p.y + 110, leadZ + 120);
     } else {
-      this.sunLight.position.set(p.x + 180, p.y + 290, p.z + 140);
+      this.sunLight.position.set(leadX + 180, p.y + 290, leadZ + 140);
+      this.rimLight.position.set(leadX - 160, p.y + 125, leadZ - 120);
     }
-    this.sunLight.target.position.set(p.x, p.y, p.z);
+    this.sunLight.target.position.set(leadX, p.y, leadZ);
+    this.rimLight.target.position.set(p.x, p.y, p.z);
+
+    // Position pooled overhead stadium PointLights on the closest floodlight towers for live night/dusk specular reflections
+    const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
+    const activeLightCount =
+      this.lighting === 'night' || this.lighting === 'golden'
+        ? Math.min(this.dynamicFloodLights.length, gfxCfg.dynamicFloodlightCount)
+        : 0;
+    const baseFloodIntensity = this.lighting === 'night' ? 95 : 42;
+    const towers = this.scenery.floodlightPositions;
+
+    if (activeLightCount > 0 && towers.length > 0) {
+      // Find nearest N towers without allocating arrays per frame
+      const chosenIdx: number[] = [];
+      for (let k = 0; k < activeLightCount; k++) {
+        let bestIdx = -1;
+        let bestDistSq = Infinity;
+        for (let i = 0; i < towers.length; i++) {
+          if (chosenIdx.includes(i)) continue;
+          const dx = towers[i].x - leadX;
+          const dz = towers[i].z - leadZ;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) {
+          chosenIdx.push(bestIdx);
+          const t = towers[bestIdx];
+          const light = this.dynamicFloodLights[k];
+          light.position.set(t.x, t.y, t.z);
+          light.intensity = baseFloodIntensity;
+        }
+      }
+      for (let k = chosenIdx.length; k < this.dynamicFloodLights.length; k++) {
+        this.dynamicFloodLights[k].intensity = 0;
+      }
+    } else {
+      for (let k = 0; k < this.dynamicFloodLights.length; k++) {
+        this.dynamicFloodLights[k].intensity = 0;
+      }
+    }
   }
 
   // ---- Public Controls API ----
@@ -1300,6 +1444,64 @@ export class ApexRaceEngine {
     if (this.playerPhysics) {
       this.playerPhysics.tireCompound = compound;
     }
+    applyTireCompoundToCarRig(this.playerRig, compound);
+    this.emitSnapshot(true);
+  }
+
+  public setGraphicsQuality(quality: GraphicsQuality): void {
+    const resolved: GraphicsQuality = this.isSoftwareGl ? 'medium' : quality;
+    if (this.graphicsQuality === resolved) return;
+    this.graphicsQuality = resolved;
+    saveGraphicsQuality(resolved);
+
+    const cfg = GRAPHICS_PRESETS[resolved];
+    const targetDpr = this.computeTargetDpr();
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+
+    this.renderer.setPixelRatio(targetDpr);
+    this.renderer.setSize(w, h);
+    this.renderer.shadowMap.enabled = cfg.shadowsEnabled && !this.isSoftwareGl;
+
+    const shadowRes = this.isSoftwareGl ? 1024 : cfg.shadowMapSize;
+    this.sunLight.castShadow = cfg.shadowsEnabled && !this.isSoftwareGl;
+    this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
+    this.sunLight.shadow.camera.left = -cfg.shadowFrustumHalf;
+    this.sunLight.shadow.camera.right = cfg.shadowFrustumHalf;
+    this.sunLight.shadow.camera.top = cfg.shadowFrustumHalf;
+    this.sunLight.shadow.camera.bottom = -cfg.shadowFrustumHalf;
+    this.sunLight.shadow.camera.updateProjectionMatrix();
+    if (this.sunLight.shadow.map) {
+      this.sunLight.shadow.map.dispose();
+      this.sunLight.shadow.map = null;
+    }
+
+    this.postFx.setQuality(resolved);
+    this.postFx.resize(w, h, targetDpr);
+
+    // Rebuild scenery & particles & car rigs for the new visual quality tier
+    this.scenery.dispose();
+    this.scenery = buildTrackScenery(
+      this.scene,
+      this.activeTrack,
+      this.activeCatalog,
+      this.textures,
+      this.isSoftwareGl,
+      {
+        sceneryShadows: cfg.sceneryShadows,
+        volumetricFloodCones: cfg.volumetricFloodCones,
+      }
+    );
+    this.particles.dispose();
+    this.particles = createRaceParticleSystem(
+      this.scene,
+      this.isSoftwareGl,
+      this.textures.smokeSprite,
+      cfg.particleScale
+    );
+    this.rebuildAllCarRigs();
+    this.applyLighting(this.lighting);
+    this.postFx.render();
     this.emitSnapshot(true);
   }
 
@@ -1348,13 +1550,18 @@ export class ApexRaceEngine {
       this.activeCatalog = nextCatalog;
       this.minimapGeo = buildMinimapGeometry(nextTrack);
 
+      const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
       this.scenery.dispose();
       this.scenery = buildTrackScenery(
         this.scene,
         this.activeTrack,
         this.activeCatalog,
         this.textures,
-        this.isSoftwareGl
+        this.isSoftwareGl,
+        {
+          sceneryShadows: gfxCfg.sceneryShadows,
+          volumetricFloodCones: gfxCfg.volumetricFloodCones,
+        }
       );
 
       this.applyLighting(nextCatalog.defaultLighting);
@@ -1478,6 +1685,7 @@ export class ApexRaceEngine {
       series: this.series,
       liveryId: this.liveryId,
       lighting: this.lighting,
+      graphicsQuality: this.graphicsQuality,
       cameraMode: this.cameraMode,
       muted: this.audio.isMuted(),
       modelLoaded: this.modelLoaded,
@@ -1616,13 +1824,12 @@ export class ApexRaceEngine {
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    const targetDpr = this.isSoftwareGl
-      ? 1.25
-      : Math.min(2.5, Math.max(1.5, window.devicePixelRatio || 2));
+    const targetDpr = this.computeTargetDpr();
     this.renderer.setPixelRatio(targetDpr);
     this.renderer.setSize(w, h);
+    this.postFx.resize(w, h, targetDpr);
     if (this.scene && this.camera) {
-      this.renderer.render(this.scene, this.camera);
+      this.postFx.render();
     }
   };
 
@@ -2051,7 +2258,8 @@ export class ApexRaceEngine {
         this.playerPhysics.brakeGlow,
         this.playerPhysics.frontWingDamage,
         this.playerPhysics.impactJolt,
-        this.playerPhysics.detachedWheels
+        this.playerPhysics.detachedWheels,
+        this.playerPhysics.ersActive
       );
 
       // Distance-culled rival rig animation for fast 23-car performance on mobile GPUs (Realme 7i)
@@ -2082,15 +2290,20 @@ export class ApexRaceEngine {
         );
       }
 
-      // Pooled Zero-GC particle effects: titanium floor sparks + tire lockup smoke + gravel dust
+      // Pooled Zero-GC particle effects: titanium floor sparks + volumetric tire smoke + persistent 3D skid marks
+      const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
+      this.carLightFlash = Math.max(0, this.carLightFlash - dt * 6.5);
       if (phase === 'racing') {
         const p = this.playerPhysics;
         const fx = Math.sin(p.heading);
         const fz = Math.cos(p.heading);
         const rx = -fz;
         const rz = fx;
+        const absSpd = Math.abs(p.speedMs);
+
         if (p.bottoming > 0.34 || p.wallImpact > 0.12) {
-          const sparkCount = p.wallImpact > 0.12 ? 4 : 1;
+          const sparkCount = p.wallImpact > 0.12 ? 4 : 2;
+          this.carLightFlash = Math.max(this.carLightFlash, p.wallImpact > 0.12 ? 1.0 : 0.65);
           for (let sp = 0; sp < sparkCount; sp++) {
             const side = (Math.random() - 0.5) * 0.7;
             this.particles.emitSpark(
@@ -2105,7 +2318,7 @@ export class ApexRaceEngine {
             );
           }
         }
-        if ((p.surface === 'gravel' || p.surface === 'grass') && Math.abs(p.speedMs) > 6) {
+        if ((p.surface === 'gravel' || p.surface === 'grass') && absSpd > 6) {
           const dustCol = p.surface === 'gravel' ? 0xc2ab87 : 0x5c7544;
           const side = Math.random() > 0.5 ? 0.8 : -0.8;
           this.particles.emitDust(
@@ -2116,51 +2329,113 @@ export class ApexRaceEngine {
             1.4 + Math.random() * 1.2,
             -fz * 2 + (Math.random() - 0.5) * 2.2,
             dustCol,
-            1.25
+            1.35
           );
-        } else if (p.brakeLockup > 0.22 && Math.abs(p.speedMs) > 14) {
+        } else if (p.brakeLockup > 0.22 && absSpd > 14) {
           // Front tire brake lockup white smoke plume
           const frontSide = Math.random() > 0.5 ? 0.82 : -0.82;
           this.particles.emitDust(
             p.x + fx * 1.45 + rx * frontSide,
-            p.y + 0.20,
+            p.y + 0.22,
             p.z + fz * 1.45 + rz * frontSide,
             (Math.random() - 0.5) * 1.4,
-            0.8 + Math.random() * 0.7,
+            0.85 + Math.random() * 0.75,
             (Math.random() - 0.5) * 1.4,
             0xf1f5f9,
-            1.05
+            1.18
           );
-        } else if ((p.slipRatio > 0.22 || p.powerOversteer > 0.24) && Math.abs(p.speedMs) > 10) {
+        } else if ((p.slipRatio > 0.22 || p.powerOversteer > 0.24) && absSpd > 10) {
           const side = p.aLat >= 0 ? -0.75 : 0.75;
           this.particles.emitDust(
             p.x - fx * 1.6 + rx * side,
             p.y + 0.22,
             p.z - fz * 1.6 + rz * side,
             (Math.random() - 0.5) * 1.2,
-            0.9 + Math.random() * 0.8,
+            0.95 + Math.random() * 0.8,
             (Math.random() - 0.5) * 1.2,
             0xe2e8f0,
-            0.95
+            1.08
           );
         }
+
+        // Persistent 3D rubber tire skid marks on asphalt during lockups, drifts, or power oversteer
+        if (gfxCfg.skidMarks && p.surface === 'asphalt' && absSpd > 9) {
+          const lockingFront = p.brakeLockup > 0.22;
+          const slidingRear = p.slipRatio > 0.24 || p.powerOversteer > 0.22;
+          if (lockingFront || slidingRear) {
+            this.skidMarkAccum += absSpd * dt;
+            if (this.skidMarkAccum >= 1.15) {
+              const segLen = Math.min(2.8, this.skidMarkAccum + 0.28);
+              this.skidMarkAccum = 0;
+              const velYaw = Math.hypot(p.vx, p.vz) > 1 ? Math.atan2(p.vx, p.vz) : p.heading;
+              const axleOff = lockingFront ? 1.58 : -1.58;
+              const halfTrack = 0.78;
+              const intensity = lockingFront
+                ? Math.min(1, p.brakeLockup * 1.25)
+                : Math.min(1, Math.max(p.slipRatio, p.powerOversteer) * 1.15);
+              this.particles.emitSkidMark(
+                p.x + fx * axleOff - rx * halfTrack,
+                p.y,
+                p.z + fz * axleOff - rz * halfTrack,
+                velYaw,
+                segLen,
+                0.31,
+                intensity
+              );
+              this.particles.emitSkidMark(
+                p.x + fx * axleOff + rx * halfTrack,
+                p.y,
+                p.z + fz * axleOff + rz * halfTrack,
+                velYaw,
+                segLen,
+                0.31,
+                intensity
+              );
+            }
+          } else {
+            this.skidMarkAccum = 0;
+          }
+        }
+
+        // Dynamic car action PointLight illuminating asphalt during sparks, overrun exhaust flames & ERS
+        if (gfxCfg.carActionLight) {
+          const exhaustFlame =
+            (inputs.brake > 0.15 && absSpd > 34) || (p.ersActive && absSpd > 22) ? 0.55 : 0;
+          const glowPower = Math.max(this.carLightFlash, exhaustFlame, this.cameraTrauma * 0.8);
+          if (glowPower > 0.04) {
+            this.carActionLight.position.set(p.x - fx * 2.1, p.y + 0.55, p.z - fz * 2.1);
+            this.carActionLight.color.setHex(
+              p.ersActive && this.carLightFlash < 0.2 ? 0x38bdf8 : 0xffaa38
+            );
+            this.carActionLight.intensity = glowPower * (this.lighting === 'night' ? 18 : 9);
+          } else {
+            this.carActionLight.intensity = 0;
+          }
+        } else {
+          this.carActionLight.intensity = 0;
+        }
+      } else {
+        this.carActionLight.intensity = 0;
       }
-      this.particles.update(dt);
 
       this.updateSunForPlayer();
       this.updateCamera(dt);
+      this.particles.update(dt, this.camera.position);
 
       const speedNorm =
         this.session.phase === 'racing'
           ? Math.min(1, Math.max(0, (Math.abs(this.playerPhysics.speedMs) - 38) / 56))
           : 0;
-      this.speedOverlay.update(
-        this.elapsed,
-        speedNorm,
-        this.playerPhysics.drsActive || this.playerPhysics.ersActive
-      );
+      const boostActive = this.playerPhysics.drsActive || this.playerPhysics.ersActive;
+      this.speedOverlay.update(this.elapsed, speedNorm, boostActive);
       this.skyDome.update(this.elapsed, this.camera.position);
-      this.renderer.render(this.scene, this.camera);
+      this.scenery.update(
+        this.elapsed,
+        this.skyDome.getSunDir(),
+        this.scene.background as THREE.Color
+      );
+      this.postFx.update(speedNorm, boostActive, this.cameraTrauma);
+      this.postFx.render();
 
       if (this.session.phase === 'countdown' || this.session.phase === 'racing') {
         this.emitSnapshot(false);
@@ -2188,13 +2463,16 @@ export class ApexRaceEngine {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
-    document.addEventListener('visibilitychange', this.handleVisibility);
+    document.removeEventListener('visibilitychange', this.handleVisibility);
 
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
     this.audio.dispose();
+    this.postFx.dispose();
+    this.envMapCache.forEach((tex) => tex.dispose());
+    this.envMapCache.clear();
     this.particles.dispose();
     this.skyDome.dispose();
     this.speedOverlay.dispose();

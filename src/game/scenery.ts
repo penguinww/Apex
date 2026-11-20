@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { enhanceAsphaltMaterial } from './shaders';
+import { createHarborWaterMaterial, enhanceAsphaltMaterial } from './shaders';
 import { createDynamicGantryBanner, type ProceduralTextureSet } from './textures';
 import {
   getTrackBounds,
@@ -10,10 +10,17 @@ import {
 import { buildCircuitLandmarks } from './landmarks';
 import type { TrackCatalogEntry } from './tracksCatalog';
 
+export interface SceneryBuildOptions {
+  sceneryShadows?: boolean;
+  volumetricFloodCones?: boolean;
+}
+
 export interface SceneryRig {
   group: THREE.Group;
+  floodlightPositions: Array<{ x: number; y: number; z: number }>;
   setStartLights: (redCount: number, isGreen: boolean) => void;
   setFloodlights: (intensity: number) => void;
+  update: (elapsed: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => void;
   dispose: () => void;
 }
 
@@ -133,14 +140,20 @@ export function buildTrackScenery(
   track: TrackData,
   catalog: TrackCatalogEntry,
   textures: ProceduralTextureSet,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  options: SceneryBuildOptions = {}
 ): SceneryRig {
   const group = new THREE.Group();
   group.name = `Scenery_${catalog.slug}`;
   scene.add(group);
 
+  const castSceneryShadows = !isSoftwareGl && (options.sceneryShadows ?? true);
+  const enableVolumetricFloods = !isSoftwareGl && (options.volumetricFloodCones ?? true);
+
   const disposables: Array<{ dispose: () => void }> = [];
   const dummy = new THREE.Object3D();
+  const floodlightPositions: Array<{ x: number; y: number; z: number }> = [];
+  let updateWater: ((time: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => void) | null = null;
 
   const bounds = getTrackBounds(track);
   const samples = track.samples;
@@ -186,19 +199,28 @@ export function buildTrackScenery(
   group.add(ground);
   disposables.push(groundGeo, groundMat);
 
-  // Coastal harbor water surrounding waterfront circuits without overlapping ground
+  // Animated GLSL coastal harbor water surrounding waterfront circuits without overlapping ground
   if (catalog.hasHarborWater) {
-    const waterGeo = new THREE.RingGeometry(waterInner, 4400, 64);
+    const waterGeo = new THREE.RingGeometry(waterInner, 4400, 72);
     waterGeo.rotateX(-Math.PI / 2);
-    const waterMat = new THREE.MeshStandardMaterial({
-      color: isNight ? 0x0a1c30 : 0x165c85,
-      roughness: 0.28,
-      metalness: 0.35,
-    });
-    const water = new THREE.Mesh(waterGeo, waterMat);
-    water.position.set(bounds.centerX, GROUND_Y, bounds.centerZ);
-    group.add(water);
-    disposables.push(waterGeo, waterMat);
+    if (!isSoftwareGl) {
+      const waterShader = createHarborWaterMaterial(isNight);
+      const water = new THREE.Mesh(waterGeo, waterShader.material);
+      water.position.set(bounds.centerX, GROUND_Y, bounds.centerZ);
+      group.add(water);
+      updateWater = waterShader.update;
+      disposables.push(waterGeo, waterShader.material);
+    } else {
+      const waterMat = new THREE.MeshStandardMaterial({
+        color: isNight ? 0x0a1c30 : 0x165c85,
+        roughness: 0.28,
+        metalness: 0.35,
+      });
+      const water = new THREE.Mesh(waterGeo, waterMat);
+      water.position.set(bounds.centerX, GROUND_Y, bounds.centerZ);
+      group.add(water);
+      disposables.push(waterGeo, waterMat);
+    }
   }
 
   // Smooth verge embankments connecting track outer edge down to GROUND_Y
@@ -244,15 +266,18 @@ export function buildTrackScenery(
   const rightVerge = buildVergeEmbankment(1);
   disposables.push(leftVerge.geometry, rightVerge.geometry);
 
-  // 2. Track Surface (Asphalt + Racing Groove GLSL shader + FIA Lines + Kerbs + Run-Off or Urban Apron)
+  // 2. Track Surface (Asphalt + Racing Groove Roughness GLSL shader + Tangent Normal Map + Kerbs)
   const asphaltMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.asphaltAlbedo,
-    bumpMap: textures.asphaltBump,
+    normalMap: isSoftwareGl ? null : textures.asphaltNormal,
+    normalScale: new THREE.Vector2(0.72, 0.72),
+    bumpMap: isSoftwareGl ? textures.asphaltBump : null,
     bumpScale: 0.024,
     roughnessMap: textures.asphaltRoughness,
-    roughness: 0.86,
-    metalness: 0.05,
+    roughness: 0.84,
+    metalness: 0.06,
+    envMapIntensity: 1.25,
   });
   enhanceAsphaltMaterial(asphaltMat);
   const vTiles = Math.max(120, Math.round(trackLen / 18));
@@ -261,7 +286,7 @@ export function buildTrackScenery(
 
   const lineMat = new THREE.MeshStandardMaterial({
     color: 0xf1f4f7,
-    roughness: 0.78,
+    roughness: 0.76,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -273,9 +298,11 @@ export function buildTrackScenery(
   const kerbMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.kerbAlbedo,
-    bumpMap: textures.kerbBump,
+    normalMap: isSoftwareGl ? null : textures.kerbNormal,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    bumpMap: isSoftwareGl ? textures.kerbBump : null,
     bumpScale: 0.045,
-    roughness: 0.78,
+    roughness: 0.72,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -610,12 +637,14 @@ export function buildTrackScenery(
   const concMat = new THREE.MeshStandardMaterial({
     color: 0xd0d5dc,
     map: textures.concreteAlbedo,
-    bumpMap: textures.concreteBump,
+    normalMap: isSoftwareGl ? null : textures.concreteNormal,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    bumpMap: isSoftwareGl ? textures.concreteBump : null,
     bumpScale: 0.025,
     roughness: 0.88,
   });
   const crowdMat = new THREE.MeshStandardMaterial({ map: textures.crowdAlbedo, roughness: 0.85 });
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0x1d232b, roughness: 0.38, metalness: 0.62 });
+  const roofMat = new THREE.MeshStandardMaterial({ color: 0x1d232b, roughness: 0.36, metalness: 0.65 });
   const railMat = new THREE.MeshStandardMaterial({
     color: 0xaab6c4,
     roughness: 0.22,
@@ -626,9 +655,9 @@ export function buildTrackScenery(
   const vipGlassMat = new THREE.MeshStandardMaterial({
     color: isNight ? 0x203b5c : 0x2b4b6b,
     emissive: isNight ? new THREE.Color(0x60a5fa) : new THREE.Color(0x0b1622),
-    emissiveIntensity: isNight ? 0.85 : 0.12,
-    roughness: 0.14,
-    metalness: 0.62,
+    emissiveIntensity: isNight ? 1.15 : 0.14,
+    roughness: 0.12,
+    metalness: 0.68,
   });
   const stepGeos: THREE.BufferGeometry[] = [];
 
@@ -677,6 +706,7 @@ export function buildTrackScenery(
     const roof = new THREE.Mesh(rGeo, roofMat);
     roof.position.set(6.5, 9.6, 0);
     roof.rotation.z = 0.09;
+    roof.castShadow = castSceneryShadows;
     stand.add(roof);
 
     const vipBox = new THREE.Mesh(vipGlassGeo, vipGlassMat);
@@ -686,6 +716,7 @@ export function buildTrackScenery(
     [-lengthZ * 0.44, -lengthZ * 0.15, lengthZ * 0.15, lengthZ * 0.44].forEach((cz) => {
       const col = new THREE.Mesh(cGeo, steelMat);
       col.position.set(13.2, 4.7, cz);
+      col.castShadow = castSceneryShadows;
       const truss = new THREE.Mesh(trussGeo, steelMat);
       truss.position.set(6.4, 9.3, cz);
       truss.rotation.z = 0.09;
@@ -724,7 +755,7 @@ export function buildTrackScenery(
   const bridgeLedMat = new THREE.MeshStandardMaterial({
     color: 0xdc0700,
     emissive: new THREE.Color(isNight ? 0x00e5ff : 0xdc0700),
-    emissiveIntensity: isNight ? 1.8 : 0.9,
+    emissiveIntensity: isNight ? 2.4 : 1.2,
     roughness: 0.3,
   });
   [0.14, 0.37, 0.63, 0.84].forEach((bu) => {
@@ -747,10 +778,13 @@ export function buildTrackScenery(
 
     const pL = new THREE.Mesh(bridgePillarGeo, steelMat);
     pL.position.set(-bridgeLat, 4.3, 0);
+    pL.castShadow = castSceneryShadows;
     const pR = new THREE.Mesh(bridgePillarGeo, steelMat);
     pR.position.set(bridgeLat, 4.3, 0);
+    pR.castShadow = castSceneryShadows;
     const span = new THREE.Mesh(bridgeSpanGeo, bannerMat);
     span.position.set(0, 7.5, 0);
+    span.castShadow = castSceneryShadows;
     const ledStrip = new THREE.Mesh(bridgeLedGeo, bridgeLedMat);
     ledStrip.position.set(0, 6.22, 0);
 
@@ -792,13 +826,13 @@ export function buildTrackScenery(
   });
   disposables.push(jumboScreenGeo, jumboFrameGeo, jumboMastGeo, jumboScreenMat);
 
-  // 7. Instanced Trackside Floodlight Towers (Dense stadium lighting around the circuit)
+  // 7. Instanced Trackside Floodlight Towers + Volumetric Night Stadium Light Cones & Glow Halos
   const poleGeo = new THREE.CylinderGeometry(0.11, 0.16, 12.2, 7);
   const floodHeadGeo = new THREE.BoxGeometry(2.8, 1.05, 0.42);
   const floodHeadMat = new THREE.MeshStandardMaterial({
     color: 0x161a20,
     emissive: isNight ? 0xfff5dc : 0xfff1c9,
-    emissiveIntensity: isNight ? 3.4 : 0.75,
+    emissiveIntensity: isNight ? 4.2 : 0.75,
     roughness: 0.25,
   });
   const floodUs = isNight
@@ -807,6 +841,44 @@ export function buildTrackScenery(
   const floodMax = floodUs.length * 2;
   const floodPoles = new THREE.InstancedMesh(poleGeo, steelMat, floodMax);
   const floodHeads = new THREE.InstancedMesh(floodHeadGeo, floodHeadMat, floodMax);
+  floodPoles.castShadow = castSceneryShadows;
+
+  // Soft additive volumetric floodlight beams & glow halos for dramatic night/dusk stadium atmosphere
+  let floodCones: THREE.InstancedMesh | null = null;
+  let floodConeMat: THREE.MeshBasicMaterial | null = null;
+  let floodHalos: THREE.InstancedMesh | null = null;
+  let floodHaloMat: THREE.MeshBasicMaterial | null = null;
+  if (enableVolumetricFloods) {
+    const coneGeo = new THREE.ConeGeometry(6.8, 15.5, 12, 1, true);
+    // Align cone so tip is at origin and opens along +Z (matches dummy.lookAt toward track!)
+    coneGeo.rotateX(-Math.PI / 2);
+    coneGeo.translate(0, 0, 7.75);
+    floodConeMat = new THREE.MeshBasicMaterial({
+      color: 0xfff0cc,
+      transparent: true,
+      opacity: isNight ? 0.085 : 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    floodCones = new THREE.InstancedMesh(coneGeo, floodConeMat, floodMax);
+    floodCones.renderOrder = 4;
+
+    const haloGeo = new THREE.PlaneGeometry(5.6, 5.6);
+    floodHaloMat = new THREE.MeshBasicMaterial({
+      map: textures.lightHalo,
+      color: 0xfff4d8,
+      transparent: true,
+      opacity: isNight ? 0.72 : 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    floodHalos = new THREE.InstancedMesh(haloGeo, floodHaloMat, floodMax);
+    floodHalos.renderOrder = 5;
+    disposables.push(coneGeo, floodConeMat, haloGeo, floodHaloMat);
+  }
+
   const floodLat = isStreet ? kerbOuter + 2.2 : track.barrierOffset + 2.5;
   let fli = 0;
   floodUs.forEach((uu) => {
@@ -814,6 +886,8 @@ export function buildTrackScenery(
     [-1, 1].forEach((sd) => {
       const px = fs.x + fs.rx * (sd * floodLat);
       const pz = fs.z + fs.rz * (sd * floodLat);
+      floodlightPositions.push({ x: px, y: fs.y + 11.8, z: pz });
+
       dummy.position.set(px, fs.y + 6.1, pz);
       dummy.rotation.set(0, 0, 0);
       dummy.scale.setScalar(1);
@@ -824,6 +898,13 @@ export function buildTrackScenery(
       dummy.lookAt(fs.x, fs.y + 0.5, fs.z);
       dummy.updateMatrix();
       floodHeads.setMatrixAt(fli, dummy.matrix);
+
+      if (floodCones && floodHalos) {
+        floodCones.setMatrixAt(fli, dummy.matrix);
+        dummy.translateZ(0.42);
+        dummy.updateMatrix();
+        floodHalos.setMatrixAt(fli, dummy.matrix);
+      }
       fli++;
     });
   });
@@ -834,6 +915,15 @@ export function buildTrackScenery(
   floodPoles.computeBoundingSphere();
   floodHeads.computeBoundingSphere();
   group.add(floodPoles, floodHeads);
+  if (floodCones && floodHalos) {
+    floodCones.count = fli;
+    floodHalos.count = fli;
+    floodCones.instanceMatrix.needsUpdate = true;
+    floodHalos.instanceMatrix.needsUpdate = true;
+    floodCones.computeBoundingSphere();
+    floodHalos.computeBoundingSphere();
+    group.add(floodCones, floodHalos);
+  }
   disposables.push(poleGeo, floodHeadGeo, floodHeadMat);
 
   // 8. Continuous Instanced Safety Barriers + Overhead FIA Debris Catch Fencing
@@ -1423,19 +1513,28 @@ export function buildTrackScenery(
   disposables.push(ridgeGeo, ridgeMat);
 
   // 13. Realistic Multi-Part Circuit Landmarks (Timing Tower, Suzuka Wheel, Marina Bay Sands, Vegas Sphere, Yas Arch, Harbor Superyachts)
-  buildCircuitLandmarks(group, track, catalog, textures, GROUND_Y, disposables);
+  const updateLandmarks = buildCircuitLandmarks(
+    group,
+    track,
+    catalog,
+    textures,
+    GROUND_Y,
+    disposables,
+    castSceneryShadows
+  );
 
   return {
     group,
+    floodlightPositions,
     setStartLights: (redCount: number, isGreen: boolean) => {
       for (let i = 0; i < lightPodMats.length; i++) {
         const m = lightPodMats[i];
         if (isGreen) {
           m.emissive.setHex(0x22ff55);
-          m.emissiveIntensity = 3.2;
+          m.emissiveIntensity = 4.5;
         } else if (i < redCount) {
           m.emissive.setHex(0xff1414);
-          m.emissiveIntensity = 3.2;
+          m.emissiveIntensity = 4.5;
         } else {
           m.emissive.setHex(0xff1414);
           m.emissiveIntensity = 0;
@@ -1444,6 +1543,22 @@ export function buildTrackScenery(
     },
     setFloodlights: (intensity: number) => {
       floodHeadMat.emissiveIntensity = intensity;
+      if (floodConeMat && floodCones) {
+        const coneAlpha = intensity > 1.5 ? Math.min(0.095, (intensity - 1.5) * 0.036) : 0;
+        floodConeMat.opacity = coneAlpha;
+        floodCones.visible = coneAlpha > 0.005;
+      }
+      if (floodHaloMat && floodHalos) {
+        const haloAlpha = intensity > 1.2 ? Math.min(0.76, (intensity - 1.2) * 0.30) : 0;
+        floodHaloMat.opacity = haloAlpha;
+        floodHalos.visible = haloAlpha > 0.01;
+      }
+    },
+    update: (elapsed: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => {
+      if (updateWater) {
+        updateWater(elapsed, sunDir, fogColor);
+      }
+      updateLandmarks(elapsed);
     },
     dispose: () => {
       scene.remove(group);

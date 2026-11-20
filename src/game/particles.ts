@@ -89,79 +89,123 @@ export interface RaceParticleSystem {
     vy: number,
     vz: number
   ) => void;
+  emitSkidMark: (
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    length: number,
+    width?: number,
+    intensity?: number
+  ) => void;
   getActiveSparkCount: () => number;
   getTotalCollisionSparksEmitted: () => number;
-  update: (dt: number) => void;
+  update: (dt: number, cameraPos?: THREE.Vector3) => void;
   clear: () => void;
   dispose: () => void;
 }
 
 /**
  * Zero-GC pooled InstancedMesh particle emitters for:
- * - High-velocity 3D velocity-aligned collision sparks (with thermal white->gold->ember color cooling & asphalt ricochet bounce)
- * - Additive collision impact flash bursts at the point of contact with opponents or barriers
- * - Titanium floor skid sparks
- * - Tire smoke / off-track gravel dust puffs
+ * - High-velocity HDR velocity-aligned collision & floor sparks (with thermal white->gold->ember cooling & asphalt bounce)
+ * - Additive HDR collision impact flash bursts
+ * - Soft camera-billboarded billowing tire smoke & gravel dust plumes
+ * - Persistent 3D rubber tire skid mark decals laid on the asphalt during lockups & power oversteer
  * - Tumbling carbon-fiber crash debris shards
  * - Full-size 3D detached F1 tires that bounce down the track on 200+ km/h crashes.
  */
 export function createRaceParticleSystem(
   scene: THREE.Scene,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  smokeSprite?: THREE.Texture,
+  particleScale = 1.0
 ): RaceParticleSystem {
-  const sparkCapacity = isSoftwareGl ? 110 : 220;
-  const flashCapacity = isSoftwareGl ? 12 : 24;
-  const dustCapacity = isSoftwareGl ? 24 : 48;
-  const debrisCapacity = isSoftwareGl ? 20 : 40;
+  const scaleClamped = Math.max(0.5, Math.min(1.8, particleScale));
+  const sparkCapacity = isSoftwareGl ? 110 : Math.round(280 * scaleClamped);
+  const flashCapacity = isSoftwareGl ? 12 : Math.round(28 * scaleClamped);
+  const dustCapacity = isSoftwareGl ? 28 : Math.round(72 * scaleClamped);
+  const debrisCapacity = isSoftwareGl ? 20 : Math.round(48 * scaleClamped);
+  const skidCapacity = isSoftwareGl ? 0 : Math.round(420 * scaleClamped);
   const wheelCapacity = 8;
 
   // Elongated 3D spark streak aligned along +Z (oriented dynamically along velocity vector)
-  const sparkGeo = new THREE.BoxGeometry(0.052, 0.042, 0.58);
+  const sparkGeo = new THREE.BoxGeometry(0.052, 0.042, 0.62);
   const sparkMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
-    opacity: 0.96,
+    opacity: 0.98,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
+    toneMapped: false,
   });
   const sparkMesh = new THREE.InstancedMesh(sparkGeo, sparkMat, sparkCapacity);
   sparkMesh.frustumCulled = false;
   scene.add(sparkMesh);
 
-  // Additive impact flash burst at the exact collision contact point (opponent or barrier)
+  // Additive HDR impact flash burst at the exact collision contact point
   const flashGeo = new THREE.IcosahedronGeometry(0.42, 1);
   const flashMat = new THREE.MeshBasicMaterial({
     color: 0xfff3b0,
     transparent: true,
-    opacity: 0.9,
+    opacity: 0.92,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
+    toneMapped: false,
   });
   const flashMesh = new THREE.InstancedMesh(flashGeo, flashMat, flashCapacity);
   flashMesh.frustumCulled = false;
   scene.add(flashMesh);
 
-  const dustGeo = new THREE.DodecahedronGeometry(0.28, 1);
+  // Soft volumetric billboarded smoke / dust puffs (replaces faceted dodecahedrons when sprite is available)
+  const dustGeo = smokeSprite
+    ? new THREE.PlaneGeometry(1.18, 1.18)
+    : new THREE.DodecahedronGeometry(0.28, 1);
   const dustMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
+    map: smokeSprite ?? null,
     transparent: true,
-    opacity: 0.30,
+    opacity: smokeSprite ? 0.56 : 0.30,
     depthWrite: false,
+    side: THREE.DoubleSide,
   });
   const dustMesh = new THREE.InstancedMesh(dustGeo, dustMat, dustCapacity);
   dustMesh.frustumCulled = false;
+  dustMesh.renderOrder = 3;
   scene.add(dustMesh);
 
   // Sharp carbon-fiber / aero winglet shard geometry for crash debris
   const debrisGeo = new THREE.BoxGeometry(0.16, 0.025, 0.24);
   const debrisMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.38,
-    metalness: 0.32,
+    roughness: 0.36,
+    metalness: 0.34,
   });
   const debrisMesh = new THREE.InstancedMesh(debrisGeo, debrisMat, debrisCapacity);
   debrisMesh.frustumCulled = false;
   scene.add(debrisMesh);
+
+  // Persistent 3D rubber tire skid marks laid directly onto the asphalt surface
+  let skidGeo: THREE.PlaneGeometry | null = null;
+  let skidMat: THREE.MeshBasicMaterial | null = null;
+  let skidMesh: THREE.InstancedMesh | null = null;
+  let skidCursor = 0;
+  if (skidCapacity > 0) {
+    skidGeo = new THREE.PlaneGeometry(1, 1);
+    skidGeo.rotateX(-Math.PI / 2);
+    skidMat = new THREE.MeshBasicMaterial({
+      color: 0x0b0d11,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+    });
+    skidMesh = new THREE.InstancedMesh(skidGeo, skidMat, skidCapacity);
+    skidMesh.frustumCulled = false;
+    skidMesh.renderOrder = 1;
+    scene.add(skidMesh);
+  }
 
   // Full-size 3D F1 tire + inner wheel rim for 200+ km/h wheel detachment crashes
   const wheelGeo = new THREE.CylinderGeometry(0.355, 0.355, 0.34, 18);
@@ -200,9 +244,11 @@ export function createRaceParticleSystem(
 
   const dummy = new THREE.Object3D();
   const tempColor = new THREE.Color();
-  const colWhiteHot = new THREE.Color(0xffffff);
-  const colGoldHot = new THREE.Color(0xffbe0b);
-  const colEmberCool = new THREE.Color(0xff4d00);
+  // HDR emissive color stops so UnrealBloom creates realistic glowing titanium spark trails
+  const hdrBoost = isSoftwareGl ? 1.0 : 2.15;
+  const colWhiteHot = new THREE.Color(1.0 * hdrBoost, 0.96 * hdrBoost, 0.84 * hdrBoost);
+  const colGoldHot = new THREE.Color(1.0 * hdrBoost, 0.68 * hdrBoost, 0.12 * hdrBoost);
+  const colEmberCool = new THREE.Color(0.95 * hdrBoost, 0.24 * hdrBoost, 0.02 * hdrBoost);
 
   // Initialize hidden matrices cleanly
   const hideAll = () => {
@@ -212,7 +258,7 @@ export function createRaceParticleSystem(
     for (let i = 0; i < sparkCapacity; i++) {
       sparkSlots[i].active = false;
       sparkMesh.setMatrixAt(i, dummy.matrix);
-      tempColor.setHex(0xffe17d);
+      tempColor.copy(colGoldHot);
       sparkMesh.setColorAt(i, tempColor);
     }
     for (let i = 0; i < flashCapacity; i++) {
@@ -237,6 +283,13 @@ export function createRaceParticleSystem(
       wheelSlots[i].active = false;
       wheelMesh.setMatrixAt(i, dummy.matrix);
       rimMesh.setMatrixAt(i, dummy.matrix);
+    }
+    if (skidMesh) {
+      for (let i = 0; i < skidCapacity; i++) {
+        skidMesh.setMatrixAt(i, dummy.matrix);
+      }
+      skidMesh.instanceMatrix.needsUpdate = true;
+      skidCursor = 0;
     }
     sparkMesh.instanceMatrix.needsUpdate = true;
     flashMesh.instanceMatrix.needsUpdate = true;
@@ -268,7 +321,7 @@ export function createRaceParticleSystem(
     const slot = sparkSlots[idx];
     slot.active = true;
     slot.life = 0;
-    slot.maxLife = maxLifeOverride ?? (0.26 + Math.random() * 0.24);
+    slot.maxLife = maxLifeOverride ?? (0.28 + Math.random() * 0.26);
     slot.px = x;
     slot.py = Math.max(0.05, y);
     slot.pz = z;
@@ -279,7 +332,6 @@ export function createRaceParticleSystem(
     slot.scale = scale;
     slot.heat = heat;
 
-    // Initial white-hot or golden-hot spark color
     tempColor.copy(heat > 0.85 ? colWhiteHot : colGoldHot);
     sparkMesh.setColorAt(idx, tempColor);
     if (sparkMesh.instanceColor) sparkMesh.instanceColor.needsUpdate = true;
@@ -308,7 +360,7 @@ export function createRaceParticleSystem(
     slot.vz = vz * 0.25;
     slot.yaw = Math.random() * Math.PI * 2;
     slot.scale = scale;
-    tempColor.setHex(colorHex);
+    tempColor.setHex(colorHex).multiplyScalar(isSoftwareGl ? 1.0 : 2.2);
     flashMesh.setColorAt(idx, tempColor);
     if (flashMesh.instanceColor) flashMesh.instanceColor.needsUpdate = true;
   };
@@ -323,18 +375,15 @@ export function createRaceParticleSystem(
       const nLen = Math.hypot(opts.normalX, opts.normalZ) || 1;
       const nx = opts.normalX / nLen;
       const nz = opts.normalZ / nLen;
-      // Tangent vector perpendicular to collision normal
       const tx = -nz;
       const tz = nx;
 
-      // Number of sparks scales with collision intensity and source
-      const baseCount = opts.source === 'opponent' ? 16 : 14;
-      const extraCount = Math.round(clampedIntensity * (opts.source === 'opponent' ? 26 : 22));
+      const baseCount = opts.source === 'opponent' ? 18 : 16;
+      const extraCount = Math.round(clampedIntensity * (opts.source === 'opponent' ? 28 : 24));
       const count = isSoftwareGl
         ? Math.max(8, Math.round((baseCount + extraCount) * 0.6))
-        : baseCount + extraCount;
+        : Math.round((baseCount + extraCount) * Math.min(1.3, scaleClamped));
 
-      // Emit an immediate bright impact flash at the exact collision contact point
       if (clampedIntensity >= 0.25) {
         const flashColor = opts.source === 'opponent' ? 0xfff6cc : 0xffd166;
         spawnImpactFlash(
@@ -352,7 +401,6 @@ export function createRaceParticleSystem(
       const baseHeading = Math.atan2(opts.carVx || nx, opts.carVz || nz);
 
       for (let i = 0; i < count; i++) {
-        // Fan of high-speed titanium sparks spraying outward along normal, tangent, and forward momentum
         const fanAngle = (Math.random() - 0.5) * 2.5;
         const cosA = Math.cos(fanAngle);
         const sinA = Math.sin(fanAngle);
@@ -373,7 +421,7 @@ export function createRaceParticleSystem(
         const sz = opts.z + (Math.random() - 0.5) * jitterR;
 
         const sparkScale = (0.95 + Math.random() * 0.95) * (0.8 + clampedIntensity * 0.5);
-        const sparkLife = 0.28 + Math.random() * 0.34;
+        const sparkLife = 0.28 + Math.random() * 0.36;
         const sparkHeat = i % 3 === 0 ? 1.0 : 0.9;
 
         spawnSingleSpark(
@@ -400,7 +448,7 @@ export function createRaceParticleSystem(
       const slot = dustSlots[idx];
       slot.active = true;
       slot.life = 0;
-      slot.maxLife = 0.42 + Math.random() * 0.24;
+      slot.maxLife = 0.52 + Math.random() * 0.32;
       slot.px = x;
       slot.py = y;
       slot.pz = z;
@@ -451,6 +499,22 @@ export function createRaceParticleSystem(
       slot.scale = 1.0;
     },
 
+    emitSkidMark: (x, y, z, yaw, length, width = 0.32, intensity = 0.85) => {
+      if (!skidMesh || skidCapacity <= 0) return;
+      const idx = skidCursor;
+      skidCursor = (skidCursor + 1) % skidCapacity;
+      dummy.position.set(x, y + 0.026, z);
+      dummy.rotation.set(0, yaw, 0);
+      dummy.scale.set(width, 1, Math.max(0.5, length));
+      dummy.updateMatrix();
+      skidMesh.setMatrixAt(idx, dummy.matrix);
+      const shade = Math.max(0.02, 0.14 * (1 - Math.min(1, intensity) * 0.75));
+      tempColor.setRGB(shade, shade, shade);
+      skidMesh.setColorAt(idx, tempColor);
+      skidMesh.instanceMatrix.needsUpdate = true;
+      if (skidMesh.instanceColor) skidMesh.instanceColor.needsUpdate = true;
+    },
+
     getActiveSparkCount: () => {
       let active = 0;
       for (let i = 0; i < sparkCapacity; i++) {
@@ -461,7 +525,7 @@ export function createRaceParticleSystem(
 
     getTotalCollisionSparksEmitted: () => totalCollisionSparksEmitted,
 
-    update: (dt: number) => {
+    update: (dt: number, cameraPos?: THREE.Vector3) => {
       let sparkDirty = false;
       let sparkColorDirty = false;
       for (let i = 0; i < sparkCapacity; i++) {
@@ -477,7 +541,6 @@ export function createRaceParticleSystem(
           sparkMesh.setMatrixAt(i, dummy.matrix);
           continue;
         }
-        // Aerodynamic drag + gravity on flying titanium sparks
         const drag = Math.max(0, 1 - dt * 1.4);
         s.vx *= drag;
         s.vz *= drag;
@@ -486,7 +549,6 @@ export function createRaceParticleSystem(
         s.py += s.vy * dt;
         s.pz += s.vz * dt;
 
-        // Real asphalt ricochet bounce when sparks hit the track surface
         if (s.py < 0.04 && s.vy < 0) {
           s.py = 0.04;
           s.vy = -s.vy * (0.42 + Math.random() * 0.24);
@@ -497,7 +559,6 @@ export function createRaceParticleSystem(
         const t = s.life / s.maxLife;
         const fade = 1 - t;
 
-        // Thermal color shift: White-Hot (0..0.28) -> Golden Amber (0.28..0.68) -> Fiery Orange-Red (0.68..1.0)
         if (t < 0.28 && s.heat > 0.85) {
           tempColor.copy(colWhiteHot).lerp(colGoldHot, t / 0.28);
         } else {
@@ -507,12 +568,11 @@ export function createRaceParticleSystem(
         sparkMesh.setColorAt(i, tempColor);
         sparkColorDirty = true;
 
-        // Align 3D spark streak along its instantaneous velocity vector (vx, vy, vz)
         const horizSpd = Math.hypot(s.vx, s.vz);
         const totalSpd = Math.hypot(horizSpd, s.vy);
         const velYaw = horizSpd > 0.1 ? Math.atan2(s.vx, s.vz) : s.yaw;
         const velPitch = horizSpd > 0.1 ? -Math.atan2(s.vy, horizSpd) : 0;
-        const streakStretch = Math.min(2.6, 0.7 + totalSpd * 0.048);
+        const streakStretch = Math.min(2.8, 0.75 + totalSpd * 0.052);
 
         dummy.position.set(s.px, s.py, s.pz);
         dummy.rotation.set(velPitch, velYaw, 0);
@@ -549,7 +609,6 @@ export function createRaceParticleSystem(
         f.py += f.vy * dt;
         f.pz += f.vz * dt;
         const t = f.life / f.maxLife;
-        // Rapid flash expansion and decay
         const pulse = Math.sin(t * Math.PI);
         const sc = f.scale * (0.45 + pulse * 1.15) * (1 - t * 0.55);
         dummy.position.set(f.px, f.py, f.pz);
@@ -577,14 +636,20 @@ export function createRaceParticleSystem(
           continue;
         }
         const t = d.life / d.maxLife;
-        d.vx *= 1 - Math.min(0.9, dt * 2.4);
-        d.vz *= 1 - Math.min(0.9, dt * 2.4);
+        d.vx *= 1 - Math.min(0.9, dt * 2.2);
+        d.vz *= 1 - Math.min(0.9, dt * 2.2);
         d.py += d.vy * dt;
         d.px += d.vx * dt;
         d.pz += d.vz * dt;
-        const grow = (0.65 + t * 1.35) * (1 - t * 0.45) * d.scale;
+        // Billow up smoothly then shrink out cleanly at the end of life
+        const grow = (0.55 + t * 1.65) * (1 - t * t * 0.72) * d.scale;
         dummy.position.set(d.px, d.py, d.pz);
-        dummy.rotation.set(0, d.yaw + d.life * 2, 0);
+        if (smokeSprite && cameraPos) {
+          dummy.lookAt(cameraPos);
+          dummy.rotateZ(d.yaw + d.life * 1.1);
+        } else {
+          dummy.rotation.set(0, d.yaw + d.life * 2, 0);
+        }
         dummy.scale.setScalar(Math.max(0.01, grow));
         dummy.updateMatrix();
         dustMesh.setMatrixAt(i, dummy.matrix);
@@ -611,7 +676,6 @@ export function createRaceParticleSystem(
         b.px += b.vx * dt;
         b.py += b.vy * dt;
         b.pz += b.vz * dt;
-        // Ground bounce off asphalt
         if (b.py < 0.05 && b.vy < 0) {
           b.py = 0.05;
           b.vy = -b.vy * 0.42;
@@ -648,7 +712,6 @@ export function createRaceParticleSystem(
         w.px += w.vx * dt;
         w.py += w.vy * dt;
         w.pz += w.vz * dt;
-        // High-restitution rubber tire bounce off the track surface
         if (w.py < 0.355 && w.vy < 0) {
           w.py = 0.355;
           w.vy = -w.vy * 0.64;
@@ -672,6 +735,7 @@ export function createRaceParticleSystem(
 
     dispose: () => {
       scene.remove(sparkMesh, flashMesh, dustMesh, debrisMesh, wheelMesh, rimMesh);
+      if (skidMesh) scene.remove(skidMesh);
       sparkGeo.dispose();
       sparkMat.dispose();
       flashGeo.dispose();
@@ -684,6 +748,8 @@ export function createRaceParticleSystem(
       wheelMat.dispose();
       rimGeo.dispose();
       rimMat.dispose();
+      skidGeo?.dispose();
+      skidMat?.dispose();
     },
   };
 }

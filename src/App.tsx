@@ -7,6 +7,7 @@ import {
   Play,
   RotateCcw,
   Smartphone,
+  Sparkles,
   Trophy,
   VolumeX,
 } from 'lucide-react';
@@ -55,6 +56,12 @@ import {
   type TireCompound,
 } from './game/physics';
 import {
+  GRAPHICS_PRESETS,
+  GRAPHICS_QUALITY_LIST,
+  getNextGraphicsQuality,
+  type GraphicsQuality,
+} from './game/graphics';
+import {
   ApexRaceEngine,
   buildMinimapGeometry,
   type RaceHudSnapshot,
@@ -83,6 +90,7 @@ const INITIAL_SNAPSHOT: RaceHudSnapshot = {
   series: 'f1',
   liveryId: DEFAULT_LIVERY.id,
   lighting: DEFAULT_META.defaultLighting,
+  graphicsQuality: 'ultra',
   cameraMode: 'chase',
   muted: false,
   modelLoaded: false,
@@ -478,6 +486,15 @@ export default function App() {
     engineRef.current?.setAiDifficulty(diff);
   }, []);
 
+  const handleSelectGraphicsQuality = useCallback((quality: GraphicsQuality) => {
+    engineRef.current?.setGraphicsQuality(quality);
+  }, []);
+
+  const handleCycleGraphicsQuality = useCallback(() => {
+    const next = getNextGraphicsQuality(snapshot.graphicsQuality);
+    engineRef.current?.setGraphicsQuality(next);
+  }, [snapshot.graphicsQuality]);
+
   const handleSelectLivery = useCallback((liveryId: string) => {
     engineRef.current?.setLivery(liveryId);
   }, []);
@@ -871,8 +888,26 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Top-Right Utility: Lobby Music + Rotate buttons on title screen */}
+              {/* Top-Right Utility: Graphics Quality + Lobby Music + Rotate buttons on title screen */}
               <div className="pointer-events-auto flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="graphics-quality-btn"
+                  onClick={handleCycleGraphicsQuality}
+                  aria-label={`Graphics Quality: ${GRAPHICS_PRESETS[snapshot.graphicsQuality].label}`}
+                  title={`Graphics Quality: ${GRAPHICS_PRESETS[snapshot.graphicsQuality].label} (click to cycle)`}
+                  className={`flex h-9 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-bold transition-colors ${
+                    snapshot.graphicsQuality === 'ultra'
+                      ? 'border-cyan-400/55 bg-[#0c1017]/90 text-cyan-200 hover:bg-[#142030]'
+                      : snapshot.graphicsQuality === 'high'
+                      ? 'border-amber-400/50 bg-[#0c1017]/90 text-amber-200 hover:bg-[#192130]'
+                      : 'border-white/18 bg-[#0c1017]/88 text-slate-300 hover:bg-[#192130]'
+                  }`}
+                >
+                  <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>GFX {GRAPHICS_PRESETS[snapshot.graphicsQuality].shortLabel}</span>
+                </button>
+
                 <button
                   type="button"
                   data-testid="lobby-music-btn"
@@ -1043,6 +1078,27 @@ export default function App() {
                         }`}
                       >
                         {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-300">Graphics Quality</span>
+                  <div className="flex rounded border border-white/15 bg-[#151c27] p-0.5">
+                    {GRAPHICS_QUALITY_LIST.map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        data-testid={`pause-gfx-${g.id}`}
+                        onClick={() => handleSelectGraphicsQuality(g.id)}
+                        className={`cursor-pointer rounded px-2 py-1 text-xs font-bold ${
+                          snapshot.graphicsQuality === g.id
+                            ? 'bg-cyan-400 text-slate-950'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {g.shortLabel}
                       </button>
                     ))}
                   </div>

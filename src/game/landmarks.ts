@@ -65,12 +65,14 @@ export function buildCircuitLandmarks(
   catalog: TrackCatalogEntry,
   textures: ProceduralTextureSet,
   groundY: number,
-  disposables: Array<{ dispose: () => void }>
-): void {
+  disposables: Array<{ dispose: () => void }>,
+  castShadows = false
+): (elapsed: number) => void {
   const landmarkGroup = new THREE.Group();
   landmarkGroup.name = `Landmarks_${catalog.slug}`;
   parent.add(landmarkGroup);
 
+  const animators: Array<(elapsed: number) => void> = [];
   const bounds = getTrackBounds(track);
   const isNight = catalog.kit === 'night';
   const slug = catalog.slug;
@@ -78,30 +80,32 @@ export function buildCircuitLandmarks(
   // Shared high-contrast PBR materials (reused across sub-parts for low draw overhead)
   const steelMat = new THREE.MeshStandardMaterial({
     color: 0xd1d8e0,
-    roughness: 0.28,
-    metalness: 0.82,
+    roughness: 0.24,
+    metalness: 0.86,
+    envMapIntensity: 1.4,
   });
   const darkSteelMat = new THREE.MeshStandardMaterial({
     color: 0x1d232d,
-    roughness: 0.36,
-    metalness: 0.72,
+    roughness: 0.34,
+    metalness: 0.76,
   });
   const glassMat = new THREE.MeshStandardMaterial({
     color: isNight ? 0x1e3a5f : 0x3b6c94,
     emissive: isNight ? new THREE.Color(0x38bdf8) : new THREE.Color(0x0b1622),
-    emissiveIntensity: isNight ? 0.85 : 0.12,
-    roughness: 0.12,
-    metalness: 0.55,
+    emissiveIntensity: isNight ? 1.15 : 0.14,
+    roughness: 0.08,
+    metalness: 0.68,
+    envMapIntensity: 1.6,
   });
   const accentRedMat = new THREE.MeshStandardMaterial({
     color: 0xdc0700,
-    roughness: 0.32,
-    metalness: 0.25,
+    roughness: 0.28,
+    metalness: 0.28,
   });
   const concreteMat = new THREE.MeshStandardMaterial({
     map: textures.concreteAlbedo,
-    bumpMap: textures.concreteBump,
-    bumpScale: 0.02,
+    normalMap: textures.concreteNormal,
+    normalScale: new THREE.Vector2(0.55, 0.55),
     color: 0xd4d9df,
     roughness: 0.84,
     metalness: 0.06,
@@ -157,22 +161,23 @@ export function buildCircuitLandmarks(
     wheelGroup.position.set(wheelAnchor.x, groundY, wheelAnchor.z);
     wheelGroup.rotation.y = wheelAnchor.heading + Math.PI * 0.35;
 
+    const wheelHub = new THREE.Group();
+    wheelHub.position.y = 33;
+    wheelGroup.add(wheelHub);
+
     const rimGeo = new THREE.TorusGeometry(28, 1.05, 10, 36);
     const rim = new THREE.Mesh(rimGeo, steelMat);
-    rim.position.y = 33;
-    wheelGroup.add(rim);
+    wheelHub.add(rim);
 
     const innerRimGeo = new THREE.TorusGeometry(21, 0.55, 8, 28);
     const innerRim = new THREE.Mesh(innerRimGeo, accentRedMat);
-    innerRim.position.y = 33;
-    wheelGroup.add(innerRim);
+    wheelHub.add(innerRim);
 
     const spokeGeo = new THREE.CylinderGeometry(0.24, 0.24, 56, 6);
     for (let k = 0; k < 8; k++) {
       const spoke = new THREE.Mesh(spokeGeo, steelMat);
-      spoke.position.y = 33;
       spoke.rotation.z = (k / 8) * Math.PI;
-      wheelGroup.add(spoke);
+      wheelHub.add(spoke);
     }
 
     const legGeo = new THREE.CylinderGeometry(0.75, 1.35, 36, 8);
@@ -199,14 +204,17 @@ export function buildCircuitLandmarks(
     const dummy = new THREE.Object3D();
     for (let c = 0; c < 18; c++) {
       const ang = (c / 18) * Math.PI * 2;
-      dummy.position.set(Math.cos(ang) * 28, 33 + Math.sin(ang) * 28, 0);
+      dummy.position.set(Math.cos(ang) * 28, Math.sin(ang) * 28, 0);
       dummy.rotation.set(0, 0, 0);
       dummy.updateMatrix();
       cabins.setMatrixAt(c, dummy.matrix);
     }
     cabins.instanceMatrix.needsUpdate = true;
     cabins.computeBoundingSphere();
-    wheelGroup.add(cabins);
+    wheelHub.add(cabins);
+    animators.push((elapsed) => {
+      wheelHub.rotation.z = elapsed * 0.085;
+    });
     landmarkGroup.add(wheelGroup);
     disposables.push(rimGeo, innerRimGeo, spokeGeo, legGeo, cabinGeo, cabinMat);
   } else if (slug === 'singapore') {
@@ -273,6 +281,12 @@ export function buildCircuitLandmarks(
     ring.position.y = 20;
     sphereGroup.add(ring);
 
+    animators.push((elapsed) => {
+      domeMat.emissive.setHSL((0.54 + Math.sin(elapsed * 0.25) * 0.14 + 1) % 1, 0.95, 0.52);
+      domeMat.emissiveIntensity = 1.65 + Math.sin(elapsed * 1.4) * 0.35;
+      ringMat.emissiveIntensity = 2.2 + Math.cos(elapsed * 2.1) * 0.45;
+    });
+
     landmarkGroup.add(sphereGroup);
     disposables.push(domeGeo, domeMat, ringGeo, ringMat);
   } else if (slug === 'cota') {
@@ -312,13 +326,17 @@ export function buildCircuitLandmarks(
     const archMat = new THREE.MeshStandardMaterial({
       color: 0x1e293b,
       emissive: new THREE.Color(0x6366f1),
-      emissiveIntensity: 1.55,
+      emissiveIntensity: 1.85,
       roughness: 0.2,
       metalness: 0.6,
     });
     const arch = new THREE.Mesh(archGeo, archMat);
     arch.position.y = 2.5;
     archGroup.add(arch);
+
+    animators.push((elapsed) => {
+      archMat.emissive.setHSL((0.68 + Math.sin(elapsed * 0.35) * 0.16 + 1) % 1, 0.92, 0.56);
+    });
 
     const podLGeo = new THREE.BoxGeometry(16, 18, 28);
     const podL = new THREE.Mesh(podLGeo, glassMat);
@@ -424,4 +442,18 @@ export function buildCircuitLandmarks(
     landmarkGroup.add(hulls, cabins);
     disposables.push(hullGeo, cabinGeo, hullMat, cabinMat);
   }
+
+  if (castShadows) {
+    landmarkGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        (obj as THREE.Mesh).castShadow = true;
+      }
+    });
+  }
+
+  return (elapsed: number) => {
+    for (let i = 0; i < animators.length; i++) {
+      animators[i](elapsed);
+    }
+  };
 }
