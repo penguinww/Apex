@@ -24,13 +24,13 @@ export function TrackSelector({
 
   return (
     <div
-      className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-[#070a0f]/75 p-3"
+      className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-[#070a0f]/75 p-2.5 sm:p-3"
       role="dialog"
       aria-label="Select circuit"
       data-testid="track-selector-panel"
     >
-      <div className="w-[min(95vw,460px)] rounded-lg border border-white/15 bg-[#0c1017] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-white/10 px-3.5 py-2.5">
+      <div className="flex max-h-[92dvh] w-[min(95vw,460px)] flex-col overflow-hidden rounded-lg border border-white/15 bg-[#0c1017] shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-3.5 py-2.5">
           <div>
             <h2 className="text-sm font-bold tracking-wide text-white">
               2026 Calendar Circuits (25)
@@ -49,7 +49,7 @@ export function TrackSelector({
           </button>
         </div>
 
-        <div className="max-h-[min(70vh,420px)] divide-y divide-white/8 overflow-y-auto p-1.5">
+        <div className="mobile-scroll min-h-0 flex-1 divide-y divide-white/8 p-1.5">
         {TRACK_CATALOG.map((track) => {
           const active = track.slug === activeSlug;
           return (

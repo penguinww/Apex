@@ -142,11 +142,11 @@ export function MultiplayerLobby({
       role="dialog"
       aria-modal="true"
       aria-label="Online Multiplayer Lobby"
-      className="fixed inset-0 z-40 flex items-center justify-center bg-[#06090e]/85 p-3 sm:p-5"
+      className="absolute inset-0 z-40 flex items-center justify-center bg-[#06090e]/85 p-2.5 sm:p-5"
     >
-      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-white/15 bg-[#0c1118] shadow-2xl">
+      <div className="flex max-h-[92dvh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-white/15 bg-[#0c1118] shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-white/10 bg-[#101621] px-4 py-3">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/10 bg-[#101621] px-4 py-2.5 sm:py-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-md bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/40">
               <Globe className="h-4 w-4" aria-hidden="true" />
@@ -172,7 +172,7 @@ export function MultiplayerLobby({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4">
+        <div className="mobile-scroll min-h-0 flex-1 p-3.5 sm:p-4">
           {mpState.error && (
             <div
               role="alert"

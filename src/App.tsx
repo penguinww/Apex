@@ -3,6 +3,8 @@ import {
   Flag,
   Globe,
   MapPin,
+  Maximize2,
+  Minimize2,
   Music,
   Play,
   RotateCcw,
@@ -19,6 +21,12 @@ import { MultiplayerLobby } from './components/MultiplayerLobby';
 import { RaceHud } from './components/RaceHud';
 import { RotatePrompt } from './components/RotatePrompt';
 import { TrackSelector } from './components/TrackSelector';
+import {
+  isDocumentFullscreen,
+  isFullscreenSupported,
+  subscribeFullscreenChange,
+  toggleDocumentFullscreen,
+} from './game/fullscreen';
 import {
   GAMEPLAY_MUSIC_DEFAULT_VOLUME,
   GAMEPLAY_MUSIC_TITLE,
@@ -154,13 +162,16 @@ export default function App() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [contextLost, setContextLost] = useState(false);
 
-  // Mobile landscape & Rotate mode state
+  // Mobile landscape, Rotate mode & Fullscreen state
   const [isPortraitMobile, setIsPortraitMobile] = useState(false);
+  const [isShortLandscape, setIsShortLandscape] = useState(false);
   const [portraitDismissed, setPortraitDismissed] = useState(false);
   const [manualRotate, setManualRotate] = useState(false);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [touchOverride, setTouchOverride] = useState<'auto' | 'on' | 'off'>('auto');
   const [steerMode, setSteerMode] = useState<SteerMode>('buttons');
+  const [fullscreenSupported] = useState<boolean>(() => isFullscreenSupported());
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => isDocumentFullscreen());
 
   // Lobby background music state (plays on title/lobby screens, auto-pauses during race)
   const [lobbyMusicMuted, setLobbyMusicMuted] = useState<boolean>(() => {
@@ -196,28 +207,41 @@ export default function App() {
   const [activeCareerEvent, setActiveCareerEvent] = useState<CareerRaceEvent | null>(null);
   const careerResultRecordedRef = useRef<boolean>(false);
 
-  // Viewport & touch detection
+  // Viewport, horizontal mobile browser & touch detection
   useEffect(() => {
     const checkViewport = () => {
-      const w = window.innerWidth;
-      const h = window.innerHeight;
+      const vv = window.visualViewport;
+      const w = Math.round(vv?.width ?? window.innerWidth);
+      const h = Math.round(vv?.height ?? window.innerHeight);
       const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
       const hasTouch = coarse || navigator.maxTouchPoints > 0 || w <= 960;
       setIsTouchDevice(hasTouch);
       const portrait = h > w && (w < 820 || coarse);
       setIsPortraitMobile(portrait);
+      setIsShortLandscape(w > h && h <= 520);
       // If user physically rotates device to landscape, release manual CSS rotation automatically
       if (!portrait && w > h) {
         setManualRotate(false);
       }
+      engineRef.current?.handleResize();
     };
 
     checkViewport();
     window.addEventListener('resize', checkViewport);
     window.addEventListener('orientationchange', checkViewport);
+    window.visualViewport?.addEventListener('resize', checkViewport);
+    const unsubFs = subscribeFullscreenChange((fs) => {
+      setIsFullscreen(fs);
+      window.requestAnimationFrame(() => {
+        checkViewport();
+        engineRef.current?.handleResize();
+      });
+    });
     return () => {
       window.removeEventListener('resize', checkViewport);
       window.removeEventListener('orientationchange', checkViewport);
+      window.visualViewport?.removeEventListener('resize', checkViewport);
+      unsubFs();
     };
   }, []);
 
@@ -371,6 +395,7 @@ export default function App() {
   ]);
 
   const isStageRotated = manualRotate && isPortraitMobile;
+  const isCompactLandscape = isShortLandscape || isStageRotated;
 
   // Horizontal touch controls appear as soon as a race starts (countdown or racing) on touch/mobile or rotated mode
   const showTouchControls =
@@ -448,6 +473,15 @@ export default function App() {
     setPortraitDismissed(true);
     setManualRotate((prev) => !prev);
   }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    void toggleDocumentFullscreen(document.documentElement, isTouchDevice).then((fs) => {
+      setIsFullscreen(fs);
+      window.requestAnimationFrame(() => {
+        engineRef.current?.handleResize();
+      });
+    });
+  }, [isTouchDevice]);
 
   const handleToggleLobbyMusic = useCallback(() => {
     setLobbyMusicMuted((prev) => {
@@ -594,7 +628,7 @@ export default function App() {
 
   const stageStyle = isStageRotated
     ? ({
-        width: '100vh',
+        width: '100dvh',
         height: '100vw',
         transform: 'rotate(90deg) translateY(-100%)',
         transformOrigin: 'top left',
@@ -607,6 +641,8 @@ export default function App() {
       data-phase={snapshot.phase}
       data-mode={activeRaceMode}
       data-rotated={isStageRotated}
+      data-compact-landscape={isCompactLandscape}
+      data-fullscreen={isFullscreen}
       data-speed-kmh={snapshot.speedKmh}
       data-tire-health={snapshot.tireHealth}
       data-tire-status={snapshot.tireStatus}
@@ -649,15 +685,23 @@ export default function App() {
         {snapshot.phase === 'title' && (
           <div
             data-testid="title-screen"
-            className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-gradient-to-r from-[#070a0f]/90 via-[#070a0f]/45 to-transparent p-3 sm:p-5"
+            className={`mobile-scroll absolute inset-0 z-20 flex flex-col justify-between gap-2 bg-gradient-to-r from-[#070a0f]/90 via-[#070a0f]/45 to-transparent ${
+              isCompactLandscape
+                ? 'pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))]'
+                : 'p-3 sm:p-5'
+            }`}
           >
-            {/* Top-Left Lockup & Compact Setup Card + Top-Right Rotate Button */}
+            {/* Top-Left Lockup & Compact Setup Card + Top-Right Utility Controls */}
             <div className="flex items-start justify-between gap-2">
-              <div className="pointer-events-auto flex w-full max-w-[536px] flex-col items-start gap-2">
-                <div className="flex items-center gap-3">
+              <div
+                className={`flex w-full flex-col items-start ${
+                  isCompactLandscape ? 'max-w-[496px] gap-1.5' : 'max-w-[536px] gap-2'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 sm:gap-3">
                   <svg
                     viewBox="0 0 64 36"
-                    className="h-8 w-14 shrink-0 sm:h-9 sm:w-16"
+                    className={`shrink-0 ${isCompactLandscape ? 'h-6 w-11' : 'h-8 w-14 sm:h-9 sm:w-16'}`}
                     fill="none"
                     aria-hidden="true"
                   >
@@ -665,17 +709,29 @@ export default function App() {
                     <path d="M28 28L38 14H60L53 23H42L37 28H28Z" fill="#f8fafc" />
                   </svg>
                   <div>
-                    <h1 className="font-display text-3xl font-bold italic tracking-wider text-white sm:text-5xl">
+                    <h1
+                      className={`font-display font-bold italic tracking-wider text-white ${
+                        isCompactLandscape ? 'text-2xl leading-none' : 'text-3xl sm:text-5xl'
+                      }`}
+                    >
                       APEX <span className="text-[#dc0700]">GP</span>
                     </h1>
-                    <p className="text-xs font-medium tracking-wide text-slate-300">
+                    <p
+                      className={`font-medium tracking-wide text-slate-300 ${
+                        isCompactLandscape ? 'text-[11px]' : 'text-xs'
+                      }`}
+                    >
                       {snapshot.grandPrix} · {snapshot.circuitName} ({snapshot.lengthKm.toFixed(3)} km)
                     </p>
                   </div>
                 </div>
 
                 {/* Compact Pre-Race Setup Card */}
-                <div className="w-full rounded-lg border border-white/15 bg-[#0c1017]/92 p-3 shadow-2xl">
+                <div
+                  className={`w-full rounded-lg border border-white/15 bg-[#0c1017]/92 shadow-2xl ${
+                    isCompactLandscape ? 'p-2' : 'p-3'
+                  }`}
+                >
                   {/* Row 1: Circuit + Laps */}
                   <div className="flex items-center justify-between gap-2">
                     <button
@@ -847,13 +903,13 @@ export default function App() {
                   </div>
 
                   {/* Primary CTAs: Quick Race + Career F4→F1 + Online Multiplayer */}
-                  <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className={`${isCompactLandscape ? 'mt-2' : 'mt-2.5'} grid grid-cols-3 gap-1.5 sm:gap-2`}>
                     <button
                       type="button"
                       data-start="true"
                       data-testid="start-race-btn"
                       onClick={handleStartQuickRace}
-                      className="flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-[#dc0700] px-2.5 py-2 font-display text-[13px] font-bold tracking-wide text-white shadow-lg transition-colors hover:bg-[#f0130c]"
+                      className={`flex ${isCompactLandscape ? 'min-h-[38px] text-xs' : 'min-h-[44px] text-[13px]'} w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-[#dc0700] px-2 py-1.5 font-display font-bold tracking-wide text-white shadow-lg transition-colors hover:bg-[#f0130c]`}
                     >
                       <Play className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden="true" />
                       <span>QUICK RACE</span>
@@ -863,7 +919,7 @@ export default function App() {
                       type="button"
                       data-testid="career-mode-btn"
                       onClick={() => setCareerHubOpen(true)}
-                      className="flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-amber-400/50 bg-amber-400/15 px-2.5 py-2 font-display text-[13px] font-bold tracking-wide text-amber-200 shadow-lg transition-colors hover:bg-amber-400/25 hover:text-white"
+                      className={`flex ${isCompactLandscape ? 'min-h-[38px] text-xs' : 'min-h-[44px] text-[13px]'} w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-amber-400/50 bg-amber-400/15 px-2 py-1.5 font-display font-bold tracking-wide text-amber-200 shadow-lg transition-colors hover:bg-amber-400/25 hover:text-white`}
                     >
                       <Trophy className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
                       <span>
@@ -877,7 +933,7 @@ export default function App() {
                       type="button"
                       data-testid="multiplayer-mode-btn"
                       onClick={() => setMpLobbyOpen(true)}
-                      className="flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-cyan-400/55 bg-cyan-500/18 px-2.5 py-2 font-display text-[13px] font-bold tracking-wide text-cyan-200 shadow-lg transition-colors hover:bg-cyan-500/30 hover:text-white"
+                      className={`flex ${isCompactLandscape ? 'min-h-[38px] text-xs' : 'min-h-[44px] text-[13px]'} w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-cyan-400/55 bg-cyan-500/18 px-2 py-1.5 font-display font-bold tracking-wide text-cyan-200 shadow-lg transition-colors hover:bg-cyan-500/30 hover:text-white`}
                     >
                       <Globe className="h-3.5 w-3.5 shrink-0 text-cyan-300" aria-hidden="true" />
                       <span>
@@ -888,15 +944,40 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Top-Right Utility: Graphics Quality + Lobby Music + Rotate buttons on title screen */}
-              <div className="pointer-events-auto flex items-center gap-2">
+              {/* Top-Right Utility: Fullscreen + Graphics Quality + Lobby Music + Rotate buttons */}
+              <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+                {fullscreenSupported && (
+                  <button
+                    type="button"
+                    data-testid="title-fullscreen-btn"
+                    onClick={handleToggleFullscreen}
+                    aria-pressed={isFullscreen}
+                    aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                    title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                    className={`flex ${isCompactLandscape ? 'h-8 px-2' : 'h-9 px-2.5'} cursor-pointer items-center gap-1.5 rounded-md border text-xs font-bold transition-colors ${
+                      isFullscreen
+                        ? 'border-cyan-400/70 bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30'
+                        : 'border-white/18 bg-[#0c1017]/88 text-slate-200 hover:bg-[#192130]'
+                    }`}
+                  >
+                    {isFullscreen ? (
+                      <Minimize2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Maximize2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="hidden md:inline">
+                      {isFullscreen ? 'Exit Full' : 'Fullscreen'}
+                    </span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   data-testid="graphics-quality-btn"
                   onClick={handleCycleGraphicsQuality}
                   aria-label={`Graphics Quality: ${GRAPHICS_PRESETS[snapshot.graphicsQuality].label}`}
                   title={`Graphics Quality: ${GRAPHICS_PRESETS[snapshot.graphicsQuality].label} (click to cycle)`}
-                  className={`flex h-9 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-bold transition-colors ${
+                  className={`flex ${isCompactLandscape ? 'h-8 px-2' : 'h-9 px-2.5'} cursor-pointer items-center gap-1.5 rounded-md border text-xs font-bold transition-colors ${
                     snapshot.graphicsQuality === 'ultra'
                       ? 'border-cyan-400/55 bg-[#0c1017]/90 text-cyan-200 hover:bg-[#142030]'
                       : snapshot.graphicsQuality === 'high'
@@ -905,7 +986,7 @@ export default function App() {
                   }`}
                 >
                   <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>GFX {GRAPHICS_PRESETS[snapshot.graphicsQuality].shortLabel}</span>
+                  <span>{GRAPHICS_PRESETS[snapshot.graphicsQuality].shortLabel}</span>
                 </button>
 
                 <button
@@ -919,7 +1000,7 @@ export default function App() {
                       : `Mute lobby music (${LOBBY_MUSIC_TITLE})`
                   }
                   title={`Lobby BGM: ${LOBBY_MUSIC_TITLE}`}
-                  className={`flex h-9 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-bold transition-colors ${
+                  className={`flex ${isCompactLandscape ? 'h-8 px-2' : 'h-9 px-2.5'} cursor-pointer items-center gap-1.5 rounded-md border text-xs font-bold transition-colors ${
                     lobbyMusicMuted
                       ? 'border-white/15 bg-[#0c1017]/82 text-slate-400 hover:bg-[#192130] hover:text-slate-200'
                       : 'border-emerald-400/50 bg-[#0c1017]/90 text-emerald-200 hover:bg-[#15202b]'
@@ -935,7 +1016,7 @@ export default function App() {
                       aria-hidden="true"
                     />
                   )}
-                  <span className="hidden sm:inline">
+                  <span className="hidden md:inline">
                     {lobbyMusicMuted ? 'BGM Off' : 'BGM'}
                   </span>
                 </button>
@@ -946,23 +1027,25 @@ export default function App() {
                   onClick={handleToggleRotate}
                   aria-pressed={manualRotate}
                   title="Rotate Screen to Landscape"
-                  className={`flex h-9 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-bold ${
+                  className={`flex ${isCompactLandscape ? 'h-8 px-2' : 'h-9 px-2.5'} cursor-pointer items-center gap-1.5 rounded-md border text-xs font-bold ${
                     manualRotate
                       ? 'border-amber-400 bg-amber-400/25 text-amber-200'
                       : 'border-white/18 bg-[#0c1017]/88 text-slate-200 hover:bg-[#192130]'
                   }`}
                 >
                   <Smartphone className="h-4 w-4 rotate-90" aria-hidden="true" />
-                  <span className="hidden sm:inline">Rotate</span>
+                  <span className="hidden md:inline">Rotate</span>
                 </button>
               </div>
             </div>
 
             {/* Bottom Row: Controls Hint + Boot Status Line */}
-            <div className="flex flex-col items-center gap-1 text-center">
-              <div className="text-xs font-medium tracking-wide text-slate-200 [text-shadow:0_1px_4px_rgba(0,0,0,0.95)]">
-                A/D or ◀/▶ Steer · W/▲ Gas · S/▼ Brake · Space Boost (ERS) · P Pause
-              </div>
+            <div className="flex shrink-0 flex-col items-center gap-0.5 text-center">
+              {!isCompactLandscape && (
+                <div className="text-xs font-medium tracking-wide text-slate-200 [text-shadow:0_1px_4px_rgba(0,0,0,0.95)]">
+                  A/D or ◀/▶ Steer · W/▲ Gas · S/▼ Brake · Space Boost (ERS) · P Pause
+                </div>
+              )}
               <div
                 data-testid="boot-status"
                 className={`font-telemetry text-[10px] tracking-wide [text-shadow:0_1px_3px_rgba(0,0,0,0.95)] ${
@@ -1019,9 +1102,13 @@ export default function App() {
             <RaceHud
               snapshot={snapshot}
               showTouchControls={showTouchControls}
+              compactLandscape={isCompactLandscape}
+              isFullscreen={isFullscreen}
+              fullscreenSupported={fullscreenSupported}
               careerBadge={careerBadge}
               multiplayerBadge={multiplayerBadge}
               manualRotate={manualRotate}
+              onToggleFullscreen={handleToggleFullscreen}
               onToggleRotate={handleToggleRotate}
               onToggleMuted={() => engineRef.current?.toggleMuted()}
               onTogglePause={() => engineRef.current?.togglePause()}
@@ -1029,6 +1116,7 @@ export default function App() {
             />
             <MobileController
               visible={showTouchControls}
+              compactLandscape={isCompactLandscape}
               steerMode={steerMode}
               onToggleSteerMode={cycleSteerMode}
               ersBattery={snapshot.ersBattery}
@@ -1046,9 +1134,9 @@ export default function App() {
             role="dialog"
             aria-modal="true"
             aria-label="Race Paused"
-            className="absolute inset-0 z-30 flex items-center justify-center bg-[#070a0f]/75 p-4"
+            className="absolute inset-0 z-30 flex items-center justify-center bg-[#070a0f]/75 p-2.5 sm:p-4"
           >
-            <div className="w-full max-w-sm rounded-lg border border-white/18 bg-[#0e131b] p-5 shadow-2xl">
+            <div className="mobile-scroll max-h-[92dvh] w-full max-w-sm rounded-lg border border-white/18 bg-[#0e131b] p-4 shadow-2xl sm:p-5">
               <h2 className="font-display text-2xl font-bold tracking-wider text-white">
                 RACE PAUSED
               </h2>
@@ -1171,6 +1259,34 @@ export default function App() {
                     ))}
                   </div>
                 </div>
+
+                {fullscreenSupported && (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-300">Fullscreen</span>
+                    <button
+                      type="button"
+                      data-testid="pause-fullscreen-btn"
+                      onClick={handleToggleFullscreen}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-bold ${
+                        isFullscreen
+                          ? 'border-cyan-400/60 bg-cyan-400 text-slate-950'
+                          : 'border-white/15 bg-[#151c27] text-slate-200 hover:bg-[#1e2838]'
+                      }`}
+                    >
+                      {isFullscreen ? (
+                        <>
+                          <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Exit</span>
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Enter</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="mt-4 flex flex-col gap-2">
@@ -1212,9 +1328,9 @@ export default function App() {
             role="dialog"
             aria-modal="true"
             aria-label="Race Results"
-            className="absolute inset-0 z-30 flex items-center justify-center bg-[#070a0f]/82 p-4"
+            className="absolute inset-0 z-30 flex items-center justify-center bg-[#070a0f]/82 p-2.5 sm:p-4"
           >
-            <div className="w-full max-w-md rounded-lg border border-white/18 bg-[#0e131b] p-5 shadow-2xl">
+            <div className="mobile-scroll max-h-[92dvh] w-full max-w-md rounded-lg border border-white/18 bg-[#0e131b] p-4 shadow-2xl sm:p-5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
                   {snapshot.retired ? (
@@ -1299,7 +1415,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="mt-3 max-h-44 divide-y divide-white/8 overflow-y-auto rounded border border-white/10 bg-[#121822]">
+              <div className="mobile-scroll mt-3 max-h-44 divide-y divide-white/8 rounded border border-white/10 bg-[#121822]">
                 {snapshot.standings.slice(0, 10).map((row) => (
                   <div
                     key={row.id}
