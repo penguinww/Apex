@@ -288,9 +288,15 @@ export interface CarPhysicsState {
   y: number;
   z: number;
   vx: number;
+  vy: number; // Vertical airborne velocity (m/s) from kerb launches & heavy crash hops
   vz: number;
+  groundClearance: number; // Height above track surface (m); > 0 when airborne
   heading: number;
   yawRate: number; // Chassis angular velocity (rad/s) with rotational inertia & crash spin impulse
+  pitchAngle: number; // Dynamic spring-damper chassis pitch (rad)
+  pitchVel: number;
+  rollAngle: number; // Dynamic spring-damper chassis roll (rad)
+  rollVel: number;
   steerFiltered: number; // Speed-sensitive progressive filtered steering (-1..1)
   speedMs: number; // Signed forward speed (m/s)
   totalSpeedMs: number;
@@ -310,6 +316,8 @@ export interface CarPhysicsState {
   bottoming: number; // 0..1 floor plank bottoming intensity for titanium sparks
   slipstreamActive: boolean;
   gear: number; // 0 = neutral, 1..8 = forward gears, -1 = reverse
+  shiftCutTimer: number; // Brief sequential gearbox upshift torque cut (sec)
+  fuelKg: number; // Remaining race fuel load (kg) affecting mass & braking
   rpmNorm: number; // 0..1 engine RPM bar
   ersBattery: number; // 0..100
   ersActive: boolean;
@@ -324,8 +332,14 @@ export interface CarPhysicsState {
   wallNormalX: number;
   wallNormalZ: number;
   lastImpactSpeedKmh: number; // Relative impact speed of most recent crash (km/h)
+  lastImpactG: number; // FIA crash accelerometer reading (G) for most recent crash
+  peakImpactG: number; // Highest G-force crash experienced during the race
   damage: number; // 0..100 cumulative chassis/aero damage percentage
   frontWingDamage: number; // 0..1 front wing structural/aero damage
+  frontWingDetached: boolean; // True once front wing snaps completely off in heavy nose/wall hit
+  frontWingJustDetached: boolean; // One-frame flag for spawning 3D shattered front wing debris
+  floorDamage: number; // 0..1 ground-effect underfloor diffuser damage
+  suspensionBias: number; // -1..+1 bent track-rod steering pull from hard single-side impacts
   impactJolt: number; // 0..1 transient chassis pitch/roll shock from collision
   retired: boolean; // True when a 200+ km/h crash detaches a wheel and retires the car
   retiredTimer: number; // Seconds elapsed since terminal crash (skids to stop before showing DNF screen)
@@ -352,9 +366,15 @@ export function createInitialCarState(
     y,
     z,
     vx: 0,
+    vy: 0,
     vz: 0,
+    groundClearance: 0,
     heading,
     yawRate: 0,
+    pitchAngle: 0,
+    pitchVel: 0,
+    rollAngle: 0,
+    rollVel: 0,
     steerFiltered: 0,
     speedMs: 0,
     totalSpeedMs: 0,
@@ -374,6 +394,8 @@ export function createInitialCarState(
     bottoming: 0,
     slipstreamActive: false,
     gear: 1,
+    shiftCutTimer: 0,
+    fuelKg: 24,
     rpmNorm: 0.22,
     ersBattery: 100,
     ersActive: false,
@@ -388,8 +410,14 @@ export function createInitialCarState(
     wallNormalX: 0,
     wallNormalZ: 1,
     lastImpactSpeedKmh: 0,
+    lastImpactG: 0,
+    peakImpactG: 0,
     damage: 0,
     frontWingDamage: 0,
+    frontWingDetached: false,
+    frontWingJustDetached: false,
+    floorDamage: 0,
+    suspensionBias: 0,
     impactJolt: 0,
     retired: false,
     retiredTimer: 0,
@@ -594,23 +622,40 @@ export function stepCarPhysics(
       ? 1.0 + (0.90 - Math.abs(state.tireTemp - 0.78)) * 0.12
       : 1.0 - (state.tireTemp - 0.90) * 0.5;
 
+  // Dynamic fuel mass burn (lightens chassis progressively as race distance unfolds)
+  if (!state.retired && throttle > 0.1 && Math.abs(state.speedMs) > 5) {
+    state.fuelKg = Math.max(2, state.fuelKg - dt * 0.032 * (0.4 + 0.6 * throttle));
+  }
+  if (state.shiftCutTimer > 0) {
+    state.shiftCutTimer = Math.max(0, state.shiftCutTimer - dt);
+  }
+  const massFactor = (spec.massKg + 24) / (spec.massKg + state.fuelKg);
+
   // Strategic Tire Wear multiplier from health & compound
   const tireWearGripMult = computeTireWearGripMultiplier(state.tireHealth, state.tireCompound);
 
-  // Structural/aero damage penalty (damaged front wing also adds authentic high-speed understeer!)
+  // Structural/aero damage penalty (damaged/detached front wing causes authentic high-speed understeer; floor damage cuts ground-effect downforce)
   const damageNorm = Math.max(0, Math.min(1, state.damage / 100));
-  const wingDamageNorm = Math.max(0, Math.min(1, state.frontWingDamage));
-  const aeroHealthMult = 1 - wingDamageNorm * 0.16 - damageNorm * 0.06;
-  const topSpeedDamageMult = 1 - damageNorm * 0.045;
+  const wingDamageNorm = state.frontWingDetached ? 1.0 : Math.max(0, Math.min(1, state.frontWingDamage));
+  const floorDamageNorm = Math.max(0, Math.min(1, state.floorDamage));
+  const aeroHealthMult = Math.max(
+    0.58,
+    1 - wingDamageNorm * 0.18 - floorDamageNorm * 0.22 - damageNorm * 0.06
+  );
+  const topSpeedDamageMult = 1 - damageNorm * 0.048 - (state.frontWingDetached ? 0.025 : 0);
 
-  // Progressive speed-sensitive steering input filtering: crisp turn-in + rapid centering
+  // Progressive speed-sensitive steering input filtering + bent track-rod suspension pull
   const absCurrentSpeed = Math.abs(state.speedMs);
-  const centeringFast = Math.abs(steerInput) < Math.abs(state.steerFiltered);
+  const effectiveSteerInput = Math.max(
+    -1,
+    Math.min(1, steerInput + state.suspensionBias * (0.09 * Math.min(1, absCurrentSpeed / 35)))
+  );
+  const centeringFast = Math.abs(effectiveSteerInput) < Math.abs(state.steerFiltered);
   const steerResponseRate = centeringFast
     ? 22.0
     : 18.0 - Math.min(6.5, (absCurrentSpeed / Math.max(55, spec.maxSpeedMs)) * 6.5);
   state.steerFiltered +=
-    (steerInput - state.steerFiltered) * Math.min(1, dt * steerResponseRate);
+    (effectiveSteerInput - state.steerFiltered) * Math.min(1, dt * steerResponseRate);
 
   const nSeg = track.samples.length;
   const segLen = Math.max(1, track.trackLength / nSeg);
@@ -710,6 +755,8 @@ export function stepCarPhysics(
         : 0;
     state.powerOversteer = Math.max(0, Math.min(1, powerSlipDemand));
 
+    const airborneFactor = state.groundClearance > 0.03 ? Math.max(0.08, 1 - state.groundClearance * 2.4) : 1.0;
+
     if (throttle > 0 && !state.retired) {
       // Category-specific torque curve: punchy low/mid-speed turbo surge on F2 vs linear NA on F4/F3
       const midBandBell = Math.exp(-Math.pow((speedRatio - 0.34) * 3.2, 2));
@@ -720,11 +767,15 @@ export function stepCarPhysics(
       const drsBoost = state.drsActive ? 1.08 : 1.0;
       const towBoost = 1 + slipstream * 0.15;
       const lowSpeedCap = vForward < 15 ? 0.88 + (vForward / 15) * 0.12 : 1.0;
+      const shiftCutMult = state.shiftCutTimer > 0 ? (series === 'f1' ? 0.88 : 0.76) : 1.0;
       // Combined-slip traction budget: heavy mid-corner load trims excess exit wheelspin acceleration
       const combinedSlipTraction = 1 - latLoadUtilization * latLoadUtilization * 0.12 - state.powerOversteer * 0.15;
       aLong +=
         throttle *
         spec.accelForce *
+        massFactor *
+        shiftCutMult *
+        airborneFactor *
         torqueCurve *
         ersBoost *
         drsBoost *
@@ -734,13 +785,13 @@ export function stepCarPhysics(
         Math.min(1.06, surfaceGripMult * tireThermalMult * tireWearGripMult + 0.08);
     } else if (!state.retired && vForward > 3 && brake < 0.05) {
       // Authentic throttle-off engine braking + MGU-K harvest drag
-      aLong -= spec.engineBraking * (0.4 + 0.6 * state.rpmNorm);
+      aLong -= spec.engineBraking * (0.4 + 0.6 * state.rpmNorm) * airborneFactor;
     }
 
     if (state.retired) {
-      // Crippled 3-wheeled chassis scraping floor plank to a stop
+      // Crippled 3-wheeled chassis scraping floor plank to a stop (only when touching ground)
       if (Math.abs(vForward) > 0.4) {
-        aLong -= Math.sign(vForward) * 22.5;
+        aLong -= Math.sign(vForward) * 22.5 * airborneFactor;
       } else {
         vForward = 0;
       }
@@ -753,20 +804,24 @@ export function stepCarPhysics(
         aLong -=
           brake *
           spec.brakeDecel *
+          massFactor *
+          airborneFactor *
           aeroBrakeBonus *
           Math.max(0.62, lockupPenalty) *
           Math.min(1.06, surfaceGripMult * tireThermalMult * tireWearGripMult + 0.06);
       } else {
-        aLong -= brake * 8.5;
+        aLong -= brake * 8.5 * airborneFactor;
       }
     }
 
     const aeroDragFactor =
-      (state.drsActive ? 0.80 : 1.0) * (1 - slipstream * 0.26) * (1 + damageNorm * 0.08);
+      (state.drsActive ? 0.80 : 1.0) *
+      (1 - slipstream * 0.26) *
+      (1 + damageNorm * 0.08 + floorDamageNorm * 0.06);
     const drag =
       spec.dragCoeff * aeroDragFactor * vForward * Math.abs(vForward) +
       0.022 * vForward +
-      surfaceDrag * Math.sign(vForward) * Math.min(1, Math.abs(vForward) / 4);
+      surfaceDrag * airborneFactor * Math.sign(vForward) * Math.min(1, Math.abs(vForward) / 4);
     aLong -= drag;
 
     // Gravitational longitudinal grade acceleration on hills (Spa Eau Rouge/Raidillon, COTA T1, Austria)
@@ -792,12 +847,14 @@ export function stepCarPhysics(
       state.frontLoadRatio > 0.50
         ? 1 + (state.frontLoadRatio - 0.50) * 0.88 * (1 - state.brakeLockup * 1.45)
         : 1 - (0.50 - state.frontLoadRatio) * 0.22;
-    const wingUndersteerMult = 1 - wingDamageNorm * 0.10 * Math.min(1, speedAbs / 55);
+    const wingUndersteerMult =
+      1 - wingDamageNorm * (state.frontWingDetached ? 0.22 : 0.11) * Math.min(1, speedAbs / 55);
     const dirtyAirDownforce = 1 - slipstream * spec.dirtyAirLoss;
 
     const maxLatAccel =
       (spec.baseLateralGrip +
         spec.downforceGrip * speedAbs * speedAbs * dirtyAirDownforce * aeroHealthMult) *
+      airborneFactor *
       surfaceGripMult *
       tireThermalMult *
       tireWearGripMult *
@@ -806,25 +863,34 @@ export function stepCarPhysics(
       pacejkaMult;
 
     let desiredYawRate = 0;
-    if (!state.retired && speedAbs > 0.4) {
+    if (!state.retired && speedAbs > 0.4 && airborneFactor > 0.2) {
       const kinematicYaw = (vForward / spec.wheelbase) * Math.tan(wheelAngle);
       const gripLimitedYaw = maxLatAccel / Math.max(4.5, speedAbs);
       const clampedYaw = Math.max(-gripLimitedYaw, Math.min(gripLimitedYaw, kinematicYaw));
-      // Self-aligning pneumatic trail torque + progressive power-oversteer yaw rotation on corner exit
-      const selfAlignYaw = -slipAngleRad * Math.min(2.6, speedAbs * 0.045);
+      // Counter-steering into an oversteer slide delivers authentic stabilization bite
+      const isCounterSteering =
+        Math.abs(slipAngleRad) > 0.06 && Math.sign(wheelAngle) === Math.sign(slipAngleRad);
+      const selfAlignGain = isCounterSteering ? 0.28 : 0.16;
+      const selfAlignYaw = -slipAngleRad * Math.min(2.8, speedAbs * 0.048);
       const oversteerYaw =
-        Math.sign(wheelAngle) * state.powerOversteer * 0.24 * Math.min(1, speedAbs / 24);
-      desiredYawRate = clampedYaw + selfAlignYaw * 0.16 + oversteerYaw;
-    } else if (state.retired) {
-      // Decaying crash spin while skidding on 3 wheels
+        Math.sign(wheelAngle) *
+        state.powerOversteer *
+        (isCounterSteering ? 0.08 : 0.24) *
+        Math.min(1, speedAbs / 24);
+      desiredYawRate = clampedYaw + selfAlignYaw * selfAlignGain + oversteerYaw;
+    } else if (state.retired || airborneFactor <= 0.2) {
+      // Preserve crash angular momentum while airborne or skidding on 3 wheels
       desiredYawRate = 0;
-      state.yawRate *= Math.max(0, 1 - h * 2.4);
+      state.yawRate *= Math.max(0, 1 - h * (airborneFactor <= 0.2 ? 0.45 : 2.2));
     } else {
       state.yawRate *= Math.max(0, 1 - h * 18);
     }
 
     // Integrate chassis yaw rate with category-specific rotational inertia
-    const yawStiffness = state.retired ? 2.2 : spec.yawStiffness * Math.max(0.45, surfaceGripMult);
+    const yawStiffness =
+      state.retired || airborneFactor <= 0.2
+        ? 1.8
+        : spec.yawStiffness * Math.max(0.45, surfaceGripMult) * airborneFactor;
     state.yawRate += (desiredYawRate - state.yawRate) * Math.min(1, h * yawStiffness);
     state.heading += state.yawRate * h;
 
@@ -838,20 +904,25 @@ export function stepCarPhysics(
       (spec.maxSpeedMs + spec.drsBonusMs + spec.ersBonusMs + 8.0) * 1.06;
     vForward = Math.max(-18, Math.min(absoluteMaxSpeed, vForward));
 
-    // Kerb strike lateral pull when riding outer serrated kerbs at high speed
-    if (surf.surface === 'kerb' && speedAbs > 22) {
+    // Kerb strike lateral pull + subtle vertical serrated-kerb suspension kick at high speed
+    if (surf.surface === 'kerb' && speedAbs > 22 && state.groundClearance <= 0.02) {
       const kerbPull = Math.sign(surf.lateral) * 1.65 * h;
       vRight += kerbPull;
+      if (speedAbs > 52) {
+        state.vy = Math.max(state.vy, 0.32 + Math.min(0.45, (speedAbs - 52) * 0.015));
+        state.rollVel += Math.sign(surf.lateral) * 0.45 * h * 60;
+      }
     }
 
     const latInduced =
-      vForward * state.yawRate * h * (0.44 + state.powerOversteer * 0.24);
+      vForward * state.yawRate * h * (0.44 + state.powerOversteer * 0.24) * airborneFactor;
     vRight -= latInduced;
 
     const lateralKill = Math.min(
       1,
       h *
         ((state.retired ? 4.2 : 11.8) *
+          airborneFactor *
           surfaceGripMult *
           pacejkaMult *
           tireWearGripMult *
@@ -864,7 +935,7 @@ export function stepCarPhysics(
       1,
       slipSpeed / Math.max(8, speedAbs) + state.brakeLockup * 0.45 + state.powerOversteer * 0.35
     );
-    if (slipRatio > 0.15) {
+    if (slipRatio > 0.15 && airborneFactor > 0.3) {
       vForward *= 1 - Math.min(0.07, slipRatio * h * 1.15);
     }
 
@@ -881,7 +952,35 @@ export function stepCarPhysics(
     state.x += state.vx * h;
     state.z += state.vz * h;
 
-    // Barrier collision & crashing physics along track perimeter
+    // Vertical rigid-body gravity & suspension landing bounce physics
+    if (state.groundClearance > 0 || state.vy > 0) {
+      state.vy -= 9.81 * h;
+      state.groundClearance += state.vy * h;
+      if (state.groundClearance <= 0) {
+        const landingSpeed = Math.abs(state.vy);
+        state.groundClearance = 0;
+        if (landingSpeed > 2.2) {
+          // Hard crash landing bounce + chassis bottoming shock & floor damage
+          state.vy = landingSpeed * 0.26;
+          const landJolt = Math.min(1, landingSpeed / 9.5);
+          state.impactJolt = Math.max(state.impactJolt, landJolt * 0.85);
+          state.pitchVel -= landJolt * 1.8;
+          state.floorDamage = Math.min(1, state.floorDamage + landJolt * 0.18);
+        } else {
+          state.vy = 0;
+        }
+      }
+    }
+
+    // Dynamic 3D spring-damper pitch & roll integration (reacts to braking dive, cornering roll & crash shocks)
+    const targetPitch = Math.max(-0.055, Math.min(0.055, -aLong * 0.00165));
+    const targetRoll = Math.max(-0.065, Math.min(0.065, -(vForward * state.yawRate) * 0.0016));
+    state.pitchVel += ((targetPitch - state.pitchAngle) * 58 - state.pitchVel * 9.5) * h;
+    state.rollVel += ((targetRoll - state.rollAngle) * 64 - state.rollVel * 10.2) * h;
+    state.pitchAngle = Math.max(-0.32, Math.min(0.32, state.pitchAngle + state.pitchVel * h));
+    state.rollAngle = Math.max(-0.36, Math.min(0.36, state.rollAngle + state.rollVel * h));
+
+    // Energy-based barrier collision & crashing physics along track perimeter
     const barrierIdx = nearestSampleIndex(state.x, state.z, state.trackIdx, track);
     state.trackIdx = barrierIdx;
     const bs = track.samples[barrierIdx];
@@ -897,7 +996,7 @@ export function stepCarPhysics(
       state.z -= bs.rz * sign * excess;
 
       state.wallContactX = state.x + bs.rx * sign * 0.98 + newFx * 0.45;
-      state.wallContactY = state.y + 0.28;
+      state.wallContactY = state.y + state.groundClearance + 0.28;
       state.wallContactZ = state.z + bs.rz * sign * 0.98 + newFz * 0.45;
       state.wallNormalX = -bs.rx * sign;
       state.wallNormalZ = -bs.rz * sign;
@@ -913,14 +1012,24 @@ export function stepCarPhysics(
         const normalSpeedMs = Math.abs(vDotN);
         const impactStrength = Math.min(1, Math.max(normalSpeedMs / 20, scrapeStrength * 0.24));
         const effectiveCrashKmh = Math.max(preImpactSpeedKmh, state.recentPeakSpeedKmh);
+
+        // Street circuits have close rigid concrete walls (higher restitution & peak G) vs permanent TecPro barriers
+        const isTightConcreteWall = track.barrierOffset - track.kerbOuter < 3.0;
+        const restitution = isTightConcreteWall ? 0.38 : 0.26;
+        const deltaVN = normalSpeedMs * (1 + restitution);
+        // FIA accelerometer G-force estimate over ~0.075s (concrete) to ~0.115s (TecPro) crush pulse
+        const pulseDur = isTightConcreteWall ? 0.075 : 0.115;
+        const impactG = Math.round((deltaVN / (pulseDur * 9.81)) * 10) / 10;
+
         if (impactStrength > maxImpact) {
           maxImpact = impactStrength;
           state.lastImpactSpeedKmh = Math.round(effectiveCrashKmh);
+          state.lastImpactG = impactG;
+          if (impactG > state.peakImpactG) state.peakImpactG = impactG;
         }
 
-        const restitution = 0.36;
         const newVN = -vDotN * restitution;
-        const wallFriction = Math.max(0.68, 0.91 - impactStrength * 0.22);
+        const wallFriction = Math.max(0.64, 0.90 - impactStrength * 0.24);
         const newVT = vDotT * wallFriction;
         state.vx = bs.tx * newVT + bs.rx * newVN;
         state.vz = bs.tz * newVT + bs.rz * newVN;
@@ -931,12 +1040,19 @@ export function stepCarPhysics(
         while (diff < -Math.PI) diff += Math.PI * 2;
 
         const impactAngleAbs = Math.abs(Math.sin(diff));
-        const spinKick = sign * impactStrength * (impactAngleAbs > 0.55 ? 2.4 : 0.85);
-        state.yawRate = state.yawRate * 0.5 + diff * 3.2 - spinKick;
+        const spinKick = sign * impactStrength * (impactAngleAbs > 0.55 ? 2.6 : 0.95);
+        state.yawRate = state.yawRate * 0.48 + diff * 3.1 - spinKick;
         state.heading += diff * Math.min(0.55, h * 16 + impactStrength * 0.22);
         state.impactJolt = Math.max(state.impactJolt, impactStrength);
 
-        // 200+ km/h terminal crash: wheel(s) shear off the suspension and the car is retired!
+        // Dynamic crash pitch/roll jolt & airborne hop on heavy oblique/frontal wall impacts
+        state.rollVel += -sign * impactStrength * 2.8;
+        state.pitchVel += impactAngleAbs * impactStrength * 2.2;
+        if (normalSpeedMs > 11.5) {
+          state.vy = Math.max(state.vy, Math.min(4.6, (normalSpeedMs - 9.5) * 0.22));
+        }
+
+        // 200+ km/h terminal crash: wheel(s) shear off the suspension, front wing snaps, and chassis hops!
         if (!isAi && effectiveCrashKmh >= 200 && normalSpeedMs > 2.2 && !state.retired) {
           const primaryWheel = sign > 0 ? 1 : 0; // 1 = FrontRight, 0 = FrontLeft
           state.detachedWheels[primaryWheel] = true;
@@ -946,24 +1062,45 @@ export function stepCarPhysics(
             state.detachedWheels[secondWheel] = true;
             state.wheelJustDetached |= 1 << secondWheel;
           }
+          if (!state.frontWingDetached) {
+            state.frontWingDetached = true;
+            state.frontWingJustDetached = true;
+          }
           state.retired = true;
           state.damage = 100;
           state.frontWingDamage = 1;
+          state.floorDamage = 1;
+          state.suspensionBias = Math.max(-1, Math.min(1, state.suspensionBias + sign * 0.65));
           state.tireHealth = 0;
           state.tireStatus = 'CRITICAL';
-          state.yawRate = -sign * (3.4 + impactAngleAbs * 2.2);
+          state.yawRate = -sign * (3.6 + impactAngleAbs * 2.4);
+          state.vy = Math.max(state.vy, 2.4 + Math.min(2.6, normalSpeedMs * 0.12));
+          state.rollVel += -sign * 4.2;
+          state.pitchVel += 3.2;
           state.impactJolt = 1.0;
           maxImpact = 1.0;
-        } else if (normalSpeedMs > 6.0) {
-          const dmgGain = ((normalSpeedMs - 6.0) / 26) * (10 + impactAngleAbs * 14);
+        } else if (normalSpeedMs > 5.5) {
+          const dmgGain = ((normalSpeedMs - 5.5) / 24) * (10 + impactAngleAbs * 15);
           state.damage = Math.min(100, state.damage + dmgGain);
-          if (impactAngleAbs > 0.28) {
-            state.frontWingDamage = Math.min(
-              1,
-              state.frontWingDamage + ((normalSpeedMs - 6.0) / 22) * 0.45
+          state.floorDamage = Math.min(1, state.floorDamage + impactStrength * 0.14);
+          // Hard single-sided wall hits slightly bend that corner's steering track rod
+          if (normalSpeedMs > 8.5) {
+            state.suspensionBias = Math.max(
+              -1,
+              Math.min(1, state.suspensionBias + sign * Math.min(0.35, (normalSpeedMs - 8) * 0.025))
             );
           }
-          state.tireHealth = Math.max(0, state.tireHealth - impactStrength * 1.4);
+          if (impactAngleAbs > 0.25) {
+            state.frontWingDamage = Math.min(
+              1,
+              state.frontWingDamage + ((normalSpeedMs - 5.5) / 20) * 0.48
+            );
+            if (!state.frontWingDetached && state.frontWingDamage >= 0.85) {
+              state.frontWingDetached = true;
+              state.frontWingJustDetached = true;
+            }
+          }
+          state.tireHealth = Math.max(0, state.tireHealth - impactStrength * 1.5);
         }
       }
     }
@@ -1016,13 +1153,20 @@ export function stepCarPhysics(
   const highSpeedComp = Math.max(0, (Math.abs(state.speedMs) - spec.bottomingSpeedMs) / 26);
   const kerbBumpSpark =
     state.surface === 'kerb' && Math.abs(state.speedMs) > 34 ? 0.58 : 0;
-  const detachedScrape = state.retired && state.totalSpeedMs > 2.5 ? 1.0 : 0;
-  state.bottoming = Math.min(1, Math.max(highSpeedComp, kerbBumpSpark, detachedScrape));
+  const detachedScrape =
+    state.retired && state.totalSpeedMs > 2.5 && state.groundClearance <= 0.05 ? 1.0 : 0;
+  const landingSpark = state.groundClearance === 0 && state.impactJolt > 0.35 ? 0.85 : 0;
+  state.bottoming = Math.min(1, Math.max(highSpeedComp, kerbBumpSpark, detachedScrape, landingSpark));
 
   const targetVisSteer = (-state.steerFiltered * 0.34) / (1 + Math.abs(state.speedMs) / 55);
   state.steerAngle += (targetVisSteer - state.steerAngle) * Math.min(1, dt * 16);
 
+  const prevGear = state.gear;
   const gearInfo = computeGearAndRpm(state.speedMs, throttle, spec.maxSpeedMs, spec.gearCount);
-  state.gear = state.retired ? 0 : gearInfo.gear;
+  const nextGear = state.retired ? 0 : gearInfo.gear;
+  if (!state.retired && nextGear > prevGear && prevGear >= 1) {
+    state.shiftCutTimer = series === 'f1' ? 0.032 : 0.068;
+  }
+  state.gear = nextGear;
   state.rpmNorm = state.retired ? Math.max(0, state.rpmNorm - dt * 1.8) : gearInfo.rpmNorm;
 }

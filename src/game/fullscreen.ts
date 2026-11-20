@@ -31,13 +31,51 @@ export function isDocumentFullscreen(doc: Document | undefined = typeof document
   return Boolean(fsDoc.fullscreenElement || fsDoc.webkitFullscreenElement);
 }
 
+export function tryLockLandscapeOrientation(): void {
+  if (typeof screen === 'undefined') return;
+  const orientation = screen.orientation as LockableOrientation | undefined;
+  if (typeof orientation?.lock === 'function') {
+    orientation.lock('landscape').catch(() => {
+      // Many browsers ignore or disallow orientation lock outside fullscreen; fail silently
+    });
+  }
+}
+
+export async function enterDocumentFullscreen(
+  target?: HTMLElement | null,
+  lockLandscape = true
+): Promise<boolean> {
+  if (typeof document === 'undefined') return false;
+  if (isDocumentFullscreen(document)) {
+    if (lockLandscape) tryLockLandscapeOrientation();
+    return true;
+  }
+  const el = (target ?? document.documentElement) as FullscreenElement;
+
+  try {
+    if (typeof el.requestFullscreen === 'function') {
+      await el.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
+    } else if (typeof el.webkitRequestFullscreen === 'function') {
+      await el.webkitRequestFullscreen();
+    } else {
+      return false;
+    }
+
+    if (lockLandscape) {
+      tryLockLandscapeOrientation();
+    }
+    return true;
+  } catch {
+    return isDocumentFullscreen(document);
+  }
+}
+
 export async function toggleDocumentFullscreen(
   target?: HTMLElement | null,
   lockLandscapeOnTouch = false
 ): Promise<boolean> {
   if (typeof document === 'undefined') return false;
   const fsDoc = document as FullscreenDocument;
-  const el = (target ?? document.documentElement) as FullscreenElement;
 
   try {
     if (isDocumentFullscreen(document)) {
@@ -49,24 +87,7 @@ export async function toggleDocumentFullscreen(
       return false;
     }
 
-    if (typeof el.requestFullscreen === 'function') {
-      await el.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
-    } else if (typeof el.webkitRequestFullscreen === 'function') {
-      await el.webkitRequestFullscreen();
-    } else {
-      return false;
-    }
-
-    // Best-effort landscape orientation lock on mobile browsers after entering fullscreen
-    if (lockLandscapeOnTouch && typeof screen !== 'undefined') {
-      const orientation = screen.orientation as LockableOrientation | undefined;
-      if (typeof orientation?.lock === 'function') {
-        orientation.lock('landscape').catch(() => {
-          // Many browsers ignore or disallow orientation lock; fail silently
-        });
-      }
-    }
-    return true;
+    return await enterDocumentFullscreen(target, lockLandscapeOnTouch);
   } catch {
     return isDocumentFullscreen(document);
   }

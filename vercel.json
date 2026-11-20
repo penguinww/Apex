@@ -6,6 +6,9 @@
   "functions": {
     "api/mp.ts": {
       "maxDuration": 10
+    },
+    "api/db.ts": {
+      "maxDuration": 10
     }
   },
   "rewrites": [
@@ -14,7 +17,7 @@
       "destination": "/api/$1"
     },
     {
-      "source": "/((?!api/|assets/|audio/|models/).*)",
+      "source": "/((?!api/|assets/|audio/|models/|textures/).*)",
       "destination": "/index.html"
     }
   ],

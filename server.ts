@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import dbHandler from './api/db';
 import mpHandler from './api/mp';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -10,11 +11,14 @@ const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '512kb' }));
 
-  // Mount the exact same Vercel Serverless Function handler at /api/mp
+  // Mount the exact same Vercel Serverless Function handlers at /api/mp and /api/db
   app.all('/api/mp', (req, res) => {
     void mpHandler(req, res);
+  });
+  app.all('/api/db', (req, res) => {
+    void dbHandler(req, res);
   });
 
   if (!isProd) {

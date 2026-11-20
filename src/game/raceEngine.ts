@@ -579,7 +579,7 @@ export class ApexRaceEngine {
   }
 
   private computeTargetDpr(): number {
-    if (this.isSoftwareGl) return 1.25;
+    if (this.isSoftwareGl) return 1.5;
     const cfg = GRAPHICS_PRESETS[this.graphicsQuality];
     const maxDpr = this.isMobileGpu ? cfg.mobileMaxDpr : cfg.maxDpr;
     const minDpr = this.isMobileGpu ? cfg.mobileMinDpr : cfg.minDpr;
@@ -794,7 +794,7 @@ export class ApexRaceEngine {
   private syncCarMeshes(): void {
     this.playerRig.root.position.set(
       this.playerPhysics.x,
-      this.playerPhysics.y,
+      this.playerPhysics.y + this.playerPhysics.groundClearance,
       this.playerPhysics.z
     );
     this.playerRig.root.rotation.set(0, this.playerPhysics.heading, 0);
@@ -803,7 +803,7 @@ export class ApexRaceEngine {
       const r = this.rivals[i];
       const rig = this.rivalRigs[i];
       if (!rig) continue;
-      rig.root.position.set(r.x, r.y, r.z);
+      rig.root.position.set(r.x, r.y + r.phys.groundClearance, r.z);
       rig.root.rotation.set(0, r.heading, 0);
     }
 
@@ -906,12 +906,12 @@ export class ApexRaceEngine {
     if (this.cameraMode === 'tcam') {
       this.scratchCamGoal.set(
         p.x - fx * 0.22 + rx * (this.smoothLateralLean * 0.18),
-        p.y + 1.16,
+        p.y + p.groundClearance + 1.16,
         p.z - fz * 0.22 + rz * (this.smoothLateralLean * 0.18)
       );
       this.scratchLookGoal.set(
         p.x + fx * 28 + rx * this.smoothLateralLean,
-        p.y + 0.84,
+        p.y + p.groundClearance + 0.84 - p.pitchAngle * 14,
         p.z + fz * 28 + rz * this.smoothLateralLean
       );
       const tcamDamp = 1 - Math.exp(-28 * dt);
@@ -922,12 +922,12 @@ export class ApexRaceEngine {
       const heightUp = 2.74 + speedRatio * 0.24;
       this.scratchCamGoal.set(
         p.x - fx * distBack + rx * (this.smoothLateralLean * 0.65),
-        p.y + heightUp,
+        p.y + p.groundClearance * 0.45 + heightUp,
         p.z - fz * distBack + rz * (this.smoothLateralLean * 0.65)
       );
       this.scratchLookGoal.set(
         p.x + fx * 11.2,
-        p.y + 0.12,
+        p.y + p.groundClearance * 0.5 + 0.12,
         p.z + fz * 11.2
       );
 
@@ -2202,6 +2202,27 @@ export class ApexRaceEngine {
                 }
               }
             }
+
+            if (rp.frontWingJustDetached) {
+              rp.frontWingJustDetached = false;
+              const rfx = Math.sin(rp.heading);
+              const rfz = Math.cos(rp.heading);
+              const noseX = rp.x + rfx * 2.15;
+              const noseY = rp.y + rp.groundClearance + 0.25;
+              const noseZ = rp.z + rfz * 2.15;
+              for (let s = 0; s < 8; s++) {
+                this.particles.emitDebris(
+                  noseX + (Math.random() - 0.5) * 1.2,
+                  noseY + Math.random() * 0.22,
+                  noseZ + (Math.random() - 0.5) * 1.2,
+                  rp.vx * 0.55 + (Math.random() - 0.5) * 17,
+                  2.6 + Math.random() * 5.4,
+                  rp.vz * 0.55 + (Math.random() - 0.5) * 17,
+                  s % 3 === 0 ? rv.livery.accentColor : s % 3 === 1 ? rv.livery.bodyColor : 0x16191f,
+                  1.15 + Math.random() * 0.85
+                );
+              }
+            }
           }
 
           // Dedicated barrier collision & wall-scraping spark system at the exact barrier contact point
@@ -2264,7 +2285,7 @@ export class ApexRaceEngine {
               const fwdOffset = isFront ? 1.55 : -1.55;
               const latOffset = sideSign * 0.85;
               const wx = p.x + fx * fwdOffset + rx * latOffset;
-              const wy = p.y + 0.38;
+              const wy = p.y + p.groundClearance + 0.38;
               const wz = p.z + fz * fwdOffset + rz * latOffset;
 
               // Launch the 3D F1 tire forward + upward + outward so it bounces down the track
@@ -2304,6 +2325,55 @@ export class ApexRaceEngine {
 
             this.cameraTrauma = 1.0;
             this.audio.playImpactThud(1.0);
+            this.emitSnapshot(true);
+          }
+
+          // Shattered front wing detachment: burst painted endplates & carbon flap debris from the nose
+          if (this.playerPhysics.frontWingJustDetached) {
+            const p = this.playerPhysics;
+            p.frontWingJustDetached = false;
+            const fx = Math.sin(p.heading);
+            const fz = Math.cos(p.heading);
+            const rx = -fz;
+            const rz = fx;
+            const noseX = p.x + fx * 2.2;
+            const noseY = p.y + p.groundClearance + 0.24;
+            const noseZ = p.z + fz * 2.2;
+
+            for (let s = 0; s < 10; s++) {
+              const lateralSpread = (Math.random() - 0.5) * 1.55;
+              const col =
+                s % 3 === 0
+                  ? playerLivery.accentColor
+                  : s % 3 === 1
+                  ? playerLivery.bodyColor
+                  : 0x16191f;
+              this.particles.emitDebris(
+                noseX + rx * lateralSpread,
+                noseY + Math.random() * 0.2,
+                noseZ + rz * lateralSpread,
+                p.vx * 0.52 + (Math.random() - 0.5) * 18,
+                2.8 + Math.random() * 5.8,
+                p.vz * 0.52 + (Math.random() - 0.5) * 18,
+                col,
+                1.2 + Math.random() * 0.9
+              );
+              if (s < 5) {
+                this.particles.emitSpark(
+                  noseX + rx * lateralSpread,
+                  noseY,
+                  noseZ + rz * lateralSpread,
+                  (Math.random() - 0.5) * 18,
+                  2.0 + Math.random() * 3.8,
+                  (Math.random() - 0.5) * 18,
+                  p.heading,
+                  1.05
+                );
+              }
+            }
+
+            this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.55);
+            this.audio.playImpactThud(0.85);
             this.emitSnapshot(true);
           }
         }
@@ -2466,7 +2536,11 @@ export class ApexRaceEngine {
         this.playerPhysics.frontWingDamage,
         this.playerPhysics.impactJolt,
         this.playerPhysics.detachedWheels,
-        this.playerPhysics.ersActive
+        this.playerPhysics.ersActive,
+        this.playerPhysics.frontWingDetached,
+        this.playerPhysics.pitchAngle,
+        this.playerPhysics.rollAngle,
+        this.playerPhysics.groundClearance
       );
 
       // Distance-culled rival rig animation & shadow-pass culling for fast 23-car performance without visual loss
@@ -2498,11 +2572,16 @@ export class ApexRaceEngine {
           r.brakeGlow,
           r.phys.frontWingDamage,
           r.phys.impactJolt,
-          r.phys.detachedWheels
+          r.phys.detachedWheels,
+          r.ersActive,
+          r.phys.frontWingDetached,
+          r.phys.pitchAngle,
+          r.phys.rollAngle,
+          r.phys.groundClearance
         );
       }
 
-      // Pooled Zero-GC particle effects: titanium floor sparks + volumetric tire smoke + persistent 3D skid marks
+      // Pooled Zero-GC particle effects: titanium floor sparks + volumetric tire smoke + crash smoke + skid marks
       this.carLightFlash = Math.max(0, this.carLightFlash - dt * 6.5);
       if (phase === 'racing') {
         const p = this.playerPhysics;
@@ -2511,17 +2590,27 @@ export class ApexRaceEngine {
         const rx = -fz;
         const rz = fx;
         const absSpd = Math.abs(p.speedMs);
+        const onGround = p.groundClearance < 0.05;
 
         const highDownforceCompression =
-          absSpd > 75 && (p.surface === 'kerb' || Math.sin(this.elapsed * 23) > 0.9);
-        if (p.bottoming > 0.28 || p.wallImpact > 0.12 || highDownforceCompression) {
-          const sparkCount = p.wallImpact > 0.12 ? 4 : 2;
-          this.carLightFlash = Math.max(this.carLightFlash, p.wallImpact > 0.12 ? 1.0 : 0.65);
+          onGround && absSpd > 75 && (p.surface === 'kerb' || Math.sin(this.elapsed * 23) > 0.9);
+        const crashLandingBounce = onGround && p.vy > 0.5 && p.impactJolt > 0.3;
+        if (
+          (onGround && p.bottoming > 0.28) ||
+          p.wallImpact > 0.12 ||
+          highDownforceCompression ||
+          crashLandingBounce
+        ) {
+          const sparkCount = p.wallImpact > 0.12 || crashLandingBounce ? 5 : 2;
+          this.carLightFlash = Math.max(
+            this.carLightFlash,
+            p.wallImpact > 0.12 || crashLandingBounce ? 1.0 : 0.65
+          );
           for (let sp = 0; sp < sparkCount; sp++) {
             const side = (Math.random() - 0.5) * 0.7;
             this.particles.emitSpark(
               p.x - fx * 1.45 + rx * side,
-              p.y + 0.12,
+              p.y + p.groundClearance + 0.12,
               p.z - fz * 1.45 + rz * side,
               -fx * (14 + Math.random() * 10) + (Math.random() - 0.5) * 3,
               1.6 + Math.random() * 2.8,
@@ -2531,7 +2620,7 @@ export class ApexRaceEngine {
             );
           }
         }
-        if ((p.surface === 'gravel' || p.surface === 'grass') && absSpd > 6) {
+        if (onGround && (p.surface === 'gravel' || p.surface === 'grass') && absSpd > 6) {
           const dustCol = p.surface === 'gravel' ? 0xc2ab87 : 0x5c7544;
           const side = Math.random() > 0.5 ? 0.8 : -0.8;
           this.particles.emitDust(
@@ -2544,7 +2633,7 @@ export class ApexRaceEngine {
             dustCol,
             1.35
           );
-        } else if (p.brakeLockup > 0.22 && absSpd > 14) {
+        } else if (onGround && p.brakeLockup > 0.22 && absSpd > 14) {
           // Front tire brake lockup white smoke plume
           const frontSide = Math.random() > 0.5 ? 0.82 : -0.82;
           this.particles.emitDust(
@@ -2557,7 +2646,7 @@ export class ApexRaceEngine {
             0xf1f5f9,
             1.18
           );
-        } else if ((p.slipRatio > 0.22 || p.powerOversteer > 0.24) && absSpd > 10) {
+        } else if (onGround && (p.slipRatio > 0.22 || p.powerOversteer > 0.24) && absSpd > 10) {
           const side = p.aLat >= 0 ? -0.75 : 0.75;
           this.particles.emitDust(
             p.x - fx * 1.6 + rx * side,
@@ -2571,8 +2660,43 @@ export class ApexRaceEngine {
           );
         }
 
+        // Dark oil/engine crash smoke plume from heavily damaged or retired cars (player & nearby rivals)
+        if ((p.retired || p.damage > 60) && Math.random() < (p.retired ? 0.65 : 0.32)) {
+          this.particles.emitDust(
+            p.x - fx * 1.35 + (Math.random() - 0.5) * 0.4,
+            p.y + p.groundClearance + 0.52,
+            p.z - fz * 1.35 + (Math.random() - 0.5) * 0.4,
+            p.vx * 0.2 + (Math.random() - 0.5) * 1.5,
+            1.8 + Math.random() * 1.4,
+            p.vz * 0.2 + (Math.random() - 0.5) * 1.5,
+            p.retired ? 0x161b22 : 0x2b3340,
+            p.retired ? 1.65 : 1.32
+          );
+        }
+        for (let i = 0; i < this.rivals.length; i++) {
+          const rv = this.rivals[i];
+          const rp = rv.phys;
+          if (!rp.retired && rp.damage <= 65) continue;
+          const dSq = (rv.x - px) * (rv.x - px) + (rv.z - pz) * (rv.z - pz);
+          if (dSq > 140 * 140) continue;
+          if (Math.random() < (rp.retired ? 0.35 : 0.16)) {
+            const rfx = Math.sin(rp.heading);
+            const rfz = Math.cos(rp.heading);
+            this.particles.emitDust(
+              rp.x - rfx * 1.35,
+              rp.y + rp.groundClearance + 0.5,
+              rp.z - rfz * 1.35,
+              rp.vx * 0.18 + (Math.random() - 0.5) * 1.2,
+              1.6 + Math.random() * 1.2,
+              rp.vz * 0.18 + (Math.random() - 0.5) * 1.2,
+              0x1e242c,
+              1.45
+            );
+          }
+        }
+
         // Persistent 3D rubber tire skid marks on asphalt during lockups, drifts, or power oversteer
-        if (gfxCfg.skidMarks && p.surface === 'asphalt' && absSpd > 9) {
+        if (gfxCfg.skidMarks && onGround && p.surface === 'asphalt' && absSpd > 9) {
           const lockingFront = p.brakeLockup > 0.22;
           const slidingRear = p.slipRatio > 0.24 || p.powerOversteer > 0.22;
           if (lockingFront || slidingRear) {
@@ -2687,7 +2811,7 @@ export class ApexRaceEngine {
         if (this.elapsed - this.lastAdaptiveCheck >= 1.4) {
           this.lastAdaptiveCheck = this.elapsed;
           const avgFps = 1000 / Math.max(8, this.frameTimeEmaMs);
-          const nextScale = computeAdaptiveDprScale(this.dynamicResScale, avgFps, 56);
+          const nextScale = Math.max(0.90, computeAdaptiveDprScale(this.dynamicResScale, avgFps, 56));
           if (Math.abs(nextScale - this.dynamicResScale) >= 0.04) {
             this.dynamicResScale = nextScale;
             const targetDpr = this.computeTargetDpr();

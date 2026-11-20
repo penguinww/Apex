@@ -1429,12 +1429,17 @@ export function updateCarRigAnimation(
   frontWingDamage = 0,
   impactJolt = 0,
   detachedWheels?: [boolean, boolean, boolean, boolean],
-  ersActive = false
+  ersActive = false,
+  frontWingDetached = false,
+  physPitch?: number,
+  physRoll?: number,
+  groundClearance = 0
 ): void {
   const absSpeed = Math.abs(speedMs);
   const flDetached = detachedWheels?.[0] ?? false;
   const frDetached = detachedWheels?.[1] ?? false;
   const anyWheelDetached = flDetached || frDetached || (detachedWheels?.[2] ?? false) || (detachedWheels?.[3] ?? false);
+  const airborne = groundClearance > 0.03;
 
   for (let i = 0; i < rig.wheels.length; i++) {
     const w = rig.wheels[i];
@@ -1447,10 +1452,14 @@ export function updateCarRigAnimation(
       w.steerPivot.rotation.y = steerAngle;
     }
     const sideSign = w.steerPivot.position.x >= 0 ? 1 : -1;
-    const rollDeflection = Math.max(-0.016, Math.min(0.016, aLat * 0.00055 * sideSign));
-    const aeroSquat = -Math.min(0.014, (absSpeed / 95) * (absSpeed / 95) * 0.014);
+    const rollDeflection = airborne
+      ? 0
+      : Math.max(-0.016, Math.min(0.016, aLat * 0.00055 * sideSign));
+    const aeroSquat = airborne
+      ? 0.028 // Wheels droop downward on rebound suspension when car launches airborne
+      : -Math.min(0.014, (absSpeed / 95) * (absSpeed / 95) * 0.014);
     const vib =
-      (roughSurface && absSpeed > 4) || impactJolt > 0.1
+      (!airborne && roughSurface && absSpeed > 4) || impactJolt > 0.1
         ? Math.sin(elapsed * 38 + w.phase) *
           (0.022 * Math.min(1, absSpeed / 38) + impactJolt * 0.032)
         : 0;
@@ -1462,13 +1471,35 @@ export function updateCarRigAnimation(
   const joltRoll = impactJolt > 0.05 ? Math.cos(elapsed * 52) * impactJolt * 0.055 : 0;
   const brokenPitchOffset = flDetached || frDetached ? 0.055 : 0;
   const brokenRollOffset = (frDetached ? -0.075 : 0) + (flDetached ? 0.075 : 0);
-  const targetBodyY = anyWheelDetached ? -0.095 : 0;
-  const targetPitch = Math.max(-0.048, Math.min(0.048, -aLong * 0.0016)) + joltPitch + brokenPitchOffset;
-  const targetRoll = Math.max(-0.055, Math.min(0.055, -aLat * 0.0015)) + joltRoll + brokenRollOffset;
+  const targetBodyY = anyWheelDetached && !airborne ? -0.095 : 0;
+  const basePitch =
+    physPitch !== undefined
+      ? physPitch
+      : Math.max(-0.048, Math.min(0.048, -aLong * 0.0016));
+  const baseRoll =
+    physRoll !== undefined
+      ? physRoll
+      : Math.max(-0.055, Math.min(0.055, -aLat * 0.0015));
+  const targetPitch = basePitch + joltPitch + brokenPitchOffset;
+  const targetRoll = baseRoll + joltRoll + brokenRollOffset;
   const damp = Math.min(1, dt * 12);
+  const bodyAttitudeDamp = physPitch !== undefined ? Math.min(1, dt * 24) : damp;
   rig.bodyGroup.position.y += (targetBodyY - rig.bodyGroup.position.y) * damp;
-  rig.bodyGroup.rotation.x += (targetPitch - rig.bodyGroup.rotation.x) * damp;
-  rig.bodyGroup.rotation.z += (targetRoll - rig.bodyGroup.rotation.z) * damp;
+  rig.bodyGroup.rotation.x += (targetPitch - rig.bodyGroup.rotation.x) * bodyAttitudeDamp;
+  rig.bodyGroup.rotation.z += (targetRoll - rig.bodyGroup.rotation.z) * bodyAttitudeDamp;
+
+  // Keep contact shadow glued to the asphalt plane underneath the car even during airborne crash launches
+  const clampedClearance = Math.max(0, groundClearance);
+  const desiredShadowY = -clampedClearance + 0.015;
+  const desiredShadowScale = Math.max(0.55, 1 - clampedClearance * 0.16);
+  if (
+    Math.abs(rig.shadowDisc.position.y - desiredShadowY) > 0.001 ||
+    Math.abs(rig.shadowDisc.scale.x - desiredShadowScale) > 0.001
+  ) {
+    rig.shadowDisc.position.y = desiredShadowY;
+    rig.shadowDisc.scale.set(desiredShadowScale, desiredShadowScale, desiredShadowScale);
+    rig.shadowDisc.updateMatrix();
+  }
 
   if (rig.driverHead) {
     const headYaw = Math.max(-0.38, Math.min(0.38, steerAngle * 1.15));
@@ -1484,15 +1515,18 @@ export function updateCarRigAnimation(
   }
 
   if (rig.frontWing) {
-    const aeroFlex = Math.min(0.035, (absSpeed / 92) * (absSpeed / 92) * 0.035);
-    const dmgDroop = frontWingDamage * 0.085;
-    const dmgTiltZ =
-      frontWingDamage > 0.1
-        ? frontWingDamage * 0.095 +
-          Math.sin(elapsed * 44) * frontWingDamage * 0.018 * Math.min(1, absSpeed / 35)
-        : 0;
-    rig.frontWing.rotation.x += (aeroFlex + dmgDroop - rig.frontWing.rotation.x) * damp;
-    rig.frontWing.rotation.z += (dmgTiltZ - rig.frontWing.rotation.z) * damp;
+    rig.frontWing.visible = !frontWingDetached;
+    if (!frontWingDetached) {
+      const aeroFlex = Math.min(0.035, (absSpeed / 92) * (absSpeed / 92) * 0.035);
+      const dmgDroop = frontWingDamage * 0.085;
+      const dmgTiltZ =
+        frontWingDamage > 0.1
+          ? frontWingDamage * 0.095 +
+            Math.sin(elapsed * 44) * frontWingDamage * 0.018 * Math.min(1, absSpeed / 35)
+          : 0;
+      rig.frontWing.rotation.x += (aeroFlex + dmgDroop - rig.frontWing.rotation.x) * damp;
+      rig.frontWing.rotation.z += (dmgTiltZ - rig.frontWing.rotation.z) * damp;
+    }
   }
 
   if (rig.rearFlap) {

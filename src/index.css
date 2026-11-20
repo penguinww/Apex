@@ -71,9 +71,102 @@ body,
   animation: phoneRotateHint 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
+@keyframes circuitTraceLoop {
+  0% {
+    stroke-dashoffset: 560;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes speedStreakLoop {
+  0% {
+    transform: translateX(-120%);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.7;
+  }
+  82% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: translateX(220%);
+    opacity: 0;
+  }
+}
+
+@keyframes loadingBarLoop {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@keyframes fiaLightPulse {
+  0%, 100% {
+    background-color: rgba(220, 7, 0, 0.22);
+    box-shadow: 0 0 0 rgba(220, 7, 0, 0);
+  }
+  20%, 62% {
+    background-color: #ff1e14;
+    box-shadow: 0 0 14px rgba(255, 30, 20, 0.95);
+  }
+  74% {
+    background-color: #22c55e;
+    box-shadow: 0 0 16px rgba(34, 197, 94, 0.95);
+  }
+}
+
+@keyframes wheelSpinLoop {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-circuit-loop {
+  stroke-dasharray: 120 440;
+  animation: circuitTraceLoop 2.1s linear infinite;
+}
+
+.animate-circuit-loop-slow {
+  stroke-dasharray: 64 496;
+  animation: circuitTraceLoop 2.1s linear infinite -0.18s;
+}
+
+.animate-speed-streak {
+  animation: speedStreakLoop 1.65s linear infinite;
+}
+
+.animate-loading-bar {
+  animation: loadingBarLoop 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.animate-fia-light {
+  animation: fiaLightPulse 2.4s ease-in-out infinite;
+}
+
+.animate-wheel-spin {
+  animation: wheelSpinLoop 1.15s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-rotate-phone {
     animation: none;
     transform: rotate(-90deg);
+  }
+  .animate-circuit-loop,
+  .animate-circuit-loop-slow,
+  .animate-speed-streak,
+  .animate-loading-bar,
+  .animate-fia-light,
+  .animate-wheel-spin {
+    animation: none;
   }
 }

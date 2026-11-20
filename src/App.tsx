@@ -1,5 +1,6 @@
 import {
   ChevronDown,
+  Database,
   Flag,
   Globe,
   MapPin,
@@ -15,7 +16,9 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CareerHub } from './components/CareerHub';
+import { DatabaseHub } from './components/DatabaseHub';
 import { GraphicsDebugOverlay } from './components/GraphicsDebugOverlay';
+import { LoadingScreen } from './components/LoadingScreen';
 import { LobbyMusicPlayer } from './components/LobbyMusicPlayer';
 import { MobileController, type SteerMode } from './components/MobileController';
 import { MultiplayerLobby } from './components/MultiplayerLobby';
@@ -23,10 +26,20 @@ import { RaceHud } from './components/RaceHud';
 import { RotatePrompt } from './components/RotatePrompt';
 import { TrackSelector } from './components/TrackSelector';
 import {
+  deleteCareerFromDb,
+  getOrCreateDriverId,
+  getStoredDriverName,
+  loadCareerFromDb,
+  recordRaceToDb,
+  saveCareerToDb,
+} from './game/dbClient';
+import {
+  enterDocumentFullscreen,
   isDocumentFullscreen,
   isFullscreenSupported,
   subscribeFullscreenChange,
   toggleDocumentFullscreen,
+  tryLockLandscapeOrientation,
 } from './game/fullscreen';
 import {
   GAMEPLAY_MUSIC_DEFAULT_VOLUME,
@@ -163,12 +176,16 @@ export default function App() {
   const [engineReady, setEngineReady] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
   const [contextLost, setContextLost] = useState(false);
+  const [initialBootLoading, setInitialBootLoading] = useState(true);
+  const bootStartRef = useRef<number>(Date.now());
 
-  // Mobile landscape, Rotate mode & Fullscreen state
+  // Mobile landscape, Auto-Rotate & Auto-Fullscreen state
   const [isPortraitMobile, setIsPortraitMobile] = useState(false);
   const [isShortLandscape, setIsShortLandscape] = useState(false);
-  const [portraitDismissed, setPortraitDismissed] = useState(false);
+  const [portraitDismissed, setPortraitDismissed] = useState(true);
   const [manualRotate, setManualRotate] = useState(false);
+  const userToggledRotateRef = useRef<boolean>(false);
+  const userExitedFullscreenRef = useRef<boolean>(false);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [touchOverride, setTouchOverride] = useState<'auto' | 'on' | 'off'>('auto');
   const [steerMode, setSteerMode] = useState<SteerMode>('buttons');
@@ -187,10 +204,13 @@ export default function App() {
   const [lobbyMusicTrigger, setLobbyMusicTrigger] = useState(0);
   const [gameplayMusicTrigger, setGameplayMusicTrigger] = useState(0);
 
-  // Menus, Career progression & Online Multiplayer
+  // Menus, Career progression, Database Hub & Online Multiplayer
   const [trackMenuOpen, setTrackMenuOpen] = useState(false);
   const [careerHubOpen, setCareerHubOpen] = useState(false);
+  const [dbHubOpen, setDbHubOpen] = useState(false);
   const [mpLobbyOpen, setMpLobbyOpen] = useState(false);
+  const [driverId] = useState<string>(() => getOrCreateDriverId());
+  const [driverName, setDriverName] = useState<string>(() => getStoredDriverName());
   const [initialRoomCode, setInitialRoomCode] = useState<string>('');
   const mpClientRef = useRef<VercelMultiplayerClient | null>(null);
   const [mpState, setMpState] = useState<MultiplayerClientState>({
@@ -208,8 +228,66 @@ export default function App() {
   const [activeRaceMode, setActiveRaceMode] = useState<'quick' | 'career' | 'multiplayer'>('quick');
   const [activeCareerEvent, setActiveCareerEvent] = useState<CareerRaceEvent | null>(null);
   const careerResultRecordedRef = useRef<boolean>(false);
+  const dbResultRecordedRef = useRef<boolean>(false);
 
-  // Viewport, horizontal mobile browser & touch detection
+  // Automatically dismiss initial animated loop loading screen once 3D engine & F1 chassis finish loading
+  useEffect(() => {
+    if (!initialBootLoading) return;
+    if (bootError) {
+      setInitialBootLoading(false);
+      return;
+    }
+    const elapsed = Date.now() - bootStartRef.current;
+    if (engineReady && snapshot.modelLoaded) {
+      const remaining = Math.max(0, 1150 - elapsed);
+      const timer = window.setTimeout(() => setInitialBootLoading(false), remaining);
+      return () => window.clearTimeout(timer);
+    }
+    // Failsafe cap so slow/offline networks never trap the user on the loading screen
+    const maxTimer = window.setTimeout(() => setInitialBootLoading(false), 5500);
+    return () => window.clearTimeout(maxTimer);
+  }, [initialBootLoading, engineReady, snapshot.modelLoaded, bootError]);
+
+  // Auto-Fullscreen & Landscape Orientation Lock on open (+ guaranteed engage on first user interaction)
+  useEffect(() => {
+    tryLockLandscapeOrientation();
+    if (!fullscreenSupported) return;
+
+    const tryAutoEnter = () => {
+      if (userExitedFullscreenRef.current || isDocumentFullscreen()) return;
+      void enterDocumentFullscreen(document.documentElement, true).then((entered) => {
+        if (entered) {
+          setIsFullscreen(true);
+          window.requestAnimationFrame(() => engineRef.current?.handleResize());
+        }
+      });
+    };
+
+    // Attempt immediately on load (succeeds directly in PWA / WebView / permissive contexts)
+    tryAutoEnter();
+
+    // Standard browsers require a user gesture for requestFullscreen(); engage seamlessly on first tap/click/key
+    const onFirstGesture = () => {
+      if (userExitedFullscreenRef.current || isDocumentFullscreen()) return;
+      void enterDocumentFullscreen(document.documentElement, true).then((entered) => {
+        if (entered) {
+          setIsFullscreen(true);
+          window.removeEventListener('pointerdown', onFirstGesture, true);
+          window.removeEventListener('keydown', onFirstGesture, true);
+          window.requestAnimationFrame(() => engineRef.current?.handleResize());
+        }
+      });
+    };
+
+    window.addEventListener('pointerdown', onFirstGesture, true);
+    window.addEventListener('keydown', onFirstGesture, true);
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture, true);
+      window.removeEventListener('keydown', onFirstGesture, true);
+    };
+  }, [fullscreenSupported]);
+
+  // Viewport, automatic landscape rotation on portrait mobile & touch detection
   useEffect(() => {
     const checkViewport = () => {
       const vv = window.visualViewport;
@@ -221,8 +299,15 @@ export default function App() {
       const portrait = h > w && (w < 820 || coarse);
       setIsPortraitMobile(portrait);
       setIsShortLandscape(w > h && h <= 520);
-      // If user physically rotates device to landscape, release manual CSS rotation automatically
-      if (!portrait && w > h) {
+
+      // Automatically rotate to horizontal landscape on portrait mobile devices when opened
+      if (portrait && !userToggledRotateRef.current) {
+        setManualRotate(true);
+        setPortraitDismissed(true);
+        tryLockLandscapeOrientation();
+      } else if (!portrait && w > h) {
+        // If user physically rotates device to landscape, release CSS rotation automatically
+        userToggledRotateRef.current = false;
         setManualRotate(false);
       }
       engineRef.current?.handleResize();
@@ -367,6 +452,68 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [activeRaceMode, mpState.connected, snapshot.phase]);
 
+  // Hydrate cloud career save from SQLite database if not yet present locally
+  useEffect(() => {
+    if (career) return;
+    let active = true;
+    void loadCareerFromDb(driverId).then((saved) => {
+      if (active && saved) {
+        setCareer(saved);
+        saveCareerState(saved);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [driverId, career]);
+
+  // Persist every completed race (Quick, Career, Multiplayer) into the FIA Telemetry SQLite Database
+  useEffect(() => {
+    if (snapshot.phase !== 'finished') {
+      dbResultRecordedRef.current = false;
+      return;
+    }
+    if (dbResultRecordedRef.current) return;
+    dbResultRecordedRef.current = true;
+
+    const effectiveName =
+      activeRaceMode === 'career' && career?.driverName ? career.driverName : driverName;
+
+    void recordRaceToDb({
+      driverId,
+      driverName: effectiveName,
+      trackSlug: snapshot.trackSlug,
+      series: snapshot.series,
+      liveryId: snapshot.liveryId,
+      mode: activeRaceMode,
+      position: snapshot.position,
+      totalCars: snapshot.totalCars,
+      laps: snapshot.totalLaps,
+      raceTimeSec: snapshot.raceTimeSec,
+      bestLapSec: snapshot.bestLapTimeSec,
+      tireCompound: snapshot.tireCompound,
+      aiDifficulty: snapshot.aiDifficulty,
+      retired: snapshot.retired,
+    });
+  }, [
+    snapshot.phase,
+    snapshot.trackSlug,
+    snapshot.series,
+    snapshot.liveryId,
+    snapshot.position,
+    snapshot.totalCars,
+    snapshot.totalLaps,
+    snapshot.raceTimeSec,
+    snapshot.bestLapTimeSec,
+    snapshot.tireCompound,
+    snapshot.aiDifficulty,
+    snapshot.retired,
+    activeRaceMode,
+    career,
+    driverId,
+    driverName,
+  ]);
+
   // Record career race points, standings, rivalries & promotion once on checkered flag
   useEffect(() => {
     if (snapshot.phase !== 'finished') {
@@ -385,6 +532,7 @@ export default function App() {
     });
     setCareer(nextState);
     saveCareerState(nextState);
+    void saveCareerToDb(driverId, nextState);
   }, [
     snapshot.phase,
     snapshot.position,
@@ -394,6 +542,7 @@ export default function App() {
     snapshot.bestLapTimeSec,
     activeRaceMode,
     career,
+    driverId,
   ]);
 
   const isStageRotated = manualRotate && isPortraitMobile;
@@ -413,35 +562,46 @@ export default function App() {
   const handleStartQuickRace = useCallback(() => {
     setTrackMenuOpen(false);
     setCareerHubOpen(false);
+    setDbHubOpen(false);
     setActiveRaceMode('quick');
     setActiveCareerEvent(null);
     careerResultRecordedRef.current = false;
+    dbResultRecordedRef.current = false;
     setGameplayMusicTrigger((n) => n + 1);
     (document.activeElement as HTMLElement | null)?.blur?.();
     engineRef.current?.startRace(false, true);
   }, []);
 
-  const handleCreateCareer = useCallback((nextCareer: CareerState) => {
-    setCareer(nextCareer);
-    saveCareerState(nextCareer);
-    engineRef.current?.setLivery(nextCareer.liveryId);
-    engineRef.current?.setSeries(nextCareer.series);
-  }, []);
+  const handleCreateCareer = useCallback(
+    (nextCareer: CareerState) => {
+      setCareer(nextCareer);
+      saveCareerState(nextCareer);
+      void saveCareerToDb(driverId, nextCareer);
+      engineRef.current?.setLivery(nextCareer.liveryId);
+      engineRef.current?.setSeries(nextCareer.series);
+    },
+    [driverId]
+  );
 
-  const handleToggleCareerFullLaps = useCallback((full: boolean) => {
-    setCareer((prev) => {
-      if (!prev) return prev;
-      const updated: CareerState = { ...prev, fullRaceLength: full };
-      saveCareerState(updated);
-      return updated;
-    });
-  }, []);
+  const handleToggleCareerFullLaps = useCallback(
+    (full: boolean) => {
+      setCareer((prev) => {
+        if (!prev) return prev;
+        const updated: CareerState = { ...prev, fullRaceLength: full };
+        saveCareerState(updated);
+        void saveCareerToDb(driverId, updated);
+        return updated;
+      });
+    },
+    [driverId]
+  );
 
   const handleResetCareer = useCallback(() => {
     clearCareerState();
+    void deleteCareerFromDb(driverId);
     setCareer(null);
     setActiveCareerEvent(null);
-  }, []);
+  }, [driverId]);
 
   const handleStartCareerRace = useCallback((currentCareer: CareerState) => {
     const nextEvent = getNextCareerRace(currentCareer);
@@ -472,18 +632,25 @@ export default function App() {
   }, [career, handleStartCareerRace]);
 
   const handleToggleRotate = useCallback(() => {
+    userToggledRotateRef.current = true;
     setPortraitDismissed(true);
     setManualRotate((prev) => !prev);
   }, []);
 
   const handleToggleFullscreen = useCallback(() => {
-    void toggleDocumentFullscreen(document.documentElement, isTouchDevice).then((fs) => {
+    const wasFs = isDocumentFullscreen();
+    if (wasFs) {
+      userExitedFullscreenRef.current = true;
+    } else {
+      userExitedFullscreenRef.current = false;
+    }
+    void toggleDocumentFullscreen(document.documentElement, true).then((fs) => {
       setIsFullscreen(fs);
       window.requestAnimationFrame(() => {
         engineRef.current?.handleResize();
       });
     });
-  }, [isTouchDevice]);
+  }, []);
 
   const handleToggleLobbyMusic = useCallback(() => {
     setLobbyMusicMuted((prev) => {
@@ -955,8 +1122,20 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Top-Right Utility: Fullscreen + Graphics Quality + Lobby Music + Rotate buttons */}
+              {/* Top-Right Utility: Database Records + Fullscreen + Graphics Quality + Lobby Music + Rotate buttons */}
               <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+                <button
+                  type="button"
+                  data-testid="database-hub-btn"
+                  onClick={() => setDbHubOpen(true)}
+                  aria-label="Open FIA Telemetry & Records Database"
+                  title="FIA Telemetry & Records Database (Leaderboards & History)"
+                  className={`flex ${isCompactLandscape ? 'h-8 px-2' : 'h-9 px-2.5'} cursor-pointer items-center gap-1.5 rounded-md border border-emerald-400/50 bg-[#0c1017]/90 text-xs font-bold text-emerald-200 transition-colors hover:bg-emerald-500/20 hover:text-white`}
+                >
+                  <Database className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+                  <span>Records</span>
+                </button>
+
                 {fullscreenSupported && (
                   <button
                     type="button"
@@ -1086,6 +1265,18 @@ export default function App() {
           onToggleFullLaps={handleToggleCareerFullLaps}
           onStartCareerRace={handleStartCareerRace}
           onResetCareer={handleResetCareer}
+        />
+
+        {/* FIA Telemetry & Records SQLite Database Modal */}
+        <DatabaseHub
+          open={dbHubOpen}
+          driverId={driverId}
+          driverName={driverName}
+          activeTrackSlug={snapshot.trackSlug}
+          activeSeries={snapshot.series}
+          activeLiveryId={snapshot.liveryId}
+          onChangeDriverName={setDriverName}
+          onClose={() => setDbHubOpen(false)}
         />
 
         {/* Online Multiplayer Paddock Modal (Vercel Serverless + WebRTC P2P) */}
@@ -1546,6 +1737,24 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* Animated Looping Loading Screen (Initial Boot & Track Switching) */}
+        <LoadingScreen
+          visible={initialBootLoading || snapshot.loadingTrack}
+          title={
+            snapshot.loadingTrack
+              ? `Loading ${snapshot.circuitName}`
+              : 'Preparing Starting Grid'
+          }
+          subtitle={
+            snapshot.loadingTrack
+              ? `${snapshot.grandPrix} · ${snapshot.city}, ${snapshot.country}`
+              : 'Compiling PBR Shaders · Streaming F1 3D Chassis · Calibrating Telemetry'
+          }
+          engineReady={engineReady}
+          modelLoaded={snapshot.modelLoaded}
+          loadingTrack={snapshot.loadingTrack}
+        />
       </div>
 
       {isPortraitMobile && !portraitDismissed && !manualRotate && (

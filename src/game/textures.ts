@@ -454,7 +454,7 @@ export function createProceduralTextures(
   maxAnisotropy: number,
   isMobile = false
 ): ProceduralTextureSet {
-  const aniso = isMobile ? Math.min(4, Math.max(1, maxAnisotropy)) : Math.min(16, Math.max(1, maxAnisotropy));
+  const aniso = isMobile ? Math.min(8, Math.max(1, maxAnisotropy)) : Math.min(16, Math.max(1, maxAnisotropy));
   const rng = createSeededRng(90210);
   const hit = newHit();
   const hit2 = newHit();
@@ -463,7 +463,7 @@ export function createProceduralTextures(
   // 1. ASPHALT: fine-grained seamless tileable aggregate (multiplied by #2a2d32
   //    dark-grey matte PBR material; edge lines are separate crisp track meshes)
   // ======================================================================
-  const AS = isMobile ? 512 : 1024;
+  const AS = 1024;
   const ak = AS / 1024;
   const aggGrid = new CellGrid(Math.round(210 * ak), 21, 0.88);
   const macroField = makeField(256, 256, (u, v) => fbm(u, v, 4, 4, 4, 11));
@@ -518,7 +518,7 @@ export function createProceduralTextures(
   const asphaltAlbedo = configureTex(new THREE.CanvasTexture(ac), aniso, { srgb: true, wrap: true });
 
   // Asphalt height field -> Bump + Tangent Normal
-  const BS = 512;
+  const BS = isMobile ? 512 : 1024;
   const bumpGridBig = new CellGrid(128, 61, 0.85);
   const bumpGridFine = new CellGrid(256, 71, 0.9);
   const [abc] = paintHeight(BS, BS, (u, v, x, y) => {

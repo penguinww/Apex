@@ -427,3 +427,119 @@ test('All 22 downloaded racing audio samples exist in public/audio with valid RI
   }
 });
 
+test('Heavy barrier crash computes FIA G-force, triggers airborne hop + gravity landing, bends suspension, and snaps front wing', () => {
+  const s0 = sampleAt(0, TRACK);
+  const heading0 = Math.atan2(s0.tx, s0.tz);
+
+  // Launch diagonally at ~225 km/h into the right barrier
+  const car = createInitialCarState(
+    s0.x + s0.rx * (TRACK.barrierOffset - 1.6),
+    s0.y,
+    s0.z + s0.rz * (TRACK.barrierOffset - 1.6),
+    heading0 - 0.65,
+    0,
+    0,
+    TRACK.barrierOffset - 1.6
+  );
+  const fx = Math.sin(car.heading);
+  const fz = Math.cos(car.heading);
+  car.speedMs = 62.5;
+  car.vx = fx * 62.5;
+  car.vz = fz * 62.5;
+
+  let maxClearance = 0;
+  for (let i = 0; i < 120; i++) {
+    stepCarPhysics(car, { throttle: 0.4, brake: 0, steer: 0, ers: false }, TRACK, 'f1', 1 / 60, true);
+    if (car.groundClearance > maxClearance) maxClearance = car.groundClearance;
+  }
+
+  assert.ok(car.peakImpactG >= 10, `Expected high FIA peakImpactG >= 10G, got ${car.peakImpactG}`);
+  assert.ok(maxClearance > 0.08, `Expected heavy crash to launch car airborne (>0.08m), got ${maxClearance}`);
+  assert.equal(car.groundClearance, 0, 'Gravity must settle crashed car back onto the track surface');
+  assert.equal(car.frontWingDetached, true, 'Heavy high-speed barrier crash must detach the front wing');
+  assert.ok(car.floorDamage > 0.1, `Expected underfloor crash damage > 0.1, got ${car.floorDamage}`);
+  assert.ok(Math.abs(car.suspensionBias) > 0.05, `Expected bent suspensionBias from single-sided hit, got ${car.suspensionBias}`);
+});
+
+test('High-speed open-wheel nose-to-rear collision launches chasing car airborne with FIA G-force and wing detachment', () => {
+  const rivals = createRivalGrid(TRACK, 'apex-red', 1);
+  const r = rivals[0];
+  r.speedMs = 28;
+  r.phys.speedMs = 28;
+  const fx = Math.sin(r.heading);
+  const fz = Math.cos(r.heading);
+  r.phys.vx = fx * 28;
+  r.phys.vz = fz * 28;
+
+  // Player closing fast at 50 m/s (180 km/h, below 200 km/h wheel-shear threshold, 22 m/s closing delta)
+  const player = createInitialCarState(
+    r.x - fx * 3.1,
+    r.y,
+    r.z - fz * 3.1,
+    r.heading,
+    0,
+    r.u,
+    r.lateral
+  );
+  player.speedMs = 50;
+  player.vx = fx * 50;
+  player.vz = fz * 50;
+  player.frontWingDamage = 0.55; // Already weakened front wing should snap off on this impact
+
+  const ev: CarCollisionEvent = {
+    intensity: 0,
+    relativeSpeedKmh: 0,
+    impactG: 0,
+    contactX: 0,
+    contactY: 0,
+    contactZ: 0,
+    isNoseImpact: false,
+    rivalCode: '',
+    rivalId: '',
+  };
+  resolveCarCollisions(player, rivals, ev);
+
+  assert.ok(player.vy > 1.5, `Expected open-wheel rear-end launch vy > 1.5 m/s, got ${player.vy}`);
+  assert.ok(player.pitchVel < 0, `Expected nose-up pitchVel < 0 on wheel climb, got ${player.pitchVel}`);
+  assert.ok((ev.impactG ?? 0) > 10, `Expected FIA impactG > 10G, got ${ev.impactG}`);
+  assert.equal(player.frontWingDetached, true, 'Weakened front wing must snap completely off when damage exceeds 85%');
+  assert.equal(player.frontWingJustDetached, true, 'frontWingJustDetached one-frame debris flag must fire');
+
+  // Step a few frames and verify airborne climb then gravity descent
+  let peakAirHeight = 0;
+  for (let i = 0; i < 90; i++) {
+    stepCarPhysics(player, { throttle: 0, brake: 0.5, steer: 0, ers: false }, TRACK, 'f1', 1 / 60, true);
+    if (player.groundClearance > peakAirHeight) peakAirHeight = player.groundClearance;
+  }
+  assert.ok(peakAirHeight > 0.15, `Expected visible open-wheel airborne arc > 0.15m, got ${peakAirHeight}`);
+  assert.equal(player.groundClearance, 0, 'Car must land back on asphalt after open-wheel hop');
+});
+
+test('Fuel burns under throttle, sequential upshifts trigger shiftCutTimer, and 3D pitch/roll spring-damper reacts dynamically', () => {
+  const s0 = sampleAt(0, TRACK);
+  const heading0 = Math.atan2(s0.tx, s0.tz);
+  const car = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  const initialFuel = car.fuelKg;
+
+  let sawShiftCut = false;
+  let maxPitchAbs = 0;
+  let maxRollAbs = 0;
+
+  for (let i = 0; i < 180; i++) {
+    stepCarPhysics(car, { throttle: 1, brake: 0, steer: 0, ers: false }, TRACK, 'f2', 1 / 60, true);
+    if (car.shiftCutTimer > 0) sawShiftCut = true;
+    if (Math.abs(car.pitchAngle) > maxPitchAbs) maxPitchAbs = Math.abs(car.pitchAngle);
+  }
+
+  for (let i = 0; i < 25; i++) {
+    stepCarPhysics(car, { throttle: 0.4, brake: 0.3, steer: -0.75, ers: false }, TRACK, 'f2', 1 / 60, true);
+    if (Math.abs(car.rollAngle) > maxRollAbs) maxRollAbs = Math.abs(car.rollAngle);
+  }
+
+  assert.ok(car.fuelKg < initialFuel, `Expected race fuel to burn below ${initialFuel}kg, got ${car.fuelKg}`);
+  assert.equal(sawShiftCut, true, 'Expected sequential gearbox upshift to trigger brief shiftCutTimer');
+  assert.ok(maxPitchAbs > 0.008, `Expected dynamic 3D chassis pitch response > 0.008 rad, got ${maxPitchAbs}`);
+  assert.ok(maxRollAbs > 0.008, `Expected dynamic 3D chassis roll response > 0.008 rad, got ${maxRollAbs}`);
+});
+
+
