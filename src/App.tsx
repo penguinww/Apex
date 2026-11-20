@@ -933,11 +933,12 @@ export default function App() {
                       type="button"
                       data-testid="multiplayer-mode-btn"
                       onClick={() => setMpLobbyOpen(true)}
-                      className={`flex ${isCompactLandscape ? 'min-h-[38px] text-xs' : 'min-h-[44px] text-[13px]'} w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-cyan-400/55 bg-cyan-500/18 px-2 py-1.5 font-display font-bold tracking-wide text-cyan-200 shadow-lg transition-colors hover:bg-cyan-500/30 hover:text-white`}
+                      className={`relative flex ${isCompactLandscape ? 'min-h-[38px] text-xs' : 'min-h-[44px] text-[13px]'} w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-cyan-400/40 bg-cyan-500/12 px-2 py-1.5 font-display font-bold tracking-wide text-cyan-200/90 shadow-lg transition-colors hover:bg-cyan-500/22 hover:text-white`}
                     >
-                      <Globe className="h-3.5 w-3.5 shrink-0 text-cyan-300" aria-hidden="true" />
-                      <span>
-                        {mpState.room ? `ROOM ${mpState.room.code}` : 'MULTIPLAYER'}
+                      <Globe className="h-3.5 w-3.5 shrink-0 text-cyan-300/80" aria-hidden="true" />
+                      <span>MULTIPLAYER</span>
+                      <span className="rounded bg-cyan-400/20 px-1 py-0.5 text-[8px] font-bold tracking-wider text-cyan-200 uppercase">
+                        SOON
                       </span>
                     </button>
                   </div>

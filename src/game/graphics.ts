@@ -220,43 +220,43 @@ export function createDynamicSkyEnvMap(
   let ground = 0x2f3b28;
   let sunColor = 0xfff3d1;
   let sunDir = new THREE.Vector3(0.55, 0.44, 0.38).normalize();
-  let sunPower = 20.0;
+  let sunPower = 11.5;
   let hasFloodBanks = false;
 
   if (preset === 'night') {
     zenith = 0x050916;
     horizon = 0x1c2e50;
-    horizonRibbon = 0x4b74b5;
+    horizonRibbon = 0x3b6096;
     ground = 0x0d121c;
     sunColor = 0xdcebff;
     sunDir.set(-0.45, 0.58, -0.45).normalize();
-    sunPower = 4.5;
+    sunPower = 3.2;
     hasFloodBanks = true;
   } else if (preset === 'golden') {
     zenith = 0x162f5c;
-    horizon = 0xffb16e;
-    horizonRibbon = 0xffe0b2;
+    horizon = 0xf0a668;
+    horizonRibbon = 0xf5d4a6;
     ground = 0x382c20;
     sunColor = 0xffbe5e;
     sunDir.set(0.75, 0.21, -0.58).normalize();
-    sunPower = 24.0;
+    sunPower = 14.0;
     hasFloodBanks = true;
   } else if (preset === 'desert') {
     zenith = 0x1f62ad;
-    horizon = 0xf5e2c2;
-    horizonRibbon = 0xfff6e5;
-    ground = 0x94754d;
+    horizon = 0xe8d4b4;
+    horizonRibbon = 0xf2e6d0;
+    ground = 0x866844;
     sunColor = 0xfff6d8;
     sunDir.set(0.45, 0.68, 0.38).normalize();
-    sunPower = 22.0;
+    sunPower = 12.5;
   } else if (preset === 'coastal') {
     zenith = 0x0b56ad;
-    horizon = 0xd6f0ff;
-    horizonRibbon = 0xf4fcff;
+    horizon = 0xc6e2f5;
+    horizonRibbon = 0xe2f2fc;
     ground = 0x1b526e;
     sunColor = 0xfff7dc;
     sunDir.set(0.48, 0.58, 0.44).normalize();
-    sunPower = 21.0;
+    sunPower = 12.0;
   }
 
   const domeGeo = new THREE.SphereGeometry(60, 28, 18);
@@ -292,15 +292,15 @@ export function createDynamicSkyEnvMap(
         vec3 col;
         if (d.y >= 0.0) {
           col = mix(uHorizon, uZenith, smoothstep(0.0, 0.68, d.y));
-          // Crisp luminous automotive horizon reflection band (gives clearcoat bodywork that liquid Forza sheen)
+          // Controlled automotive horizon reflection band for crisp clearcoat sheen without blow-out
           float ribbon = exp(-pow((d.y - 0.045) * 14.0, 2.0));
-          col += uHorizonRibbon * ribbon * 0.75;
+          col += uHorizonRibbon * ribbon * 0.32;
         } else {
-          // Sharp dark horizon cut -> rich ground bounce so curved sidepods show bold light/dark reflection contrast
-          col = mix(uGround * 0.62, uGround, smoothstep(0.0, 0.42, -d.y));
+          // Ground bounce for balanced light/dark reflection contrast on curved sidepods
+          col = mix(uGround * 0.58, uGround, smoothstep(0.0, 0.42, -d.y));
         }
         float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
-        col += uSunColor * (pow(sunDot, 10.0) * 0.85 + pow(sunDot, 140.0) * uSunPower);
+        col += uSunColor * (pow(sunDot, 12.0) * 0.50 + pow(sunDot, 150.0) * uSunPower);
         gl_FragColor = vec4(col, 1.0);
       }
     `,
@@ -309,14 +309,14 @@ export function createDynamicSkyEnvMap(
   envScene.add(dome);
   disposables.push(domeGeo, domeMat);
 
-  // Bright overhead stadium / sky light strips for crisp Monoposto & Forza clearcoat paint reflections
+  // Overhead stadium / sky light strips for crisp clearcoat paint reflections
   const stripGeo = new THREE.PlaneGeometry(16, 2.4);
   disposables.push(stripGeo);
   if (hasFloodBanks) {
     const floodCol =
       preset === 'night'
-        ? new THREE.Color(4.5, 4.9, 5.8)
-        : new THREE.Color(3.2, 2.5, 1.8);
+        ? new THREE.Color(2.9, 3.2, 3.8)
+        : new THREE.Color(2.1, 1.7, 1.25);
     const floodMat = new THREE.MeshBasicMaterial({ color: floodCol, side: THREE.DoubleSide });
     disposables.push(floodMat);
     for (let i = 0; i < 6; i++) {
@@ -329,11 +329,11 @@ export function createDynamicSkyEnvMap(
     if (preset === 'night') {
       const accentGeo = new THREE.PlaneGeometry(20, 4.5);
       const cyanMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(0.35, 1.75, 2.6),
+        color: new THREE.Color(0.28, 1.25, 1.85),
         side: THREE.DoubleSide,
       });
       const warmMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(2.4, 1.15, 0.35),
+        color: new THREE.Color(1.65, 0.85, 0.28),
         side: THREE.DoubleSide,
       });
       disposables.push(accentGeo, cyanMat, warmMat);
@@ -346,9 +346,9 @@ export function createDynamicSkyEnvMap(
       envScene.add(a1, a2);
     }
   } else {
-    // High-contrast sunlit sky softboxes for bold metallic car paint specular sweeps
+    // Balanced sky softboxes for glossy car paint specular sweeps without over-brightening
     const skySoftboxMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(2.2, 2.25, 2.38),
+      color: new THREE.Color(1.35, 1.40, 1.48),
       side: THREE.DoubleSide,
     });
     disposables.push(skySoftboxMat);
@@ -563,60 +563,60 @@ export function createPostProcessingPipeline(
     const u = filmicPass.uniforms;
 
     if (activePreset === 'night') {
-      bloomPass.strength = 0.56 * scale;
-      bloomPass.radius = 0.62;
-      bloomPass.threshold = 0.78;
-      u.uExposure.value = 1.16;
-      u.uContrast.value = 1.10;
-      u.uSaturation.value = 1.20;
-      u.uVignette.value = 0.27;
-      (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.99);
-      (u.uCoolShadows.value as THREE.Color).setRGB(0.91, 0.96, 1.08);
+      bloomPass.strength = 0.38 * scale;
+      bloomPass.radius = 0.56;
+      bloomPass.threshold = 0.88;
+      u.uExposure.value = 0.92;
+      u.uContrast.value = 1.08;
+      u.uSaturation.value = 1.16;
+      u.uVignette.value = 0.26;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.02, 1.01, 0.99);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.92, 0.96, 1.06);
       (u.uSunColor.value as THREE.Color).setRGB(0.75, 0.88, 1.0);
     } else if (activePreset === 'golden') {
-      bloomPass.strength = 0.44 * scale;
-      bloomPass.radius = 0.56;
-      bloomPass.threshold = 0.84;
-      u.uExposure.value = 1.14;
-      u.uContrast.value = 1.11;
-      u.uSaturation.value = 1.22;
-      u.uVignette.value = 0.24;
-      (u.uWarmHighlights.value as THREE.Color).setRGB(1.08, 1.01, 0.91);
-      (u.uCoolShadows.value as THREE.Color).setRGB(0.92, 0.95, 1.07);
-      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.76, 0.42);
-    } else if (activePreset === 'desert') {
-      bloomPass.strength = 0.30 * scale;
-      bloomPass.radius = 0.46;
-      bloomPass.threshold = 0.92;
-      u.uExposure.value = 1.12;
-      u.uContrast.value = 1.09;
-      u.uSaturation.value = 1.16;
-      u.uVignette.value = 0.20;
-      (u.uWarmHighlights.value as THREE.Color).setRGB(1.06, 1.02, 0.95);
-      (u.uCoolShadows.value as THREE.Color).setRGB(0.95, 0.98, 1.05);
-      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.92, 0.74);
-    } else if (activePreset === 'coastal') {
-      bloomPass.strength = 0.33 * scale;
+      bloomPass.strength = 0.26 * scale;
       bloomPass.radius = 0.48;
-      bloomPass.threshold = 0.90;
-      u.uExposure.value = 1.13;
-      u.uContrast.value = 1.09;
-      u.uSaturation.value = 1.20;
-      u.uVignette.value = 0.20;
-      (u.uWarmHighlights.value as THREE.Color).setRGB(1.04, 1.02, 0.96);
-      (u.uCoolShadows.value as THREE.Color).setRGB(0.93, 0.98, 1.06);
-      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.93, 0.76);
-    } else {
-      // afternoon (vivid sunlit Forza Horizon 5 / Monoposto daylight)
-      bloomPass.strength = 0.32 * scale;
-      bloomPass.radius = 0.48;
-      bloomPass.threshold = 0.90;
-      u.uExposure.value = 1.13;
+      bloomPass.threshold = 1.02;
+      u.uExposure.value = 0.88;
       u.uContrast.value = 1.09;
       u.uSaturation.value = 1.18;
+      u.uVignette.value = 0.23;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.06, 1.01, 0.92);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.93, 0.96, 1.06);
+      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.76, 0.42);
+    } else if (activePreset === 'desert') {
+      bloomPass.strength = 0.18 * scale;
+      bloomPass.radius = 0.40;
+      bloomPass.threshold = 1.12;
+      u.uExposure.value = 0.86;
+      u.uContrast.value = 1.08;
+      u.uSaturation.value = 1.14;
+      u.uVignette.value = 0.20;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.04, 1.01, 0.96);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.95, 0.98, 1.04);
+      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.92, 0.74);
+    } else if (activePreset === 'coastal') {
+      bloomPass.strength = 0.20 * scale;
+      bloomPass.radius = 0.42;
+      bloomPass.threshold = 1.08;
+      u.uExposure.value = 0.88;
+      u.uContrast.value = 1.08;
+      u.uSaturation.value = 1.16;
+      u.uVignette.value = 0.20;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.97);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.94, 0.98, 1.05);
+      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.93, 0.76);
+    } else {
+      // afternoon (grounded sunlit Forza Horizon 5 / Monoposto daylight)
+      bloomPass.strength = 0.19 * scale;
+      bloomPass.radius = 0.42;
+      bloomPass.threshold = 1.08;
+      u.uExposure.value = 0.88;
+      u.uContrast.value = 1.08;
+      u.uSaturation.value = 1.15;
       u.uVignette.value = 0.21;
-      (u.uWarmHighlights.value as THREE.Color).setRGB(1.05, 1.01, 0.96);
-      (u.uCoolShadows.value as THREE.Color).setRGB(0.94, 0.98, 1.06);
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.97);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.94, 0.98, 1.05);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.91, 0.72);
     }
   };
@@ -666,7 +666,7 @@ export function createPostProcessingPipeline(
     const bloomScale = cfg.bloomResolutionScale || 0.5;
     const bloomW = Math.max(1, Math.floor(width * bloomScale));
     const bloomH = Math.max(1, Math.floor(height * bloomScale));
-    bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.34, 0.5, 0.9);
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.20, 0.42, 1.08);
     filmicPass = new ShaderPass(createForzaFilmicShader(isMobile));
     filmicPass.uniforms.uAspect.value = width / Math.max(1, height);
 
@@ -744,10 +744,10 @@ export function createPostProcessingPipeline(
       const curBlur = u.uMotionBlur.value as number;
       u.uMotionBlur.value = curBlur + (targetBlur - curBlur) * 0.14;
 
-      // Screen-space projected sun lens glare + horizontal anamorphic streak
+      // Controlled screen-space projected sun lens glare + subtle horizontal anamorphic streak
       const glareTarget =
         cfg.sunLensGlare && activePreset !== 'night'
-          ? Math.max(0, Math.min(1, sunGlareStrength)) * (activePreset === 'golden' ? 1.0 : 0.72)
+          ? Math.max(0, Math.min(1, sunGlareStrength)) * (activePreset === 'golden' ? 0.55 : 0.32)
           : 0;
       const curGlare = u.uSunGlare.value as number;
       u.uSunGlare.value = curGlare + (glareTarget - curGlare) * 0.15;

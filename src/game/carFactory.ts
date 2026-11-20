@@ -564,20 +564,20 @@ function resolveCarMaterial(
       ? new THREE.MeshStandardMaterial({
           name: 'body',
           color: livery.bodyColor,
-          roughness: useFastMobileMaterial ? 0.14 : 0.20,
-          metalness: 0.48,
-          envMapIntensity: useFastMobileMaterial ? 1.95 : 1.45,
+          roughness: useFastMobileMaterial ? 0.16 : 0.22,
+          metalness: 0.44,
+          envMapIntensity: useFastMobileMaterial ? 1.38 : 1.12,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'body',
           color: livery.bodyColor,
-          roughness: 0.16,
-          metalness: 0.48,
+          roughness: 0.18,
+          metalness: 0.44,
           clearcoat: 1.0,
-          clearcoatRoughness: 0.035,
-          ior: 1.54,
-          reflectivity: 1.0,
-          envMapIntensity: 1.98,
+          clearcoatRoughness: 0.045,
+          ior: 1.52,
+          reflectivity: 0.95,
+          envMapIntensity: 1.35,
         });
     return { mat, owned: true };
   }
@@ -587,18 +587,18 @@ function resolveCarMaterial(
       ? new THREE.MeshStandardMaterial({
           name: 'secondary',
           color: livery.secondaryColor,
-          roughness: useFastMobileMaterial ? 0.22 : 0.28,
-          metalness: 0.34,
-          envMapIntensity: useFastMobileMaterial ? 1.62 : 1.25,
+          roughness: useFastMobileMaterial ? 0.24 : 0.30,
+          metalness: 0.32,
+          envMapIntensity: useFastMobileMaterial ? 1.18 : 0.98,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'secondary',
           color: livery.secondaryColor,
-          roughness: 0.24,
-          metalness: 0.36,
-          clearcoat: 0.85,
-          clearcoatRoughness: 0.10,
-          envMapIntensity: 1.65,
+          roughness: 0.26,
+          metalness: 0.34,
+          clearcoat: 0.80,
+          clearcoatRoughness: 0.12,
+          envMapIntensity: 1.18,
         });
     return { mat, owned: true };
   }
@@ -608,18 +608,18 @@ function resolveCarMaterial(
       ? new THREE.MeshStandardMaterial({
           name: 'accent',
           color: livery.accentColor,
-          roughness: useFastMobileMaterial ? 0.18 : 0.24,
-          metalness: 0.28,
-          envMapIntensity: useFastMobileMaterial ? 1.65 : 1.28,
+          roughness: useFastMobileMaterial ? 0.20 : 0.26,
+          metalness: 0.26,
+          envMapIntensity: useFastMobileMaterial ? 1.20 : 1.02,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'accent',
           color: livery.accentColor,
-          roughness: 0.18,
-          metalness: 0.30,
-          clearcoat: 0.95,
-          clearcoatRoughness: 0.05,
-          envMapIntensity: 1.72,
+          roughness: 0.20,
+          metalness: 0.28,
+          clearcoat: 0.90,
+          clearcoatRoughness: 0.06,
+          envMapIntensity: 1.22,
         });
     return { mat, owned: true };
   }
