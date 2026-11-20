@@ -162,6 +162,7 @@ export function buildCircuitLandmarks(
     wheelGroup.rotation.y = wheelAnchor.heading + Math.PI * 0.35;
 
     const wheelHub = new THREE.Group();
+    wheelHub.name = 'AnimatedLandmark_SuzukaWheel';
     wheelHub.position.y = 33;
     wheelGroup.add(wheelHub);
 

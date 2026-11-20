@@ -386,32 +386,44 @@ export function buildTrackScenery(
     polygonOffset: true,
     polygonOffsetFactor: -2,
   });
-  // All 23 FIA staggered starting grid boxes (22 real 2026 rivals + player)
-  const raceGridSlots = Array.from({ length: 23 }, (_, i) => ({
-    distOffset: -11 - i * 7.2,
-    lateralOffset: i % 2 === 0 ? -2.65 : 2.65,
-  }));
-  raceGridSlots.forEach((slot) => {
-    const gu = wrapU(startU + slot.distOffset / trackLen);
+  // All 23 FIA staggered starting grid boxes batched into 2 InstancedMeshes (69 draw calls -> 2)
+  const gridCount = 23;
+  const gridFrontBars = new THREE.InstancedMesh(gridStripGeo, gridMat, gridCount);
+  const gridSideBars = new THREE.InstancedMesh(gridSideGeo, gridMat, gridCount * 2);
+  let sideBarIdx = 0;
+  for (let i = 0; i < gridCount; i++) {
+    const distOffset = -11 - i * 7.2;
+    const lateralOffset = i % 2 === 0 ? -2.65 : 2.65;
+    const gu = wrapU(startU + distOffset / trackLen);
     const gs = sampleAt(gu, track);
     const gHeading = Math.atan2(gs.tx, gs.tz);
-    const slotGrp = new THREE.Group();
-    slotGrp.position.set(
-      gs.x + gs.rx * slot.lateralOffset,
-      gs.y + 0.03,
-      gs.z + gs.rz * slot.lateralOffset
-    );
-    slotGrp.rotation.y = gHeading;
+    const gx = gs.x + gs.rx * lateralOffset;
+    const gy = gs.y + 0.03;
+    const gz = gs.z + gs.rz * lateralOffset;
+    const sinH = Math.sin(gHeading);
+    const cosH = Math.cos(gHeading);
 
-    const frontBar = new THREE.Mesh(gridStripGeo, gridMat);
-    frontBar.position.set(0, 0, 2.75);
-    const leftBar = new THREE.Mesh(gridSideGeo, gridMat);
-    leftBar.position.set(1.0, 0, 1.45);
-    const rightBar = new THREE.Mesh(gridSideGeo, gridMat);
-    rightBar.position.set(-1.0, 0, 1.45);
-    slotGrp.add(frontBar, leftBar, rightBar);
-    group.add(slotGrp);
-  });
+    // Front bar at local (0, 0, 2.75)
+    dummy.position.set(gx + sinH * 2.75, gy, gz + cosH * 2.75);
+    dummy.rotation.set(0, gHeading, 0);
+    dummy.scale.setScalar(1);
+    dummy.updateMatrix();
+    gridFrontBars.setMatrixAt(i, dummy.matrix);
+
+    // Left bar at local (+1.0, 0, 1.45) and right bar at local (-1.0, 0, 1.45)
+    dummy.position.set(gx + cosH * 1.0 + sinH * 1.45, gy, gz - sinH * 1.0 + cosH * 1.45);
+    dummy.updateMatrix();
+    gridSideBars.setMatrixAt(sideBarIdx++, dummy.matrix);
+
+    dummy.position.set(gx - cosH * 1.0 + sinH * 1.45, gy, gz + sinH * 1.0 + cosH * 1.45);
+    dummy.updateMatrix();
+    gridSideBars.setMatrixAt(sideBarIdx++, dummy.matrix);
+  }
+  gridFrontBars.instanceMatrix.needsUpdate = true;
+  gridSideBars.instanceMatrix.needsUpdate = true;
+  gridFrontBars.computeBoundingSphere();
+  gridSideBars.computeBoundingSphere();
+  group.add(gridFrontBars, gridSideBars);
   disposables.push(gridStripGeo, gridSideGeo, gridMat);
 
   // 4. FIA Start / Finish Gantry with Dynamic Track Banner & 5 Light Pods
@@ -633,7 +645,7 @@ export function buildTrackScenery(
     motorhomeGlassMat
   );
 
-  // 6. Multi-Section Stadium Grandstands Around the Circuit (10 Grandstands + VIP Skyboxes)
+  // 6. Multi-Section Stadium Grandstands Around the Circuit (Batched into 8 InstancedMeshes: ~264 draw calls -> 8!)
   const concMat = new THREE.MeshStandardMaterial({
     color: 0xd0d5dc,
     map: textures.concreteAlbedo,
@@ -659,93 +671,136 @@ export function buildTrackScenery(
     roughness: 0.12,
     metalness: 0.68,
   });
-  const stepGeos: THREE.BufferGeometry[] = [];
-
-  function addGrandstand(uPos: number, lateralDist: number, lengthZ: number, facingSign: number) {
-    const uw = wrapU(uPos);
-    const gs = sampleAt(uw, track);
-    const wx = gs.x + gs.rx * lateralDist;
-    const wz = gs.z + gs.rz * lateralDist;
-    if (!isClearOfOtherTrackLoops(wx, wz, uw, 24, 0.055)) return;
-
-    const stand = new THREE.Group();
-    stand.position.set(wx, gs.y, wz);
-    stand.rotation.y = Math.atan2(gs.tx, gs.tz) + (facingSign > 0 ? Math.PI : 0);
-
-    for (let row = 0; row < 6; row++) {
-      const sGeo = new THREE.BoxGeometry(2.6, 1.05, lengthZ);
-      stepGeos.push(sGeo);
-      const step = new THREE.Mesh(sGeo, concMat);
-      step.position.set(row * 2.3, 0.52 + row * 1.0, 0);
-      step.receiveShadow = true;
-      stand.add(step);
-
-      const seatGeo = new THREE.BoxGeometry(0.5, 0.85, lengthZ - 1);
-      stepGeos.push(seatGeo);
-      const seats = new THREE.Mesh(seatGeo, crowdMat);
-      seats.position.set(row * 2.3 - 0.9, 1.25 + row * 1.0, 0);
-      stand.add(seats);
-    }
-
-    // Front safety balustrade + red Apex GP fascia banner
-    const frontWallGeo = new THREE.BoxGeometry(0.35, 1.15, lengthZ);
-    const frontRailGeo = new THREE.BoxGeometry(0.12, 0.8, lengthZ);
-    stepGeos.push(frontWallGeo, frontRailGeo);
-    const frontWall = new THREE.Mesh(frontWallGeo, concMat);
-    frontWall.position.set(-1.25, 0.58, 0);
-    const frontRail = new THREE.Mesh(frontRailGeo, railMat);
-    frontRail.position.set(-1.25, 1.48, 0);
-    stand.add(frontWall, frontRail);
-
-    const rGeo = new THREE.BoxGeometry(17.5, 0.45, lengthZ + 2);
-    const cGeo = new THREE.BoxGeometry(0.45, 9.4, 0.45);
-    const trussGeo = new THREE.BoxGeometry(16.8, 0.24, 0.24);
-    const vipGlassGeo = new THREE.BoxGeometry(2.6, 2.35, lengthZ - 2);
-    stepGeos.push(rGeo, cGeo, trussGeo, vipGlassGeo);
-
-    const roof = new THREE.Mesh(rGeo, roofMat);
-    roof.position.set(6.5, 9.6, 0);
-    roof.rotation.z = 0.09;
-    roof.castShadow = castSceneryShadows;
-    stand.add(roof);
-
-    const vipBox = new THREE.Mesh(vipGlassGeo, vipGlassMat);
-    vipBox.position.set(13.8, 7.6, 0);
-    stand.add(vipBox);
-
-    [-lengthZ * 0.44, -lengthZ * 0.15, lengthZ * 0.15, lengthZ * 0.44].forEach((cz) => {
-      const col = new THREE.Mesh(cGeo, steelMat);
-      col.position.set(13.2, 4.7, cz);
-      col.castShadow = castSceneryShadows;
-      const truss = new THREE.Mesh(trussGeo, steelMat);
-      truss.position.set(6.4, 9.3, cz);
-      truss.rotation.z = 0.09;
-      stand.add(col, truss);
-    });
-    group.add(stand);
-  }
 
   const gsLat = isStreet ? 18.5 : 21.5;
-  // Main straight grandstands along the starting grid and Turn 1 approach
-  addGrandstand(startU - 0.025, -gsLat, isStreet ? 58 : 72, -1);
-  addGrandstand(startU + 0.006, -gsLat, isStreet ? 56 : 70, -1);
-  addGrandstand(startU - 0.056, gsLat, isStreet ? 52 : 64, 1);
-  addGrandstand(startU + 0.052, gsLat, isStreet ? 52 : 64, 1);
-
-  // Additional grandstands around key corners & spectator zones across the lap
-  const stadiumCornerSpots: Array<{ u: number; side: -1 | 1; len: number }> = [
-    { u: startU + 0.068, side: -1, len: 56 },
-    { u: 0.16, side: 1, len: 58 },
-    { u: 0.29, side: -1, len: 62 },
-    { u: 0.43, side: 1, len: 56 },
-    { u: 0.58, side: -1, len: 60 },
-    { u: 0.73, side: 1, len: 58 },
-    { u: 0.87, side: -1, len: 62 },
+  const candidateStands: Array<{ uPos: number; lateralDist: number; lengthZ: number; facingSign: number }> = [
+    { uPos: startU - 0.025, lateralDist: -gsLat, lengthZ: isStreet ? 58 : 72, facingSign: -1 },
+    { uPos: startU + 0.006, lateralDist: -gsLat, lengthZ: isStreet ? 56 : 70, facingSign: -1 },
+    { uPos: startU - 0.056, lateralDist: gsLat, lengthZ: isStreet ? 52 : 64, facingSign: 1 },
+    { uPos: startU + 0.052, lateralDist: gsLat, lengthZ: isStreet ? 52 : 64, facingSign: 1 },
+    { uPos: startU + 0.068, lateralDist: -gsLat, lengthZ: 56, facingSign: -1 },
+    { uPos: 0.16, lateralDist: gsLat, lengthZ: 58, facingSign: 1 },
+    { uPos: 0.29, lateralDist: -gsLat, lengthZ: 62, facingSign: -1 },
+    { uPos: 0.43, lateralDist: gsLat, lengthZ: 56, facingSign: 1 },
+    { uPos: 0.58, lateralDist: -gsLat, lengthZ: 60, facingSign: -1 },
+    { uPos: 0.73, lateralDist: gsLat, lengthZ: 58, facingSign: 1 },
+    { uPos: 0.87, lateralDist: -gsLat, lengthZ: 62, facingSign: -1 },
   ];
-  stadiumCornerSpots.forEach((sp) => {
-    addGrandstand(sp.u, sp.side * gsLat, sp.len, sp.side);
-  });
-  disposables.push(concMat, crowdMat, roofMat, railMat, vipGlassMat, ...stepGeos);
+
+  const validStands: Array<{ wx: number; wy: number; wz: number; rotY: number; lengthZ: number }> = [];
+  for (let i = 0; i < candidateStands.length; i++) {
+    const sp = candidateStands[i];
+    const uw = wrapU(sp.uPos);
+    const gs = sampleAt(uw, track);
+    const wx = gs.x + gs.rx * sp.lateralDist;
+    const wz = gs.z + gs.rz * sp.lateralDist;
+    if (!isClearOfOtherTrackLoops(wx, wz, uw, 24, 0.055)) continue;
+    validStands.push({
+      wx,
+      wy: gs.y,
+      wz,
+      rotY: Math.atan2(gs.tx, gs.tz) + (sp.facingSign > 0 ? Math.PI : 0),
+      lengthZ: sp.lengthZ,
+    });
+  }
+
+  const gsCount = validStands.length;
+  if (gsCount > 0) {
+    const unitStepGeo = new THREE.BoxGeometry(2.6, 1.05, 1);
+    const unitSeatGeo = new THREE.BoxGeometry(0.5, 0.85, 1);
+    const unitWallGeo = new THREE.BoxGeometry(0.35, 1.15, 1);
+    const unitRailGeo = new THREE.BoxGeometry(0.12, 0.8, 1);
+    const unitRoofGeo = new THREE.BoxGeometry(17.5, 0.45, 1);
+    const unitVipGeo = new THREE.BoxGeometry(2.6, 2.35, 1);
+    const colGeo = new THREE.BoxGeometry(0.45, 9.4, 0.45);
+    const trussGeo = new THREE.BoxGeometry(16.8, 0.24, 0.24);
+
+    const stepInst = new THREE.InstancedMesh(unitStepGeo, concMat, gsCount * 6);
+    stepInst.receiveShadow = true;
+    const seatInst = new THREE.InstancedMesh(unitSeatGeo, crowdMat, gsCount * 6);
+    const wallInst = new THREE.InstancedMesh(unitWallGeo, concMat, gsCount);
+    const railInst = new THREE.InstancedMesh(unitRailGeo, railMat, gsCount);
+    const roofInst = new THREE.InstancedMesh(unitRoofGeo, roofMat, gsCount);
+    roofInst.castShadow = castSceneryShadows;
+    const vipInst = new THREE.InstancedMesh(unitVipGeo, vipGlassMat, gsCount);
+    const colInst = new THREE.InstancedMesh(colGeo, steelMat, gsCount * 4);
+    colInst.castShadow = castSceneryShadows;
+    const trussInst = new THREE.InstancedMesh(trussGeo, steelMat, gsCount * 4);
+
+    const standMat4 = new THREE.Matrix4();
+    const localMat4 = new THREE.Matrix4();
+    const worldMat4 = new THREE.Matrix4();
+    const standPos = new THREE.Vector3();
+    const standQuat = new THREE.Quaternion();
+    const standScale = new THREE.Vector3(1, 1, 1);
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const partObj = new THREE.Object3D();
+
+    let rowIdx = 0;
+    let colIdx = 0;
+    for (let sIdx = 0; sIdx < gsCount; sIdx++) {
+      const st = validStands[sIdx];
+      const lenZ = st.lengthZ;
+      standPos.set(st.wx, st.wy, st.wz);
+      standQuat.setFromAxisAngle(yAxis, st.rotY);
+      standMat4.compose(standPos, standQuat, standScale);
+
+      const composePart = (
+        lx: number,
+        ly: number,
+        lz: number,
+        rz: number,
+        sx: number,
+        sy: number,
+        sz: number
+      ) => {
+        partObj.position.set(lx, ly, lz);
+        partObj.rotation.set(0, 0, rz);
+        partObj.scale.set(sx, sy, sz);
+        partObj.updateMatrix();
+        localMat4.copy(partObj.matrix);
+        worldMat4.multiplyMatrices(standMat4, localMat4);
+        return worldMat4;
+      };
+
+      for (let row = 0; row < 6; row++) {
+        stepInst.setMatrixAt(rowIdx, composePart(row * 2.3, 0.52 + row * 1.0, 0, 0, 1, 1, lenZ));
+        seatInst.setMatrixAt(rowIdx, composePart(row * 2.3 - 0.9, 1.25 + row * 1.0, 0, 0, 1, 1, lenZ - 1));
+        rowIdx++;
+      }
+
+      wallInst.setMatrixAt(sIdx, composePart(-1.25, 0.58, 0, 0, 1, 1, lenZ));
+      railInst.setMatrixAt(sIdx, composePart(-1.25, 1.48, 0, 0, 1, 1, lenZ));
+      roofInst.setMatrixAt(sIdx, composePart(6.5, 9.6, 0, 0.09, 1, 1, lenZ + 2));
+      vipInst.setMatrixAt(sIdx, composePart(13.8, 7.6, 0, 0, 1, 1, lenZ - 2));
+
+      const czOffsets = [-lenZ * 0.44, -lenZ * 0.15, lenZ * 0.15, lenZ * 0.44];
+      for (let c = 0; c < 4; c++) {
+        const cz = czOffsets[c];
+        colInst.setMatrixAt(colIdx, composePart(13.2, 4.7, cz, 0, 1, 1, 1));
+        trussInst.setMatrixAt(colIdx, composePart(6.4, 9.3, cz, 0.09, 1, 1, 1));
+        colIdx++;
+      }
+    }
+
+    const allGsInst = [stepInst, seatInst, wallInst, railInst, roofInst, vipInst, colInst, trussInst];
+    allGsInst.forEach((im) => {
+      im.instanceMatrix.needsUpdate = true;
+      im.computeBoundingSphere();
+      group.add(im);
+    });
+    disposables.push(
+      unitStepGeo,
+      unitSeatGeo,
+      unitWallGeo,
+      unitRailGeo,
+      unitRoofGeo,
+      unitVipGeo,
+      colGeo,
+      trussGeo
+    );
+  }
+  disposables.push(concMat, crowdMat, roofMat, railMat, vipGlassMat);
 
   // 6B. Over-Track Sponsor & Sector Timing Bridge Gantries (4 Bridges Around the Lap)
   const bridgeLat = isStreet ? kerbOuter + 1.8 : track.barrierOffset + 1.4;
@@ -1522,6 +1577,18 @@ export function buildTrackScenery(
     disposables,
     castSceneryShadows
   );
+
+  // Freeze transform matrices on all static scenery & landmark nodes to avoid per-frame CPU matrix recomputation
+  group.updateMatrixWorld(true);
+  group.traverse((obj) => {
+    if (obj.name.startsWith('AnimatedLandmark_')) return;
+    let p: THREE.Object3D | null = obj.parent;
+    while (p) {
+      if (p.name.startsWith('AnimatedLandmark_')) return;
+      p = p.parent;
+    }
+    obj.matrixAutoUpdate = false;
+  });
 
   return {
     group,

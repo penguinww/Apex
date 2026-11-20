@@ -13,7 +13,15 @@ import {
   type CarPhysicsState,
   type ControlInputs,
 } from './physics';
-import { curvatureAt, nearestSampleIndex, sampleAt, wrapU, type TrackData } from './track';
+import {
+  curvatureAt,
+  nearestSampleIndex,
+  sampleAt,
+  sampleAtInto,
+  wrapU,
+  type SamplePoint,
+  type TrackData,
+} from './track';
 
 export type DriverArchetype =
   | 'aggressive_overtaker'
@@ -228,9 +236,31 @@ export const AI_DIFFICULTY_SCALE: Record<AiDifficulty, number> = {
   pro: 0.99,
 };
 
+const RIVAL_LOOK_DISTANCES = [20, 56, 102, 158, 215] as const;
+
+function makeScratchSample(): SamplePoint {
+  return { u: 0, x: 0, y: 0, z: 0, tx: 0, tz: 1, rx: -1, rz: 0, curv: 0, racingOffset: 0 };
+}
+
+const scratchRivalCur = makeScratchSample();
+const scratchRivalLook = makeScratchSample();
+const scratchRivalApex = makeScratchSample();
+const scratchRivalTarget = makeScratchSample();
+const scratchRivalRecovery = makeScratchSample();
+const scratchAiInputs: ControlInputs = {
+  throttle: 0,
+  brake: 0,
+  steer: 0,
+  ers: false,
+  drsRequested: false,
+  slipstreamFactor: 0,
+  currentLap: 1,
+};
+
 /**
  * Steps all 22 AI rivals through the EXACT SAME stepCarPhysics() engine as the player:
  * - Same grip, downforce, braking, longitudinal weight transfer, grass/gravel slowdown, DRS & ERS boost.
+ * - Zero-GC hot loop using preallocated scratch samples and inputs.
  * - Tactical racecraft: out-in-out racing line, pure-pursuit steering, overtaking on free side,
  *   defending inside line, mistakes under pressure, skill/aggression tiers, and season-long rivalry heat.
  */
@@ -257,47 +287,44 @@ export function stepRivals(
 
   const spec = SERIES_PHYSICS[series];
   const trackLen = track.trackLength;
+  const invTrackLen = 1 / trackLen;
   const latBound = Math.max(2.6, track.halfWidth - 1.55);
   const diffMult = AI_DIFFICULTY_SCALE[difficulty] ?? 0.84;
-
-  // Lookahead distances (meters) to solve braking envelope cleanly before corners
-  const lookDistances = [20, 56, 102, 158, 215];
+  const aeroCornerBoost = spec.downforceGrip * 980 * diffMult;
+  const seriesGripOffset = series === 'f1' ? 7.8 : series === 'f2' ? 5.2 : series === 'f3' ? 3.8 : 2.2;
 
   for (let i = 0; i < rivals.length; i++) {
     const r = rivals[i];
     const p = r.phys;
-    const s = sampleAt(r.u, track);
-    const heatNorm = r.rivalryHeat / 100; // 0..1 season-long rivalry boost against player
+    const s = sampleAtInto(r.u, track, scratchRivalCur);
+    const heatNorm = r.rivalryHeat * 0.01;
     const effectivePace = r.paceSkill * diffMult;
 
-    // 1. Physics-based corner speed & braking-distance planner
+    // 1. Physics-based corner speed & braking-distance planner calibrated per F4/F3/F2/F1 spec
     const aiLatGripBase =
-      (spec.baseLateralGrip + (series === 'f1' ? 7.8 : 4.2)) *
+      (spec.baseLateralGrip + seriesGripOffset) *
       (r.archetype === 'smooth_apex_master' ? 1.03 : 0.98) *
       effectivePace;
     const effectiveDecel = spec.brakeDecel * 0.78 * r.brakingSkill;
     let speedLimit = spec.maxSpeedMs * (0.93 * effectivePace + 0.045);
-    let immediateCurv = curvatureAt(r.u + 20 / trackLen, track);
+    let immediateCurv = curvatureAt(r.u + 20 * invTrackLen, track);
     let approachingHeavyBraking = false;
     let upcomingCornerDir = 0;
 
-    for (let k = 0; k < lookDistances.length; k++) {
-      const dist = lookDistances[k];
-      const lookU = wrapU(r.u + dist / trackLen);
+    for (let k = 0; k < RIVAL_LOOK_DISTANCES.length; k++) {
+      const dist = RIVAL_LOOK_DISTANCES[k];
+      const lookU = wrapU(r.u + dist * invTrackLen);
       const curv = curvatureAt(lookU, track);
       if (k === 0) immediateCurv = curv;
       if (curv > 0.0014) {
-        const vCorner = Math.max(
-          15,
-          Math.sqrt((aiLatGripBase + spec.downforceGrip * 980 * diffMult) / curv)
-        );
+        const vCorner = Math.max(15, Math.sqrt((aiLatGripBase + aeroCornerBoost) / curv));
         const vAllow = Math.sqrt(vCorner * vCorner + 2 * effectiveDecel * Math.max(0, dist - 12));
         if (vAllow < speedLimit) {
           speedLimit = vAllow;
         }
         if (p.speedMs > vCorner + 9 && dist <= 130) {
           approachingHeavyBraking = true;
-          const ls = sampleAt(lookU, track);
+          const ls = sampleAtInto(lookU, track, scratchRivalLook);
           upcomingCornerDir = s.tx * ls.tz - s.tz * ls.tx;
         }
       }
@@ -331,22 +358,27 @@ export function stepRivals(
       if (-dPlayerM < 14) r.battledPlayer = true;
     }
 
+    const rLapProg = r.lapProgress;
+    const pLat = p.lateralOffset;
+    const pSpd = p.speedMs;
     for (let j = 0; j < rivals.length; j++) {
       if (i === j) continue;
       const other = rivals[j];
-      const dM = (other.lapProgress - r.lapProgress) * trackLen;
+      const dM = (other.lapProgress - rLapProg) * trackLen;
+      if (dM > 60 || dM < -24) continue;
       if (dM > 0 && dM < closestAheadDist) {
         closestAheadDist = dM;
         closestAheadLat = other.lateral;
         closestAheadSpeed = other.speedMs;
       }
-      if (Math.abs(dM) < 5.4 && Math.abs(other.lateral - p.lateralOffset) < 2.45) {
+      if (dM > -5.4 && dM < 5.4 && Math.abs(other.lateral - pLat) < 2.45) {
         overlapConflict = true;
-        overlapSign = p.lateralOffset >= other.lateral ? 1 : -1;
+        overlapSign = pLat >= other.lateral ? 1 : -1;
       }
-      if (dM < -1.2 && dM > -20 && other.speedMs > p.speedMs + 2.0) {
-        if (-dM < challengerBehindDist) {
-          challengerBehindDist = -dM;
+      if (dM < -1.2 && dM > -20 && other.speedMs > pSpd + 2.0) {
+        const behindD = -dM;
+        if (behindD < challengerBehindDist) {
+          challengerBehindDist = behindD;
           challengerBehindSpeed = other.speedMs;
         }
       }
@@ -379,16 +411,16 @@ export function stepRivals(
     const inTowLane =
       closestAheadDist > 3.0 &&
       closestAheadDist < 34 &&
-      Math.abs(closestAheadLat - p.lateralOffset) < 2.15;
+      Math.abs(closestAheadLat - pLat) < 2.15;
     const slipstreamFactor =
-      inTowLane && p.speedMs > 24 ? Math.max(0, 1 - (closestAheadDist - 3.0) / 31) : 0;
+      inTowLane && pSpd > 24 ? Math.max(0, 1 - (closestAheadDist - 3.0) / 31) : 0;
 
-    const inDrs = spec.hasDrs && isInsideDrsZone(r.u, track) && p.speedMs > 30;
-    const drsRequested = inDrs && (closestAheadDist < 55 || p.speedMs > spec.maxSpeedMs * 0.72);
+    const inDrs = spec.hasDrs && isInsideDrsZone(r.u, track) && pSpd > 30;
+    const drsRequested = inDrs && (closestAheadDist < 55 || pSpd > spec.maxSpeedMs * 0.72);
     const wantsErs =
       p.ersBattery > (playerPressuring && heatNorm > 0.35 ? 10 : 18) &&
       immediateCurv < 0.0028 &&
-      p.speedMs > 24 &&
+      pSpd > 24 &&
       ((closestAheadDist < 26 && r.tactic !== 'follow') ||
         (challengerBehindDist < 18 && (r.aggression > 0.72 || heatNorm > 0.35)) ||
         (playerPressuring && heatNorm > 0.45));
@@ -402,7 +434,7 @@ export function stepRivals(
 
     // 5. Racing Line (Out-In-Out), Overtaking, & Defending State Machine
     let idealLat = r.lanePreference * 0.42;
-    const lookApex = sampleAt(wrapU(r.u + 58 / trackLen), track);
+    const lookApex = sampleAtInto(wrapU(r.u + 58 * invTrackLen), track, scratchRivalApex);
     const crossTurn = s.tx * lookApex.tz - s.tz * lookApex.tx;
     if (Math.abs(crossTurn) > 0.06) {
       idealLat = -Math.sign(crossTurn) * Math.min(latBound * 0.66, Math.abs(crossTurn) * 7.8);
@@ -414,11 +446,11 @@ export function stepRivals(
 
     if (overlapConflict) {
       r.tactic = 'alongside';
-      r.targetLateral = Math.max(-latBound, Math.min(latBound, p.lateralOffset + overlapSign * 2.5));
+      r.targetLateral = Math.max(-latBound, Math.min(latBound, pLat + overlapSign * 2.5));
     } else if (
       closestAheadDist < 30 &&
       closestAheadSpeed < speedLimit + 1.8 &&
-      Math.abs(closestAheadLat - p.lateralOffset) < 2.8
+      Math.abs(closestAheadLat - pLat) < 2.8
     ) {
       if (r.overtakeTimer <= 0) {
         const spaceLeft = latBound + closestAheadLat;
@@ -435,12 +467,12 @@ export function stepRivals(
       r.tactic = 'pull_out';
       const passLat = closestAheadLat + r.overtakeSide * 3.15;
       r.targetLateral = Math.max(-latBound, Math.min(latBound, passLat));
-      if (closestAheadDist < 10.5 && Math.abs(closestAheadLat - p.lateralOffset) < 2.1) {
+      if (closestAheadDist < 10.5 && Math.abs(closestAheadLat - pLat) < 2.1) {
         speedLimit = Math.min(speedLimit, Math.max(12, closestAheadSpeed - 2.2));
       }
     } else if (
       challengerBehindDist < 22 &&
-      challengerBehindSpeed > p.speedMs + 1.2 &&
+      challengerBehindSpeed > pSpd + 1.2 &&
       (r.archetype === 'defensive_blocker' || r.aggression > 0.78 || (playerPressuring && heatNorm > 0.3))
     ) {
       r.tactic = 'defend';
@@ -457,36 +489,33 @@ export function stepRivals(
       r.targetLateral = idealLat;
     }
 
-    // Apply mistake run-wide drift
     if (r.mistakeTimer > 0) {
       r.targetLateral = Math.max(-latBound, Math.min(latBound, r.targetLateral + r.mistakeDrift));
     }
 
-    // Smooth lateral target tracking
-    const latDiff = r.targetLateral - p.lateralOffset;
+    const latDiff = r.targetLateral - pLat;
     r.lateralVel += (latDiff * 3.4 - r.lateralVel * 2.8) * Math.min(1, dt * 6);
     const desiredLat =
       r.tactic === 'pull_out' || r.tactic === 'alongside'
         ? r.targetLateral
-        : Math.max(-latBound, Math.min(latBound, p.lateralOffset + latDiff * 0.72));
+        : Math.max(-latBound, Math.min(latBound, pLat + latDiff * 0.72));
 
     if (r.impactStunTimer > 0) {
       r.impactStunTimer = Math.max(0, r.impactStunTimer - dt);
     }
 
-    // If rival was retired by a 200+ km/h crash, pull over to the track edge and come to a halt
     if (p.retired) {
-      const sidePull = (p.lateralOffset >= 0 ? 1 : -1) * (latBound - 0.4);
+      const sidePull = (pLat >= 0 ? 1 : -1) * (latBound - 0.4);
       r.targetLateral = sidePull;
     }
 
-    // 6. Pure-Pursuit Steering Controller -> generates real ControlInputs for stepCarPhysics()
-    const baseLookAhead = Math.max(15, Math.min(42, 13 + p.speedMs * 0.42));
+    // 6. Pure-Pursuit Steering Controller -> populates reusable zero-GC ControlInputs
+    const baseLookAhead = Math.max(15, Math.min(42, 13 + pSpd * 0.42));
     const lookAheadM =
       r.tactic === 'pull_out' || r.tactic === 'alongside'
         ? Math.min(baseLookAhead, 22)
         : baseLookAhead;
-    const targetSample = sampleAt(wrapU(r.u + lookAheadM / trackLen), track);
+    const targetSample = sampleAtInto(wrapU(r.u + lookAheadM * invTrackLen), track, scratchRivalTarget);
     const goalX = targetSample.x + targetSample.rx * desiredLat;
     const goalZ = targetSample.z + targetSample.rz * desiredLat;
 
@@ -497,28 +526,23 @@ export function stepRivals(
     while (headingErr > Math.PI) headingErr -= Math.PI * 2;
     while (headingErr < -Math.PI) headingErr += Math.PI * 2;
 
-    // Positive steer turns right (decreases heading in physics.ts); negative steer turns left
-    // During post-impact stun, reduce steering authority so the opponent visibly fishtails/slides from the hit
     const stunFactor = r.impactStunTimer > 0 ? 0.35 : 1.0;
-    const steerGain = (2.65 + Math.min(1.2, p.speedMs / 62)) * stunFactor;
+    const steerGain = (2.65 + Math.min(1.2, pSpd / 62)) * stunFactor;
     const steerCmd = Math.max(-1, Math.min(1, -headingErr * steerGain));
 
-    // Throttle & Brake control scaled by difficulty & driver skill tier (same physics, realistic throttle modulation)
     const damagePacePenalty = Math.max(0.72, 1 - p.damage * 0.0022 - p.frontWingDamage * 0.08);
     const maxAiThrottle = Math.max(0.62, Math.min(1.0, (0.46 + effectivePace * 0.56) * damagePacePenalty));
-    const speedErr = speedLimit * damagePacePenalty - p.speedMs;
+    const speedErr = speedLimit * damagePacePenalty - pSpd;
     let throttleCmd = 0;
     let brakeCmd = 0;
     if (p.retired) {
       throttleCmd = 0;
       brakeCmd = 1;
     } else if (r.impactStunTimer > 0.25) {
-      // Opponent momentarily lifts throttle and scrubs speed while catching a collision slide
       throttleCmd = 0.15;
       brakeCmd = 0.35;
     } else if (speedErr > 0.6) {
       throttleCmd = Math.min(maxAiThrottle, 0.35 + speedErr * 0.14);
-      // Slight throttle feathering if heading error is large (keeps AI smooth on tight hairpins)
       if (Math.abs(headingErr) > 0.38) {
         throttleCmd *= 0.55;
       }
@@ -528,23 +552,20 @@ export function stepRivals(
       throttleCmd = 0.28 * maxAiThrottle;
     }
 
-    const aiInputs: ControlInputs = {
-      throttle: throttleCmd,
-      brake: brakeCmd,
-      steer: steerCmd,
-      ers: wantsErs && r.impactStunTimer <= 0 && !p.retired,
-      drsRequested: drsRequested && r.impactStunTimer <= 0 && !p.retired,
-      slipstreamFactor,
-      currentLap: Math.max(1, Math.floor(Math.max(0, r.lapProgress)) + 1),
-    };
+    scratchAiInputs.throttle = throttleCmd;
+    scratchAiInputs.brake = brakeCmd;
+    scratchAiInputs.steer = steerCmd;
+    scratchAiInputs.ers = wantsErs && r.impactStunTimer <= 0 && !p.retired;
+    scratchAiInputs.drsRequested = drsRequested && r.impactStunTimer <= 0 && !p.retired;
+    scratchAiInputs.slipstreamFactor = slipstreamFactor;
+    scratchAiInputs.currentLap = Math.max(1, Math.floor(Math.max(0, r.lapProgress)) + 1);
 
     // 7. Step the AI rival through the EXACT SAME physics engine as the player!
     const prevU = p.u;
-    stepCarPhysics(p, aiInputs, track, series, dt, true, { maxSubsteps: 1, isAi: true });
+    stepCarPhysics(p, scratchAiInputs, track, series, dt, true, { maxSubsteps: 1, isAi: true });
 
-    // Gentle recovery if an AI ever gets pinned stationary against a wall after a pileup
     if (p.speedMs < 2.0 && throttleCmd > 0.3) {
-      const recoveryS = sampleAt(p.u, track);
+      const recoveryS = sampleAtInto(p.u, track, scratchRivalRecovery);
       const trackH = Math.atan2(recoveryS.tx, recoveryS.tz);
       let hDiff = trackH - p.heading;
       while (hDiff > Math.PI) hDiff -= Math.PI * 2;
@@ -554,7 +575,6 @@ export function stepRivals(
       p.vz += Math.cos(p.heading) * 7.5 * dt;
     }
 
-    // Track continuous lap progress
     let du = p.u - prevU;
     if (du < -0.5) du += 1;
     if (du > 0.5) du -= 1;

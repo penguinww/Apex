@@ -104,14 +104,27 @@ export function wrapU(u: number): number {
   return m < 0 ? m + 1 : m;
 }
 
-export function sampleAt(u: number, track: TrackData = TRACK): SamplePoint {
+export interface SurfaceLookupResult {
+  idx: number;
+  sample: TrackSample;
+  lateral: number;
+  surface: SurfaceType;
+  grip: number;
+}
+
+export function sampleAtInto(
+  u: number,
+  track: TrackData,
+  out: SamplePoint
+): SamplePoint {
   const samples = track.samples;
   const n = samples.length;
   const uw = wrapU(u);
   const f = uw * n;
-  const i0 = Math.floor(f) % n;
-  const i1 = (i0 + 1) % n;
-  const t = f - Math.floor(f);
+  const fl = Math.floor(f);
+  const i0 = fl % n;
+  const i1 = i0 + 1 < n ? i0 + 1 : 0;
+  const t = f - fl;
   const a = samples[i0];
   const b = samples[i1];
 
@@ -121,18 +134,61 @@ export function sampleAt(u: number, track: TrackData = TRACK): SamplePoint {
   const ntx = tx / tLen;
   const ntz = tz / tLen;
 
-  return {
-    u: uw,
-    x: a.x + (b.x - a.x) * t,
-    y: a.y + (b.y - a.y) * t,
-    z: a.z + (b.z - a.z) * t,
-    tx: ntx,
-    tz: ntz,
-    rx: -ntz,
-    rz: ntx,
-    curv: a.curv + (b.curv - a.curv) * t,
-    racingOffset: a.racingOffset + (b.racingOffset - a.racingOffset) * t,
-  };
+  out.u = uw;
+  out.x = a.x + (b.x - a.x) * t;
+  out.y = a.y + (b.y - a.y) * t;
+  out.z = a.z + (b.z - a.z) * t;
+  out.tx = ntx;
+  out.tz = ntz;
+  out.rx = -ntz;
+  out.rz = ntx;
+  out.curv = a.curv + (b.curv - a.curv) * t;
+  out.racingOffset = a.racingOffset + (b.racingOffset - a.racingOffset) * t;
+  return out;
+}
+
+export function sampleAt(u: number, track: TrackData = TRACK): SamplePoint {
+  return sampleAtInto(u, track, {
+    u: 0,
+    x: 0,
+    y: 0,
+    z: 0,
+    tx: 0,
+    tz: 1,
+    rx: -1,
+    rz: 0,
+    curv: 0,
+    racingOffset: 0,
+  });
+}
+
+export function elevationAtU(u: number, track: TrackData): number {
+  const samples = track.samples;
+  const n = samples.length;
+  const uw = wrapU(u);
+  const f = uw * n;
+  const fl = Math.floor(f);
+  const i0 = fl % n;
+  const i1 = i0 + 1 < n ? i0 + 1 : 0;
+  const t = f - fl;
+  return samples[i0].y + (samples[i1].y - samples[i0].y) * t;
+}
+
+/**
+ * Returns local track longitudinal slope (dy / ds, approx sin(grade)) at sample index.
+ * Positive = uphill (e.g., Spa Raidillon / COTA Turn 1), Negative = downhill.
+ */
+export function elevationSlopeAt(idx: number, track: TrackData): number {
+  const samples = track.samples;
+  const n = samples.length;
+  if (n < 3) return 0;
+  const safeIdx = ((Math.floor(idx) % n) + n) % n;
+  const iPrev = safeIdx > 0 ? safeIdx - 1 : n - 1;
+  const iNext = safeIdx + 1 < n ? safeIdx + 1 : 0;
+  const dy = samples[iNext].y - samples[iPrev].y;
+  const ds = (2 * track.trackLength) / n;
+  if (ds <= 0.1) return 0;
+  return Math.max(-0.22, Math.min(0.22, dy / ds));
 }
 
 export function nearestSampleIndex(
@@ -148,7 +204,28 @@ export function nearestSampleIndex(
 
   if (hintIdx !== undefined && hintIdx >= 0) {
     const normHint = ((hintIdx % n) + n) % n;
+
+    // Fast path: car moves <1 sample per substep, so check tight [-3..+3] neighborhood first
+    let bestOffset = 0;
+    for (let k = -3; k <= 3; k++) {
+      const idx = (normHint + k + n) % n;
+      const s = samples[idx];
+      const dx = x - s.x;
+      const dz = z - s.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
+        best = idx;
+        bestOffset = k;
+      }
+    }
+    if (bestOffset > -3 && bestOffset < 3 && bestDistSq < 18 * 18) {
+      return best;
+    }
+
+    // Medium local neighborhood fallback
     for (let k = -24; k <= 24; k++) {
+      if (k >= -3 && k <= 3) continue;
       const idx = (normHint + k + n) % n;
       const s = samples[idx];
       const dx = x - s.x;
@@ -175,8 +252,9 @@ export function nearestSampleIndex(
       best = i;
     }
   }
+  const coarseBest = best;
   for (let k = -6; k <= 6; k++) {
-    const idx = (best + k + n) % n;
+    const idx = (coarseBest + k + n) % n;
     const s = samples[idx];
     const dx = x - s.x;
     const dz = z - s.z;
@@ -207,18 +285,13 @@ export function curvatureAt(u: number, track: TrackData = TRACK): number {
   return Math.abs(samples[idx].curv);
 }
 
-export function getSurfaceAt(
+export function getSurfaceAtInto(
   x: number,
   z: number,
-  hintIdx?: number,
-  track: TrackData = TRACK
-): {
-  idx: number;
-  sample: TrackSample;
-  lateral: number;
-  surface: SurfaceType;
-  grip: number;
-} {
+  hintIdx: number | undefined,
+  track: TrackData,
+  out: SurfaceLookupResult
+): SurfaceLookupResult {
   const idx = nearestSampleIndex(x, z, hintIdx, track);
   const sample = track.samples[idx];
   const dx = x - sample.x;
@@ -239,7 +312,27 @@ export function getSurfaceAt(
     grip = 0.50;
   }
 
-  return { idx, sample, lateral, surface, grip };
+  out.idx = idx;
+  out.sample = sample;
+  out.lateral = lateral;
+  out.surface = surface;
+  out.grip = grip;
+  return out;
+}
+
+export function getSurfaceAt(
+  x: number,
+  z: number,
+  hintIdx?: number,
+  track: TrackData = TRACK
+): SurfaceLookupResult {
+  return getSurfaceAtInto(x, z, hintIdx, track, {
+    idx: 0,
+    sample: track.samples[0],
+    lateral: 0,
+    surface: 'asphalt',
+    grip: 1.56,
+  });
 }
 
 export function getTrackBounds(track: TrackData): TrackBounds {

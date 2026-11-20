@@ -6,6 +6,7 @@ import {
   applyTireCompoundToCarRig,
   buildFallbackCarRig,
   buildRealCarRig,
+  disposeSharedCarResources,
   preloadF1CarModel,
   updateCarRigAnimation,
   type CarRig,
@@ -371,10 +372,25 @@ export class ApexRaceEngine {
   private smoothLateralLean = 0;
   private camInitialized = false;
 
-  // Scratch vectors (zero-GC in rAF)
+  // Scratch vectors & buffers (zero-GC in rAF)
   private scratchCamGoal = new THREE.Vector3();
   private scratchLookGoal = new THREE.Vector3();
   private scratchUp = new THREE.Vector3(0, 1, 0);
+  private scratchFloodIdx = new Int32Array(4);
+  private lastFloodSearchX = Number.NaN;
+  private lastFloodSearchZ = Number.NaN;
+  private lastFloodLighting: LightingPreset | '' = '';
+  private lastFloodCount = -1;
+  private scratchInputs: ControlInputs = {
+    throttle: 0,
+    brake: 0,
+    steer: 0,
+    ers: false,
+    drsRequested: true,
+    slipstreamFactor: 0,
+    currentLap: 1,
+  };
+  private scratchRemoteStandings: RemoteStandingInput[] = [];
 
   private frameId = 0;
   private timerId = 0;
@@ -968,7 +984,14 @@ export class ApexRaceEngine {
       this.scenery.setFloodlights(0.75);
     }
 
+    this.invalidateFloodCache();
     this.updateSunForPlayer();
+  }
+
+  private invalidateFloodCache(): void {
+    this.lastFloodSearchX = Number.NaN;
+    this.lastFloodSearchZ = Number.NaN;
+    this.lastFloodCount = -1;
   }
 
   private updateSunForPlayer(): void {
@@ -1001,14 +1024,37 @@ export class ApexRaceEngine {
     const baseFloodIntensity = this.lighting === 'night' ? 95 : 42;
     const towers = this.scenery.floodlightPositions;
 
+    // Skip redundant tower searches until the car moves >3.5m or lighting/quality changes
+    const moveDx = leadX - this.lastFloodSearchX;
+    const moveDz = leadZ - this.lastFloodSearchZ;
+    const needsFloodUpdate =
+      activeLightCount !== this.lastFloodCount ||
+      this.lighting !== this.lastFloodLighting ||
+      Number.isNaN(this.lastFloodSearchX) ||
+      moveDx * moveDx + moveDz * moveDz > 12.25;
+    if (!needsFloodUpdate) return;
+
+    this.lastFloodSearchX = leadX;
+    this.lastFloodSearchZ = leadZ;
+    this.lastFloodLighting = this.lighting;
+    this.lastFloodCount = activeLightCount;
+
     if (activeLightCount > 0 && towers.length > 0) {
-      // Find nearest N towers without allocating arrays per frame
-      const chosenIdx: number[] = [];
+      // Find nearest N towers using scratch Int32Array (zero heap allocations)
+      const chosenIdx = this.scratchFloodIdx;
+      let chosenCount = 0;
       for (let k = 0; k < activeLightCount; k++) {
         let bestIdx = -1;
         let bestDistSq = Infinity;
         for (let i = 0; i < towers.length; i++) {
-          if (chosenIdx.includes(i)) continue;
+          let alreadyChosen = false;
+          for (let c = 0; c < chosenCount; c++) {
+            if (chosenIdx[c] === i) {
+              alreadyChosen = true;
+              break;
+            }
+          }
+          if (alreadyChosen) continue;
           const dx = towers[i].x - leadX;
           const dz = towers[i].z - leadZ;
           const dSq = dx * dx + dz * dz;
@@ -1018,14 +1064,14 @@ export class ApexRaceEngine {
           }
         }
         if (bestIdx >= 0) {
-          chosenIdx.push(bestIdx);
+          chosenIdx[chosenCount++] = bestIdx;
           const t = towers[bestIdx];
           const light = this.dynamicFloodLights[k];
           light.position.set(t.x, t.y, t.z);
           light.intensity = baseFloodIntensity;
         }
       }
-      for (let k = chosenIdx.length; k < this.dynamicFloodLights.length; k++) {
+      for (let k = chosenCount; k < this.dynamicFloodLights.length; k++) {
         this.dynamicFloodLights[k].intensity = 0;
       }
     } else {
@@ -1306,6 +1352,11 @@ export class ApexRaceEngine {
     const p = this.playerPhysics;
     const interpAlpha = 1 - Math.exp(-14 * dt);
 
+    const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
+    const remoteCastShadow = gfxCfg.rivalShadows && gfxCfg.shadowsEnabled && !this.isSoftwareGl;
+    const shadowCullRadius = gfxCfg.shadowFrustumHalf + 28;
+    const shadowCullDistSq = shadowCullRadius * shadowCullRadius;
+
     for (const remote of this.remoteHumans.values()) {
       // Smooth velocity-extrapolated dead reckoning (capped at 0.35s so cars never fly off-track on packet loss)
       const sincePktSec = Math.min(0.35, Math.max(0, (performance.now() - remote.lastPacketAt) / 1000));
@@ -1326,6 +1377,10 @@ export class ApexRaceEngine {
         remote.z += dzErr * interpAlpha;
         remote.heading += shortestAngleDelta(remote.heading, remote.targetHeading) * interpAlpha;
       }
+
+      const rdx = remote.x - p.x;
+      const rdz = remote.z - p.z;
+      remote.rig.setCastShadow(remoteCastShadow && rdx * rdx + rdz * rdz < shadowCullDistSq);
 
       updateCarRigAnimation(
         remote.rig,
@@ -1616,15 +1671,15 @@ export class ApexRaceEngine {
     const keyRight = k.has('KeyD') || k.has('ArrowRight') ? 1 : 0;
     const keyErs = k.has('Space') || k.has('ShiftLeft') || k.has('ShiftRight');
 
-    return {
-      throttle: Math.max(keyThrottle, this.touchInputs.throttle),
-      brake: Math.max(keyBrake, this.touchInputs.brake),
-      steer: Math.max(-1, Math.min(1, keyRight - keyLeft + this.touchInputs.steer)),
-      ers: keyErs || this.touchInputs.ers,
-      drsRequested: true,
-      slipstreamFactor: this.computePlayerSlipstream(),
-      currentLap: this.session?.currentLap ?? 1,
-    };
+    const inp = this.scratchInputs;
+    inp.throttle = Math.max(keyThrottle, this.touchInputs.throttle);
+    inp.brake = Math.max(keyBrake, this.touchInputs.brake);
+    inp.steer = Math.max(-1, Math.min(1, keyRight - keyLeft + this.touchInputs.steer));
+    inp.ers = keyErs || this.touchInputs.ers;
+    inp.drsRequested = true;
+    inp.slipstreamFactor = this.computePlayerSlipstream();
+    inp.currentLap = this.session?.currentLap ?? 1;
+    return inp;
   }
 
   private emitSnapshot(force = false): void {
@@ -2102,7 +2157,8 @@ export class ApexRaceEngine {
           }
         }
 
-        const remoteStandings: RemoteStandingInput[] = [];
+        const remoteStandings = this.scratchRemoteStandings;
+        remoteStandings.length = 0;
         for (const remote of this.remoteHumans.values()) {
           remoteStandings.push({
             id: remote.id,
@@ -2262,7 +2318,11 @@ export class ApexRaceEngine {
         this.playerPhysics.ersActive
       );
 
-      // Distance-culled rival rig animation for fast 23-car performance on mobile GPUs (Realme 7i)
+      // Distance-culled rival rig animation & shadow-pass culling for fast 23-car performance without visual loss
+      const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
+      const rivalCastShadow = gfxCfg.rivalShadows && gfxCfg.shadowsEnabled && !this.isSoftwareGl;
+      const shadowCullRadius = gfxCfg.shadowFrustumHalf + 28;
+      const shadowCullDistSq = shadowCullRadius * shadowCullRadius;
       const px = this.playerPhysics.x;
       const pz = this.playerPhysics.z;
       const maxAnimDistSq = 210 * 210;
@@ -2271,6 +2331,7 @@ export class ApexRaceEngine {
         const rig = this.rivalRigs[i];
         if (!rig) continue;
         const dSq = (r.x - px) * (r.x - px) + (r.z - pz) * (r.z - pz);
+        rig.setCastShadow(rivalCastShadow && dSq < shadowCullDistSq);
         if (dSq > maxAnimDistSq) continue;
         updateCarRigAnimation(
           rig,
@@ -2291,7 +2352,6 @@ export class ApexRaceEngine {
       }
 
       // Pooled Zero-GC particle effects: titanium floor sparks + volumetric tire smoke + persistent 3D skid marks
-      const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
       this.carLightFlash = Math.max(0, this.carLightFlash - dt * 6.5);
       if (phase === 'racing') {
         const p = this.playerPhysics;
@@ -2482,6 +2542,7 @@ export class ApexRaceEngine {
       this.disposeRemoteEntity(remote);
     }
     this.remoteHumans.clear();
+    disposeSharedCarResources();
     this.scenery.dispose();
     this.textures.dispose();
     this.renderer.dispose();

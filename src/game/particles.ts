@@ -240,6 +240,11 @@ export function createRaceParticleSystem(
   let dustCursor = 0;
   let debrisCursor = 0;
   let wheelCursor = 0;
+  let activeSparks = 0;
+  let activeFlashes = 0;
+  let activeDust = 0;
+  let activeDebris = 0;
+  let activeWheels = 0;
   let totalCollisionSparksEmitted = 0;
 
   const dummy = new THREE.Object3D();
@@ -255,6 +260,11 @@ export function createRaceParticleSystem(
     dummy.position.set(0, -999, 0);
     dummy.scale.setScalar(0);
     dummy.updateMatrix();
+    activeSparks = 0;
+    activeFlashes = 0;
+    activeDust = 0;
+    activeDebris = 0;
+    activeWheels = 0;
     for (let i = 0; i < sparkCapacity; i++) {
       sparkSlots[i].active = false;
       sparkMesh.setMatrixAt(i, dummy.matrix);
@@ -319,6 +329,7 @@ export function createRaceParticleSystem(
     const idx = sparkCursor;
     sparkCursor = (sparkCursor + 1) % sparkCapacity;
     const slot = sparkSlots[idx];
+    if (!slot.active) activeSparks++;
     slot.active = true;
     slot.life = 0;
     slot.maxLife = maxLifeOverride ?? (0.28 + Math.random() * 0.26);
@@ -349,6 +360,7 @@ export function createRaceParticleSystem(
     const idx = flashCursor;
     flashCursor = (flashCursor + 1) % flashCapacity;
     const slot = flashSlots[idx];
+    if (!slot.active) activeFlashes++;
     slot.active = true;
     slot.life = 0;
     slot.maxLife = 0.14;
@@ -446,6 +458,7 @@ export function createRaceParticleSystem(
       const idx = dustCursor;
       dustCursor = (dustCursor + 1) % dustCapacity;
       const slot = dustSlots[idx];
+      if (!slot.active) activeDust++;
       slot.active = true;
       slot.life = 0;
       slot.maxLife = 0.52 + Math.random() * 0.32;
@@ -466,6 +479,7 @@ export function createRaceParticleSystem(
       const idx = debrisCursor;
       debrisCursor = (debrisCursor + 1) % debrisCapacity;
       const slot = debrisSlots[idx];
+      if (!slot.active) activeDebris++;
       slot.active = true;
       slot.life = 0;
       slot.maxLife = 0.65 + Math.random() * 0.35;
@@ -486,6 +500,7 @@ export function createRaceParticleSystem(
       const idx = wheelCursor;
       wheelCursor = (wheelCursor + 1) % wheelCapacity;
       const slot = wheelSlots[idx];
+      if (!slot.active) activeWheels++;
       slot.active = true;
       slot.life = 0;
       slot.maxLife = 5.5;
@@ -515,219 +530,227 @@ export function createRaceParticleSystem(
       if (skidMesh.instanceColor) skidMesh.instanceColor.needsUpdate = true;
     },
 
-    getActiveSparkCount: () => {
-      let active = 0;
-      for (let i = 0; i < sparkCapacity; i++) {
-        if (sparkSlots[i].active) active++;
-      }
-      return active;
-    },
+    getActiveSparkCount: () => activeSparks,
 
     getTotalCollisionSparksEmitted: () => totalCollisionSparksEmitted,
 
     update: (dt: number, cameraPos?: THREE.Vector3) => {
-      let sparkDirty = false;
-      let sparkColorDirty = false;
-      for (let i = 0; i < sparkCapacity; i++) {
-        const s = sparkSlots[i];
-        if (!s.active) continue;
-        sparkDirty = true;
-        s.life += dt;
-        if (s.life >= s.maxLife) {
-          s.active = false;
-          dummy.position.set(0, -999, 0);
-          dummy.scale.setScalar(0);
+      if (activeSparks > 0) {
+        let sparkDirty = false;
+        let sparkColorDirty = false;
+        for (let i = 0; i < sparkCapacity; i++) {
+          const s = sparkSlots[i];
+          if (!s.active) continue;
+          sparkDirty = true;
+          s.life += dt;
+          if (s.life >= s.maxLife) {
+            s.active = false;
+            activeSparks--;
+            dummy.position.set(0, -999, 0);
+            dummy.scale.setScalar(0);
+            dummy.updateMatrix();
+            sparkMesh.setMatrixAt(i, dummy.matrix);
+            continue;
+          }
+          const drag = Math.max(0, 1 - dt * 1.4);
+          s.vx *= drag;
+          s.vz *= drag;
+          s.vy -= 14.2 * dt;
+          s.px += s.vx * dt;
+          s.py += s.vy * dt;
+          s.pz += s.vz * dt;
+
+          if (s.py < 0.04 && s.vy < 0) {
+            s.py = 0.04;
+            s.vy = -s.vy * (0.42 + Math.random() * 0.24);
+            s.vx = s.vx * 0.82 + (Math.random() - 0.5) * 2.4;
+            s.vz = s.vz * 0.82 + (Math.random() - 0.5) * 2.4;
+          }
+
+          const t = s.life / s.maxLife;
+          const fade = 1 - t;
+
+          if (t < 0.28 && s.heat > 0.85) {
+            tempColor.copy(colWhiteHot).lerp(colGoldHot, t / 0.28);
+          } else {
+            const coolT = Math.min(1, Math.max(0, (t - 0.25) / 0.75));
+            tempColor.copy(colGoldHot).lerp(colEmberCool, coolT);
+          }
+          sparkMesh.setColorAt(i, tempColor);
+          sparkColorDirty = true;
+
+          const horizSpd = Math.hypot(s.vx, s.vz);
+          const totalSpd = Math.hypot(horizSpd, s.vy);
+          const velYaw = horizSpd > 0.1 ? Math.atan2(s.vx, s.vz) : s.yaw;
+          const velPitch = horizSpd > 0.1 ? -Math.atan2(s.vy, horizSpd) : 0;
+          const streakStretch = Math.min(2.8, 0.75 + totalSpd * 0.052);
+
+          dummy.position.set(s.px, s.py, s.pz);
+          dummy.rotation.set(velPitch, velYaw, 0);
+          dummy.scale.set(
+            s.scale * (0.45 + fade * 0.65),
+            s.scale * (0.45 + fade * 0.65),
+            s.scale * streakStretch * (0.45 + fade * 0.75)
+          );
           dummy.updateMatrix();
           sparkMesh.setMatrixAt(i, dummy.matrix);
-          continue;
         }
-        const drag = Math.max(0, 1 - dt * 1.4);
-        s.vx *= drag;
-        s.vz *= drag;
-        s.vy -= 14.2 * dt;
-        s.px += s.vx * dt;
-        s.py += s.vy * dt;
-        s.pz += s.vz * dt;
-
-        if (s.py < 0.04 && s.vy < 0) {
-          s.py = 0.04;
-          s.vy = -s.vy * (0.42 + Math.random() * 0.24);
-          s.vx = s.vx * 0.82 + (Math.random() - 0.5) * 2.4;
-          s.vz = s.vz * 0.82 + (Math.random() - 0.5) * 2.4;
+        if (sparkDirty) {
+          sparkMesh.instanceMatrix.needsUpdate = true;
         }
-
-        const t = s.life / s.maxLife;
-        const fade = 1 - t;
-
-        if (t < 0.28 && s.heat > 0.85) {
-          tempColor.copy(colWhiteHot).lerp(colGoldHot, t / 0.28);
-        } else {
-          const coolT = Math.min(1, Math.max(0, (t - 0.25) / 0.75));
-          tempColor.copy(colGoldHot).lerp(colEmberCool, coolT);
+        if (sparkColorDirty && sparkMesh.instanceColor) {
+          sparkMesh.instanceColor.needsUpdate = true;
         }
-        sparkMesh.setColorAt(i, tempColor);
-        sparkColorDirty = true;
-
-        const horizSpd = Math.hypot(s.vx, s.vz);
-        const totalSpd = Math.hypot(horizSpd, s.vy);
-        const velYaw = horizSpd > 0.1 ? Math.atan2(s.vx, s.vz) : s.yaw;
-        const velPitch = horizSpd > 0.1 ? -Math.atan2(s.vy, horizSpd) : 0;
-        const streakStretch = Math.min(2.8, 0.75 + totalSpd * 0.052);
-
-        dummy.position.set(s.px, s.py, s.pz);
-        dummy.rotation.set(velPitch, velYaw, 0);
-        dummy.scale.set(
-          s.scale * (0.45 + fade * 0.65),
-          s.scale * (0.45 + fade * 0.65),
-          s.scale * streakStretch * (0.45 + fade * 0.75)
-        );
-        dummy.updateMatrix();
-        sparkMesh.setMatrixAt(i, dummy.matrix);
-      }
-      if (sparkDirty) {
-        sparkMesh.instanceMatrix.needsUpdate = true;
-      }
-      if (sparkColorDirty && sparkMesh.instanceColor) {
-        sparkMesh.instanceColor.needsUpdate = true;
       }
 
-      let flashDirty = false;
-      for (let i = 0; i < flashCapacity; i++) {
-        const f = flashSlots[i];
-        if (!f.active) continue;
-        flashDirty = true;
-        f.life += dt;
-        if (f.life >= f.maxLife) {
-          f.active = false;
-          dummy.position.set(0, -999, 0);
-          dummy.scale.setScalar(0);
+      if (activeFlashes > 0) {
+        let flashDirty = false;
+        for (let i = 0; i < flashCapacity; i++) {
+          const f = flashSlots[i];
+          if (!f.active) continue;
+          flashDirty = true;
+          f.life += dt;
+          if (f.life >= f.maxLife) {
+            f.active = false;
+            activeFlashes--;
+            dummy.position.set(0, -999, 0);
+            dummy.scale.setScalar(0);
+            dummy.updateMatrix();
+            flashMesh.setMatrixAt(i, dummy.matrix);
+            continue;
+          }
+          f.px += f.vx * dt;
+          f.py += f.vy * dt;
+          f.pz += f.vz * dt;
+          const t = f.life / f.maxLife;
+          const pulse = Math.sin(t * Math.PI);
+          const sc = f.scale * (0.45 + pulse * 1.15) * (1 - t * 0.55);
+          dummy.position.set(f.px, f.py, f.pz);
+          dummy.rotation.set(f.life * 8, f.yaw + f.life * 10, f.life * 6);
+          dummy.scale.setScalar(Math.max(0.01, sc));
           dummy.updateMatrix();
           flashMesh.setMatrixAt(i, dummy.matrix);
-          continue;
         }
-        f.px += f.vx * dt;
-        f.py += f.vy * dt;
-        f.pz += f.vz * dt;
-        const t = f.life / f.maxLife;
-        const pulse = Math.sin(t * Math.PI);
-        const sc = f.scale * (0.45 + pulse * 1.15) * (1 - t * 0.55);
-        dummy.position.set(f.px, f.py, f.pz);
-        dummy.rotation.set(f.life * 8, f.yaw + f.life * 10, f.life * 6);
-        dummy.scale.setScalar(Math.max(0.01, sc));
-        dummy.updateMatrix();
-        flashMesh.setMatrixAt(i, dummy.matrix);
-      }
-      if (flashDirty) {
-        flashMesh.instanceMatrix.needsUpdate = true;
+        if (flashDirty) {
+          flashMesh.instanceMatrix.needsUpdate = true;
+        }
       }
 
-      let dustDirty = false;
-      for (let i = 0; i < dustCapacity; i++) {
-        const d = dustSlots[i];
-        if (!d.active) continue;
-        dustDirty = true;
-        d.life += dt;
-        if (d.life >= d.maxLife) {
-          d.active = false;
-          dummy.position.set(0, -999, 0);
-          dummy.scale.setScalar(0);
+      if (activeDust > 0) {
+        let dustDirty = false;
+        for (let i = 0; i < dustCapacity; i++) {
+          const d = dustSlots[i];
+          if (!d.active) continue;
+          dustDirty = true;
+          d.life += dt;
+          if (d.life >= d.maxLife) {
+            d.active = false;
+            activeDust--;
+            dummy.position.set(0, -999, 0);
+            dummy.scale.setScalar(0);
+            dummy.updateMatrix();
+            dustMesh.setMatrixAt(i, dummy.matrix);
+            continue;
+          }
+          const t = d.life / d.maxLife;
+          d.vx *= 1 - Math.min(0.9, dt * 2.2);
+          d.vz *= 1 - Math.min(0.9, dt * 2.2);
+          d.py += d.vy * dt;
+          d.px += d.vx * dt;
+          d.pz += d.vz * dt;
+          const grow = (0.55 + t * 1.65) * (1 - t * t * 0.72) * d.scale;
+          dummy.position.set(d.px, d.py, d.pz);
+          if (smokeSprite && cameraPos) {
+            dummy.lookAt(cameraPos);
+            dummy.rotateZ(d.yaw + d.life * 1.1);
+          } else {
+            dummy.rotation.set(0, d.yaw + d.life * 2, 0);
+          }
+          dummy.scale.setScalar(Math.max(0.01, grow));
           dummy.updateMatrix();
           dustMesh.setMatrixAt(i, dummy.matrix);
-          continue;
         }
-        const t = d.life / d.maxLife;
-        d.vx *= 1 - Math.min(0.9, dt * 2.2);
-        d.vz *= 1 - Math.min(0.9, dt * 2.2);
-        d.py += d.vy * dt;
-        d.px += d.vx * dt;
-        d.pz += d.vz * dt;
-        // Billow up smoothly then shrink out cleanly at the end of life
-        const grow = (0.55 + t * 1.65) * (1 - t * t * 0.72) * d.scale;
-        dummy.position.set(d.px, d.py, d.pz);
-        if (smokeSprite && cameraPos) {
-          dummy.lookAt(cameraPos);
-          dummy.rotateZ(d.yaw + d.life * 1.1);
-        } else {
-          dummy.rotation.set(0, d.yaw + d.life * 2, 0);
+        if (dustDirty) {
+          dustMesh.instanceMatrix.needsUpdate = true;
         }
-        dummy.scale.setScalar(Math.max(0.01, grow));
-        dummy.updateMatrix();
-        dustMesh.setMatrixAt(i, dummy.matrix);
-      }
-      if (dustDirty) {
-        dustMesh.instanceMatrix.needsUpdate = true;
       }
 
-      let debrisDirty = false;
-      for (let i = 0; i < debrisCapacity; i++) {
-        const b = debrisSlots[i];
-        if (!b.active) continue;
-        debrisDirty = true;
-        b.life += dt;
-        if (b.life >= b.maxLife) {
-          b.active = false;
-          dummy.position.set(0, -999, 0);
-          dummy.scale.setScalar(0);
+      if (activeDebris > 0) {
+        let debrisDirty = false;
+        for (let i = 0; i < debrisCapacity; i++) {
+          const b = debrisSlots[i];
+          if (!b.active) continue;
+          debrisDirty = true;
+          b.life += dt;
+          if (b.life >= b.maxLife) {
+            b.active = false;
+            activeDebris--;
+            dummy.position.set(0, -999, 0);
+            dummy.scale.setScalar(0);
+            dummy.updateMatrix();
+            debrisMesh.setMatrixAt(i, dummy.matrix);
+            continue;
+          }
+          b.vy -= 14.5 * dt;
+          b.px += b.vx * dt;
+          b.py += b.vy * dt;
+          b.pz += b.vz * dt;
+          if (b.py < 0.05 && b.vy < 0) {
+            b.py = 0.05;
+            b.vy = -b.vy * 0.42;
+            b.vx *= 0.72;
+            b.vz *= 0.72;
+          }
+          const fade = 1 - Math.pow(b.life / b.maxLife, 2);
+          dummy.position.set(b.px, b.py, b.pz);
+          dummy.rotation.set(b.life * 11.5 + b.yaw, b.yaw + b.life * 8.2, b.life * 14.0);
+          dummy.scale.setScalar(Math.max(0.01, b.scale * fade));
           dummy.updateMatrix();
           debrisMesh.setMatrixAt(i, dummy.matrix);
-          continue;
         }
-        b.vy -= 14.5 * dt;
-        b.px += b.vx * dt;
-        b.py += b.vy * dt;
-        b.pz += b.vz * dt;
-        if (b.py < 0.05 && b.vy < 0) {
-          b.py = 0.05;
-          b.vy = -b.vy * 0.42;
-          b.vx *= 0.72;
-          b.vz *= 0.72;
+        if (debrisDirty) {
+          debrisMesh.instanceMatrix.needsUpdate = true;
         }
-        const fade = 1 - Math.pow(b.life / b.maxLife, 2);
-        dummy.position.set(b.px, b.py, b.pz);
-        dummy.rotation.set(b.life * 11.5 + b.yaw, b.yaw + b.life * 8.2, b.life * 14.0);
-        dummy.scale.setScalar(Math.max(0.01, b.scale * fade));
-        dummy.updateMatrix();
-        debrisMesh.setMatrixAt(i, dummy.matrix);
-      }
-      if (debrisDirty) {
-        debrisMesh.instanceMatrix.needsUpdate = true;
       }
 
-      let wheelDirty = false;
-      for (let i = 0; i < wheelCapacity; i++) {
-        const w = wheelSlots[i];
-        if (!w.active) continue;
-        wheelDirty = true;
-        w.life += dt;
-        if (w.life >= w.maxLife) {
-          w.active = false;
-          dummy.position.set(0, -999, 0);
-          dummy.scale.setScalar(0);
+      if (activeWheels > 0) {
+        let wheelDirty = false;
+        for (let i = 0; i < wheelCapacity; i++) {
+          const w = wheelSlots[i];
+          if (!w.active) continue;
+          wheelDirty = true;
+          w.life += dt;
+          if (w.life >= w.maxLife) {
+            w.active = false;
+            activeWheels--;
+            dummy.position.set(0, -999, 0);
+            dummy.scale.setScalar(0);
+            dummy.updateMatrix();
+            wheelMesh.setMatrixAt(i, dummy.matrix);
+            rimMesh.setMatrixAt(i, dummy.matrix);
+            continue;
+          }
+          w.vy -= 16.5 * dt;
+          w.px += w.vx * dt;
+          w.py += w.vy * dt;
+          w.pz += w.vz * dt;
+          if (w.py < 0.355 && w.vy < 0) {
+            w.py = 0.355;
+            w.vy = -w.vy * 0.64;
+            w.vx *= 0.86;
+            w.vz *= 0.86;
+          }
+          dummy.position.set(w.px, w.py, w.pz);
+          dummy.rotation.set(w.life * 16.5, w.yaw + w.life * 4.2, Math.sin(w.life * 9.0) * 0.65);
+          dummy.scale.setScalar(w.scale);
           dummy.updateMatrix();
           wheelMesh.setMatrixAt(i, dummy.matrix);
           rimMesh.setMatrixAt(i, dummy.matrix);
-          continue;
         }
-        w.vy -= 16.5 * dt;
-        w.px += w.vx * dt;
-        w.py += w.vy * dt;
-        w.pz += w.vz * dt;
-        if (w.py < 0.355 && w.vy < 0) {
-          w.py = 0.355;
-          w.vy = -w.vy * 0.64;
-          w.vx *= 0.86;
-          w.vz *= 0.86;
+        if (wheelDirty) {
+          wheelMesh.instanceMatrix.needsUpdate = true;
+          rimMesh.instanceMatrix.needsUpdate = true;
         }
-        dummy.position.set(w.px, w.py, w.pz);
-        dummy.rotation.set(w.life * 16.5, w.yaw + w.life * 4.2, Math.sin(w.life * 9.0) * 0.65);
-        dummy.scale.setScalar(w.scale);
-        dummy.updateMatrix();
-        wheelMesh.setMatrixAt(i, dummy.matrix);
-        rimMesh.setMatrixAt(i, dummy.matrix);
-      }
-      if (wheelDirty) {
-        wheelMesh.instanceMatrix.needsUpdate = true;
-        rimMesh.instanceMatrix.needsUpdate = true;
       }
     },
 
