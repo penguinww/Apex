@@ -1,12 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  FH5_OPTIMAL_VISUAL_SETTINGS,
   GRAPHICS_PRESETS,
   GRAPHICS_QUALITY_LIST,
   computeAdaptiveDprScale,
   getNextGraphicsQuality,
   resolveInitialGraphicsQuality,
 } from './graphics';
+
+test('FH5 optimal visual calibration matches recommended brightness, saturation, sharpness, AF, SSAO & lens settings', () => {
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.sdrBrightness, 50);
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.hdrBrightnessNits, 150);
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.hdrSaturation, 118);
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.sharpness, 0.35);
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.anisotropy, 16);
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.motionBlur, 'off');
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.ssaoQuality, 'high');
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.lensEffects, 'medium');
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.nightShadows, true);
+  assert.equal(FH5_OPTIMAL_VISUAL_SETTINGS.highContrastUi, true);
+});
 
 test('Graphics presets scale monotonically from medium -> high -> ultra', () => {
   const med = GRAPHICS_PRESETS.medium;

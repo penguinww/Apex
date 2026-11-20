@@ -454,7 +454,7 @@ export function createProceduralTextures(
   maxAnisotropy: number,
   isMobile = false
 ): ProceduralTextureSet {
-  const aniso = Math.min(isMobile ? 8 : 16, Math.max(1, maxAnisotropy));
+  const aniso = Math.min(16, Math.max(1, maxAnisotropy));
   const rng = createSeededRng(90210);
   const hit = newHit();
   const hit2 = newHit();
@@ -1530,12 +1530,34 @@ export function createProceduralTextures(
   const sponsorAlbedo = configureTex(new THREE.CanvasTexture(sc), aniso, { srgb: true });
 
   // ======================================================================
-  // 12. CONTACT SHADOW: smooth gaussian-like falloff
+  // 12. CONTACT SHADOW: High-SSAO full-chassis floor + 4-wheel occlusion map
   // ======================================================================
   const [shc] = paintCanvas(128, 256, (_u, _v, x, y, o) => {
-    const d = Math.hypot(x + 0.5 - 64, y + 0.5 - 128) / 64;
-    const t = smooth01((d - 0.12) / 0.88);
-    const a = d >= 1 ? 0 : 0.82 * Math.pow(1 - t, 1.15);
+    // Normalized [-1, 1] across the 2.45m x 5.45m car footprint
+    const nx = (x + 0.5 - 64) / 60;
+    const ny = (y + 0.5 - 128) / 122;
+
+    // Main underbody + sidepod + wing silhouette ellipse
+    const bodyDist = Math.hypot(nx / 0.72, ny / 0.92);
+    const bodyCore = bodyDist >= 1 ? 0 : 0.78 * Math.pow(1 - smooth01((bodyDist - 0.22) / 0.78), 1.3);
+
+    // Broad soft ambient penumbra around the car
+    const outerDist = Math.hypot(nx / 0.98, ny / 1.0);
+    const outerSoft = outerDist >= 1 ? 0 : 0.34 * Math.pow(1 - smooth01(outerDist), 1.6);
+
+    // 4 deep wheel-well / tire contact patches (front & rear axles)
+    const wheelPatch = (wx: number, wy: number) => {
+      const wd = Math.hypot((nx - wx) / 0.28, (ny - wy) / 0.20);
+      return wd >= 1 ? 0 : 0.72 * Math.pow(1 - smooth01(wd), 1.4);
+    };
+    const wheels = Math.max(
+      wheelPatch(-0.62, -0.52),
+      wheelPatch(0.62, -0.52),
+      wheelPatch(-0.66, 0.54),
+      wheelPatch(0.66, 0.54)
+    );
+
+    const a = clamp01(Math.max(bodyCore, wheels) + outerSoft * (1 - bodyCore));
     o[0] = 0;
     o[1] = 0;
     o[2] = 0;

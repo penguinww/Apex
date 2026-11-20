@@ -326,7 +326,7 @@ function getSharedCarResources(
     map: textures.contactShadow,
     transparent: true,
     depthWrite: false,
-    opacity: 0.88,
+    opacity: 0.94,
   });
 
   const rotorGeo = new THREE.CylinderGeometry(0.17, 0.17, 0.032, 16);

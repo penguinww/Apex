@@ -429,7 +429,7 @@ export class ApexRaceEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = 1.04;
     const targetDpr = this.computeTargetDpr();
     const initW = container.clientWidth || window.innerWidth;
     const initH = Math.max(1, container.clientHeight || window.innerHeight);
@@ -447,10 +447,10 @@ export class ApexRaceEngine {
     this.camera = new THREE.PerspectiveCamera(56, aspect, 0.12, 7600);
     this.scene.add(this.camera);
 
-    this.hemiLight = new THREE.HemisphereLight(0xd2e7ff, 0x3b542a, 0.84);
+    this.hemiLight = new THREE.HemisphereLight(0xd2e7ff, 0x3b542a, 0.78);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff1d0, 2.40);
+    this.sunLight = new THREE.DirectionalLight(0xfff1d0, 2.35);
     this.sunLight.position.set(180, 290, 140);
     this.sunLight.castShadow = gfxCfg.shadowsEnabled && !this.isSoftwareGl;
     const shadowRes = this.isSoftwareGl
@@ -466,8 +466,8 @@ export class ApexRaceEngine {
     this.sunLight.shadow.camera.bottom = -frustumHalf;
     this.sunLight.shadow.camera.near = 20;
     this.sunLight.shadow.camera.far = 750;
-    this.sunLight.shadow.bias = -0.00032;
-    this.sunLight.shadow.normalBias = 0.015;
+    this.sunLight.shadow.bias = -0.0003;
+    this.sunLight.shadow.normalBias = 0.018;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -941,12 +941,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0x6688c4);
       this.hemiLight.groundColor.setHex(0x131b29);
-      this.hemiLight.intensity = 0.90;
+      this.hemiLight.intensity = 0.88;
       this.sunLight.color.setHex(0xd4e4ff);
-      this.sunLight.intensity = 1.35;
+      this.sunLight.intensity = 1.38;
       this.rimLight.color.setHex(0x46a4f0);
       this.rimLight.intensity = 0.62;
-      this.scene.environmentIntensity = 0.92;
+      this.scene.environmentIntensity = 0.90;
       this.scenery.setFloodlights(3.2);
     } else if (preset === 'golden') {
       const fogColor = 0xe4a26c;
@@ -954,12 +954,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xf6cca2);
       this.hemiLight.groundColor.setHex(0x333620);
-      this.hemiLight.intensity = 0.80;
+      this.hemiLight.intensity = 0.74;
       this.sunLight.color.setHex(0xffb45a);
-      this.sunLight.intensity = 2.55;
+      this.sunLight.intensity = 2.45;
       this.rimLight.color.setHex(0x7e99e0);
-      this.rimLight.intensity = 0.55;
-      this.scene.environmentIntensity = 0.88;
+      this.rimLight.intensity = 0.52;
+      this.scene.environmentIntensity = 0.86;
       this.scenery.setFloodlights(2.0);
     } else if (preset === 'desert') {
       const fogColor = 0xe5cfa8;
@@ -967,12 +967,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xfaecd2);
       this.hemiLight.groundColor.setHex(0x846743);
-      this.hemiLight.intensity = 0.86;
+      this.hemiLight.intensity = 0.76;
       this.sunLight.color.setHex(0xfff1d0);
-      this.sunLight.intensity = 2.50;
+      this.sunLight.intensity = 2.32;
       this.rimLight.color.setHex(0x9ec4e8);
-      this.rimLight.intensity = 0.46;
-      this.scene.environmentIntensity = 0.86;
+      this.rimLight.intensity = 0.44;
+      this.scene.environmentIntensity = 0.82;
       this.scenery.setFloodlights(0.3);
     } else if (preset === 'coastal') {
       const fogColor = 0xc2e2f6;
@@ -980,12 +980,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xcce8fa);
       this.hemiLight.groundColor.setHex(0x33584f);
-      this.hemiLight.intensity = 0.88;
+      this.hemiLight.intensity = 0.82;
       this.sunLight.color.setHex(0xfff2d6);
-      this.sunLight.intensity = 2.45;
+      this.sunLight.intensity = 2.38;
       this.rimLight.color.setHex(0x7abef0);
-      this.rimLight.intensity = 0.52;
-      this.scene.environmentIntensity = 0.88;
+      this.rimLight.intensity = 0.50;
+      this.scene.environmentIntensity = 0.86;
       this.scenery.setFloodlights(0.35);
     } else {
       const fogColor = 0xbad4ea;
@@ -993,12 +993,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xc4dff8);
       this.hemiLight.groundColor.setHex(0x395426);
-      this.hemiLight.intensity = 0.84;
+      this.hemiLight.intensity = 0.78;
       this.sunLight.color.setHex(0xffeecc);
-      this.sunLight.intensity = 2.40;
+      this.sunLight.intensity = 2.35;
       this.rimLight.color.setHex(0x88b4e8);
-      this.rimLight.intensity = 0.50;
-      this.scene.environmentIntensity = 0.88;
+      this.rimLight.intensity = 0.48;
+      this.scene.environmentIntensity = 0.86;
       this.scenery.setFloodlights(0.5);
     }
 
