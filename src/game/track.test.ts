@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import * as THREE from 'three';
 import {
   GRID_SLOTS,
   SHOWCASE_SPOTS,
@@ -17,6 +18,8 @@ import {
 import { TRACK_CATALOG } from './tracksCatalog';
 import { SHOWCASE_LIVERIES } from './liveries';
 import { CAR_SERIES_LIST, CAR_SERIES_SPECS } from './carFactory';
+import { buildCircuitLandmarks } from './landmarks';
+import type { ProceduralTextureSet } from './textures';
 
 test('Silverstone default track uses real 5.891 km layout with 440 samples', () => {
   assert.equal(TRACK.samples.length, 440);
@@ -93,4 +96,37 @@ test('All 11 real 2026 team liveries and 4 series car shapes (F4->F1) are config
   assert.equal(CAR_SERIES_SPECS.f4.hasHalo, false);
   assert.equal(CAR_SERIES_SPECS.f1.hasHalo, true);
   assert.ok(CAR_SERIES_SPECS.f4.bodyScale[0] < CAR_SERIES_SPECS.f1.bodyScale[0]);
+});
+
+test('All 25 circuits build dedicated real-life hero landmarks and universal FIA structures cleanly', () => {
+  const tex = new THREE.Texture();
+  const mockTextures = {
+    concreteAlbedo: tex,
+    concreteNormal: tex,
+    buildingDayAlbedo: tex,
+    buildingNightAlbedo: tex,
+  } as unknown as ProceduralTextureSet;
+
+  for (const entry of TRACK_CATALOG) {
+    const filePath = path.join(process.cwd(), 'public', 'assets', 'tracks', `${entry.slug}.json`);
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Partial<TrackData>;
+    const track = normalizeTrackData(raw, entry.slug);
+
+    const parent = new THREE.Group();
+    const disposables: Array<{ dispose: () => void }> = [];
+    const animate = buildCircuitLandmarks(parent, track, entry, mockTextures, -0.38, disposables, true);
+
+    assert.ok(parent.getObjectByName(`HeroLandmark_${entry.slug}`), `${entry.slug} missing HeroLandmark`);
+    assert.ok(parent.getObjectByName('Landmark_FIATimingTower'), `${entry.slug} missing FIA Timing Tower`);
+    assert.ok(parent.getObjectByName('Landmark_FIAMedicalHelipad'), `${entry.slug} missing FIA Medical Helipad`);
+    assert.ok(parent.getObjectByName('Landmark_BroadcastCompound'), `${entry.slug} missing Broadcast Compound`);
+    assert.ok(
+      (parent.getObjectByName(`HeroLandmark_${entry.slug}`)?.children.length ?? 0) >= 1,
+      `${entry.slug} HeroLandmark must contain real-life structures`
+    );
+
+    animate(1.5);
+    disposables.forEach((d) => d.dispose());
+  }
+  tex.dispose();
 });

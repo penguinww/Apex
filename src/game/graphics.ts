@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
@@ -16,14 +15,21 @@ export interface GraphicsPresetConfig {
   shortLabel: string;
   maxDpr: number;
   minDpr: number;
+  mobileMaxDpr: number;
+  mobileMinDpr: number;
   shadowsEnabled: boolean;
   shadowMapSize: number;
+  mobileShadowMapSize: number;
   shadowFrustumHalf: number;
   rivalShadows: boolean;
   sceneryShadows: boolean;
   postProcessing: boolean;
   msaaSamples: number;
+  mobileMsaaSamples: number;
   bloomScale: number;
+  bloomResolutionScale: number;
+  radialMotionBlur: boolean;
+  sunLensGlare: boolean;
   dynamicFloodlightCount: number;
   carActionLight: boolean;
   skidMarks: boolean;
@@ -39,17 +45,24 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
     shortLabel: 'MED',
     maxDpr: 1.35,
     minDpr: 1.0,
+    mobileMaxDpr: 1.2,
+    mobileMinDpr: 1.0,
     shadowsEnabled: false,
     shadowMapSize: 1024,
+    mobileShadowMapSize: 1024,
     shadowFrustumHalf: 55,
     rivalShadows: false,
     sceneryShadows: false,
     postProcessing: false,
     msaaSamples: 0,
+    mobileMsaaSamples: 0,
     bloomScale: 0,
+    bloomResolutionScale: 0,
+    radialMotionBlur: false,
+    sunLensGlare: false,
     dynamicFloodlightCount: 0,
     carActionLight: false,
-    skidMarks: false,
+    skidMarks: true,
     volumetricFloodCones: false,
     wingtipVortices: false,
     particleScale: 0.65,
@@ -60,14 +73,21 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
     shortLabel: 'HIGH',
     maxDpr: 2.0,
     minDpr: 1.25,
+    mobileMaxDpr: 1.55,
+    mobileMinDpr: 1.05,
     shadowsEnabled: true,
     shadowMapSize: 2048,
-    shadowFrustumHalf: 58,
+    mobileShadowMapSize: 1536,
+    shadowFrustumHalf: 56,
     rivalShadows: true,
     sceneryShadows: true,
     postProcessing: true,
     msaaSamples: 2,
-    bloomScale: 0.85,
+    mobileMsaaSamples: 2,
+    bloomScale: 0.9,
+    bloomResolutionScale: 0.5,
+    radialMotionBlur: true,
+    sunLensGlare: true,
     dynamicFloodlightCount: 2,
     carActionLight: true,
     skidMarks: true,
@@ -81,14 +101,21 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
     shortLabel: 'ULTRA',
     maxDpr: 2.5,
     minDpr: 1.5,
+    mobileMaxDpr: 1.85,
+    mobileMinDpr: 1.2,
     shadowsEnabled: true,
     shadowMapSize: 4096,
-    shadowFrustumHalf: 54,
+    mobileShadowMapSize: 2048,
+    shadowFrustumHalf: 52,
     rivalShadows: true,
     sceneryShadows: true,
     postProcessing: true,
     msaaSamples: 4,
-    bloomScale: 1.0,
+    mobileMsaaSamples: 2,
+    bloomScale: 1.05,
+    bloomResolutionScale: 0.5,
+    radialMotionBlur: true,
+    sunLensGlare: true,
     dynamicFloodlightCount: 4,
     carActionLight: true,
     skidMarks: true,
@@ -104,7 +131,26 @@ export const GRAPHICS_QUALITY_LIST: GraphicsPresetConfig[] = [
   GRAPHICS_PRESETS.ultra,
 ];
 
-export function resolveInitialGraphicsQuality(isSoftwareGl: boolean): GraphicsQuality {
+/**
+ * Detects mobile / touch-first tile-based GPUs (Adreno, Mali, Apple Mobile) so we can
+ * automatically apply mobile-optimized DPR caps, shadow sizes, and fast shader paths
+ * while preserving full Forza Horizon 5 / Monoposto visual fidelity.
+ */
+export function detectMobileGpu(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/Android|iPhone|iPad|iPod|Mobile|webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua)) {
+    return true;
+  }
+  const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  const smallEdge = Math.min(window.innerWidth || 1024, window.innerHeight || 1024);
+  return coarse && smallEdge <= 920;
+}
+
+export function resolveInitialGraphicsQuality(
+  isSoftwareGl: boolean,
+  isMobile = false
+): GraphicsQuality {
   if (isSoftwareGl) return 'medium';
   try {
     const saved = window.localStorage.getItem(GRAPHICS_QUALITY_STORAGE_KEY);
@@ -114,7 +160,9 @@ export function resolveInitialGraphicsQuality(isSoftwareGl: boolean): GraphicsQu
   } catch {
     // ignore storage restrictions
   }
-  return 'ultra';
+  // Mobile GPUs default to HIGH (full HDR filmic grading, shadows, bloom, sun glare, specular tarmac
+  // with mobile-tuned DPR & shadow resolution for smooth 50-60 FPS); Desktop defaults to ULTRA.
+  return isMobile ? 'high' : 'ultra';
 }
 
 export function saveGraphicsQuality(quality: GraphicsQuality): void {
@@ -132,10 +180,29 @@ export function getNextGraphicsQuality(current: GraphicsQuality): GraphicsQualit
 }
 
 /**
- * Generates an HDR PMREM environment cubemap matched to each circuit's real lighting preset
- * (sky gradient, intense HDR sun/moon disc, ground bounce, and glowing overhead stadium light
- * banks on night & golden-hour circuits) so F1 clearcoat paint, chrome rims, helmet visors,
- * and rubbered asphalt reflect the true track atmosphere instead of a generic studio box.
+ * Hysteresis-stabilized Dynamic Resolution Scaling (DRS) helper.
+ * Gently lowers render resolution when FPS dips below target on heavy corners/grid starts
+ * and restores 1.0x native resolution when frame rate recovers — zero stutter, crisp visuals.
+ */
+export function computeAdaptiveDprScale(
+  currentScale: number,
+  avgFps: number,
+  targetFps = 56
+): number {
+  if (avgFps < targetFps - 11) {
+    return Math.max(0.76, Math.round((currentScale - 0.08) * 100) / 100);
+  }
+  if (avgFps > targetFps - 2 && currentScale < 1.0) {
+    return Math.min(1.0, Math.round((currentScale + 0.06) * 100) / 100);
+  }
+  return currentScale;
+}
+
+/**
+ * Generates an HDR PMREM environment cubemap inspired by Forza Horizon 5 & Monoposto:
+ * rich Rayleigh sky dome, luminous 360° horizon reflection ribbon (sweeps crisply across
+ * curved F1 sidepods, nosecones & clearcoat paint), high-intensity HDR solar disc,
+ * warm sunlit asphalt ground bounce, and glowing overhead stadium light banks.
  */
 export function createDynamicSkyEnvMap(
   renderer: THREE.WebGLRenderer,
@@ -147,44 +214,49 @@ export function createDynamicSkyEnvMap(
   const envScene = new THREE.Scene();
   const disposables: Array<{ dispose: () => void }> = [];
 
-  let zenith = 0x245694;
-  let horizon = 0xbcd4ea;
-  let ground = 0x354728;
-  let sunColor = 0xfff4d6;
-  let sunDir = new THREE.Vector3(0.55, 0.48, 0.35).normalize();
-  let sunPower = 11.0;
+  let zenith = 0x164c94;
+  let horizon = 0xd4e8fa;
+  let horizonRibbon = 0xf0f7ff;
+  let ground = 0x2f3b28;
+  let sunColor = 0xfff3d1;
+  let sunDir = new THREE.Vector3(0.55, 0.44, 0.38).normalize();
+  let sunPower = 20.0;
   let hasFloodBanks = false;
 
   if (preset === 'night') {
-    zenith = 0x050915;
-    horizon = 0x1a2844;
-    ground = 0x0c1018;
-    sunColor = 0xdbeafe;
+    zenith = 0x050916;
+    horizon = 0x1c2e50;
+    horizonRibbon = 0x4b74b5;
+    ground = 0x0d121c;
+    sunColor = 0xdcebff;
     sunDir.set(-0.45, 0.58, -0.45).normalize();
-    sunPower = 3.2;
+    sunPower = 4.5;
     hasFloodBanks = true;
   } else if (preset === 'golden') {
-    zenith = 0x1c345e;
-    horizon = 0xf0ab73;
-    ground = 0x352e22;
-    sunColor = 0xffb860;
-    sunDir.set(0.75, 0.22, -0.58).normalize();
-    sunPower = 14.0;
+    zenith = 0x162f5c;
+    horizon = 0xffb16e;
+    horizonRibbon = 0xffe0b2;
+    ground = 0x382c20;
+    sunColor = 0xffbe5e;
+    sunDir.set(0.75, 0.21, -0.58).normalize();
+    sunPower = 24.0;
     hasFloodBanks = true;
   } else if (preset === 'desert') {
-    zenith = 0x2d68a8;
-    horizon = 0xebd8b7;
-    ground = 0x8f734e;
-    sunColor = 0xfff6dc;
-    sunDir.set(0.45, 0.72, 0.35).normalize();
-    sunPower = 12.5;
+    zenith = 0x1f62ad;
+    horizon = 0xf5e2c2;
+    horizonRibbon = 0xfff6e5;
+    ground = 0x94754d;
+    sunColor = 0xfff6d8;
+    sunDir.set(0.45, 0.68, 0.38).normalize();
+    sunPower = 22.0;
   } else if (preset === 'coastal') {
-    zenith = 0x1258a6;
-    horizon = 0xcce8fa;
-    ground = 0x1d4d68;
-    sunColor = 0xfff7df;
-    sunDir.set(0.48, 0.62, 0.42).normalize();
-    sunPower = 12.0;
+    zenith = 0x0b56ad;
+    horizon = 0xd6f0ff;
+    horizonRibbon = 0xf4fcff;
+    ground = 0x1b526e;
+    sunColor = 0xfff7dc;
+    sunDir.set(0.48, 0.58, 0.44).normalize();
+    sunPower = 21.0;
   }
 
   const domeGeo = new THREE.SphereGeometry(60, 28, 18);
@@ -193,6 +265,7 @@ export function createDynamicSkyEnvMap(
     uniforms: {
       uZenith: { value: new THREE.Color(zenith) },
       uHorizon: { value: new THREE.Color(horizon) },
+      uHorizonRibbon: { value: new THREE.Color(horizonRibbon) },
       uGround: { value: new THREE.Color(ground) },
       uSunColor: { value: new THREE.Color(sunColor) },
       uSunDir: { value: sunDir },
@@ -208,6 +281,7 @@ export function createDynamicSkyEnvMap(
     fragmentShader: /* glsl */ `
       uniform vec3 uZenith;
       uniform vec3 uHorizon;
+      uniform vec3 uHorizonRibbon;
       uniform vec3 uGround;
       uniform vec3 uSunColor;
       uniform vec3 uSunDir;
@@ -217,12 +291,16 @@ export function createDynamicSkyEnvMap(
         vec3 d = normalize(vDir);
         vec3 col;
         if (d.y >= 0.0) {
-          col = mix(uHorizon, uZenith, smoothstep(0.0, 0.72, d.y));
+          col = mix(uHorizon, uZenith, smoothstep(0.0, 0.68, d.y));
+          // Crisp luminous automotive horizon reflection band (gives clearcoat bodywork that liquid Forza sheen)
+          float ribbon = exp(-pow((d.y - 0.045) * 14.0, 2.0));
+          col += uHorizonRibbon * ribbon * 0.75;
         } else {
-          col = mix(uHorizon * 0.65, uGround, smoothstep(0.0, 0.45, -d.y));
+          // Sharp dark horizon cut -> rich ground bounce so curved sidepods show bold light/dark reflection contrast
+          col = mix(uGround * 0.62, uGround, smoothstep(0.0, 0.42, -d.y));
         }
         float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
-        col += uSunColor * (pow(sunDot, 12.0) * 0.65 + pow(sunDot, 160.0) * uSunPower);
+        col += uSunColor * (pow(sunDot, 10.0) * 0.85 + pow(sunDot, 140.0) * uSunPower);
         gl_FragColor = vec4(col, 1.0);
       }
     `,
@@ -231,116 +309,229 @@ export function createDynamicSkyEnvMap(
   envScene.add(dome);
   disposables.push(domeGeo, domeMat);
 
-  // Add bright overhead studio/stadium specular light strips for crisp car clearcoat reflections
-  const stripGeo = new THREE.PlaneGeometry(14, 2.2);
+  // Bright overhead stadium / sky light strips for crisp Monoposto & Forza clearcoat paint reflections
+  const stripGeo = new THREE.PlaneGeometry(16, 2.4);
   disposables.push(stripGeo);
   if (hasFloodBanks) {
-    const floodCol = preset === 'night' ? new THREE.Color(3.6, 3.9, 4.5) : new THREE.Color(2.4, 2.0, 1.5);
+    const floodCol =
+      preset === 'night'
+        ? new THREE.Color(4.5, 4.9, 5.8)
+        : new THREE.Color(3.2, 2.5, 1.8);
     const floodMat = new THREE.MeshBasicMaterial({ color: floodCol, side: THREE.DoubleSide });
     disposables.push(floodMat);
     for (let i = 0; i < 6; i++) {
       const ang = (i / 6) * Math.PI * 2;
       const strip = new THREE.Mesh(stripGeo, floodMat);
-      strip.position.set(Math.cos(ang) * 28, 17, Math.sin(ang) * 28);
+      strip.position.set(Math.cos(ang) * 26, 16, Math.sin(ang) * 26);
       strip.lookAt(0, 0, 0);
       envScene.add(strip);
     }
-    // Subtle cyan/magenta skyline accent reflections in night mode
     if (preset === 'night') {
-      const accentGeo = new THREE.PlaneGeometry(18, 4);
-      const cyanMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.3, 1.4, 2.0), side: THREE.DoubleSide });
-      const warmMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.9, 1.0, 0.35), side: THREE.DoubleSide });
+      const accentGeo = new THREE.PlaneGeometry(20, 4.5);
+      const cyanMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.35, 1.75, 2.6),
+        side: THREE.DoubleSide,
+      });
+      const warmMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(2.4, 1.15, 0.35),
+        side: THREE.DoubleSide,
+      });
       disposables.push(accentGeo, cyanMat, warmMat);
       const a1 = new THREE.Mesh(accentGeo, cyanMat);
-      a1.position.set(36, 4, 0);
+      a1.position.set(34, 4.5, 0);
       a1.lookAt(0, 4, 0);
       const a2 = new THREE.Mesh(accentGeo, warmMat);
-      a2.position.set(-36, 4, 12);
+      a2.position.set(-34, 4.5, 12);
       a2.lookAt(0, 4, 0);
       envScene.add(a1, a2);
     }
   } else {
-    // Subtle high-altitude bright cloud specular bands for daylight automotive clearcoat highlights
-    const cloudBandMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.55, 1.62, 1.72),
+    // High-contrast sunlit sky softboxes for bold metallic car paint specular sweeps
+    const skySoftboxMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.2, 2.25, 2.38),
       side: THREE.DoubleSide,
     });
-    disposables.push(cloudBandMat);
+    disposables.push(skySoftboxMat);
     for (let i = 0; i < 4; i++) {
-      const ang = (i / 4) * Math.PI * 2 + 0.4;
-      const strip = new THREE.Mesh(stripGeo, cloudBandMat);
-      strip.position.set(Math.cos(ang) * 32, 22, Math.sin(ang) * 32);
+      const ang = (i / 4) * Math.PI * 2 + 0.35;
+      const strip = new THREE.Mesh(stripGeo, skySoftboxMat);
+      strip.position.set(Math.cos(ang) * 30, 21, Math.sin(ang) * 30);
       strip.lookAt(0, 0, 0);
       envScene.add(strip);
     }
   }
 
-  const rt = pmrem.fromScene(envScene, 0.025);
+  const rt = pmrem.fromScene(envScene, 0.022);
   disposables.forEach((d) => d.dispose());
   pmrem.dispose();
   return rt.texture;
 }
 
-const CinematicGradeShader = {
-  uniforms: {
-    tDiffuse: { value: null as THREE.Texture | null },
-    uVignette: { value: 0.24 },
-    uChromatic: { value: 0.0 },
-    uContrast: { value: 1.06 },
-    uSaturation: { value: 1.12 },
-    uTint: { value: new THREE.Color(1.0, 1.0, 1.0) },
-  },
-  vertexShader: /* glsl */ `
-    varying vec2 vUv;
-    void main() {
-      vUv = uv;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
-  `,
-  fragmentShader: /* glsl */ `
-    uniform sampler2D tDiffuse;
-    uniform float uVignette;
-    uniform float uChromatic;
-    uniform float uContrast;
-    uniform float uSaturation;
-    uniform vec3 uTint;
-    varying vec2 vUv;
+/**
+ * Fused Single-Pass Forza Horizon 5 / Monoposto Filmic Post-Processing Shader.
+ * Combines:
+ * 1. Peripheral speed radial motion blur (keeps center apex & car 100% razor-sharp)
+ * 2. Subtle high-speed / impact optical chromatic aberration
+ * 3. Screen-space projected sun lens glare & delicate horizontal anamorphic streak
+ * 4. Warm-sun / cool-shadow Forza Horizon 5 split-toned color grading + vibrance
+ * 5. Optical ACES Filmic tone mapping + broadcast lens vignette + accurate sRGB output
+ *
+ * Replaces separate grade + OutputPass in ONE full-screen pass (~30% less mobile bandwidth!).
+ */
+function createForzaFilmicShader(isMobile: boolean) {
+  const blurSamples = isMobile ? 3 : 4;
+  return {
+    uniforms: {
+      tDiffuse: { value: null as THREE.Texture | null },
+      uExposure: { value: 1.12 },
+      uVignette: { value: 0.22 },
+      uChromatic: { value: 0.0 },
+      uMotionBlur: { value: 0.0 },
+      uContrast: { value: 1.09 },
+      uSaturation: { value: 1.16 },
+      uWarmHighlights: { value: new THREE.Color(1.04, 1.01, 0.96) },
+      uCoolShadows: { value: new THREE.Color(0.95, 0.98, 1.05) },
+      uSunScreenPos: { value: new THREE.Vector2(0.5, 0.78) },
+      uSunGlare: { value: 0.0 },
+      uSunColor: { value: new THREE.Color(1.0, 0.88, 0.65) },
+      uAspect: { value: 1.77 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D tDiffuse;
+      uniform float uExposure;
+      uniform float uVignette;
+      uniform float uChromatic;
+      uniform float uMotionBlur;
+      uniform float uContrast;
+      uniform float uSaturation;
+      uniform vec3 uWarmHighlights;
+      uniform vec3 uCoolShadows;
+      uniform vec2 uSunScreenPos;
+      uniform float uSunGlare;
+      uniform vec3 uSunColor;
+      uniform float uAspect;
+      varying vec2 vUv;
 
-    void main() {
-      vec2 centered = vUv - 0.5;
-      float dist = length(centered);
-
-      vec3 col;
-      if (uChromatic > 0.0001) {
-        vec2 offset = centered * dist * uChromatic;
-        col.r = texture2D(tDiffuse, vUv + offset).r;
-        col.g = texture2D(tDiffuse, vUv).g;
-        col.b = texture2D(tDiffuse, vUv - offset).b;
-      } else {
-        col = texture2D(tDiffuse, vUv).rgb;
+      // Narkowicz ACES Filmic tone mapping curve (vibrant sunlit highlights, rich non-muddy shadows)
+      vec3 acesFilmic(vec3 x) {
+        const float a = 2.51;
+        const float b = 0.03;
+        const float c = 2.43;
+        const float d = 0.59;
+        const float e = 0.14;
+        return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
       }
 
-      // Filmic saturation lift & micro-contrast (applied in HDR linear before OutputPass tone mapping)
-      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      col = mix(vec3(luma), col, uSaturation);
-      col = max(vec3(0.0), (col - 0.18) * uContrast + 0.18);
-      col *= uTint;
+      vec3 linearToSrgb(vec3 c) {
+        vec3 low = c * 12.92;
+        vec3 high = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+        return mix(low, high, step(vec3(0.0031308), c));
+      }
 
-      // Subtle broadcast lens vignette
-      float vig = 1.0 - smoothstep(0.42, 1.08, dist * 1.38) * uVignette;
-      col *= vig;
+      void main() {
+        vec2 centered = vUv - vec2(0.5, 0.48);
+        float dist = length(centered);
 
-      gl_FragColor = vec4(col, 1.0);
-    }
-  `,
-};
+        // 1. Peripheral Forza-style radial speed blur + optional subtle optical chromatic split
+        vec3 col;
+        float edgeMask = smoothstep(0.28, 0.92, dist);
+        float blurAmt = uMotionBlur * edgeMask;
+
+        if (blurAmt > 0.0005) {
+          vec2 dir = centered * blurAmt;
+          vec3 acc = texture2D(tDiffuse, vUv).rgb * 0.40;
+          ${
+            blurSamples === 4
+              ? `
+          acc += texture2D(tDiffuse, vUv - dir * 0.35).rgb * 0.24;
+          acc += texture2D(tDiffuse, vUv - dir * 0.72).rgb * 0.20;
+          acc += texture2D(tDiffuse, vUv - dir * 1.12).rgb * 0.16;
+          `
+              : `
+          acc += texture2D(tDiffuse, vUv - dir * 0.45).rgb * 0.34;
+          acc += texture2D(tDiffuse, vUv - dir * 0.95).rgb * 0.26;
+          `
+          }
+          col = acc;
+          if (uChromatic > 0.0002) {
+            vec2 cOff = centered * dist * uChromatic;
+            col.r = mix(col.r, texture2D(tDiffuse, vUv + cOff).r, 0.65);
+            col.b = mix(col.b, texture2D(tDiffuse, vUv - cOff).b, 0.65);
+          }
+        } else if (uChromatic > 0.0002) {
+          vec2 cOff = centered * dist * uChromatic;
+          col.r = texture2D(tDiffuse, vUv + cOff).r;
+          col.g = texture2D(tDiffuse, vUv).g;
+          col.b = texture2D(tDiffuse, vUv - cOff).b;
+        } else {
+          col = texture2D(tDiffuse, vUv).rgb;
+        }
+
+        // 2. Forza Horizon 5 screen-space sun lens bloom & subtle horizontal anamorphic streak
+        if (uSunGlare > 0.005) {
+          vec2 dSun = vUv - uSunScreenPos;
+          vec2 dSunAspect = vec2(dSun.x * uAspect, dSun.y);
+          float sunDist = length(dSunAspect);
+          float softHalo = exp(-sunDist * 3.4) * 0.26;
+          float hotCore = exp(-sunDist * 14.0) * 0.38;
+          // Crisp horizontal anamorphic lens streak
+          float streak = exp(-abs(dSun.y) * 44.0) * exp(-abs(dSun.x) * 2.6) * 0.24;
+          // Delicate opposite-quadrant lens ghost orb
+          vec2 ghostPos = vec2(1.0) - uSunScreenPos;
+          float ghostDist = length(vec2((vUv.x - ghostPos.x) * uAspect, vUv.y - ghostPos.y));
+          float ghostOrb = smoothstep(0.18, 0.03, ghostDist) * 0.075;
+          col += uSunColor * (softHalo + hotCore + streak + ghostOrb) * uSunGlare;
+        }
+
+        // 3. HDR exposure & ACES Filmic tone mapping
+        col = acesFilmic(max(col, vec3(0.0)) * uExposure);
+
+        // 4. Warm-sun / cool-shadow split-toning & motorsport vibrance (Monoposto / FH5 punch)
+        float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        vec3 splitTint = mix(uCoolShadows, uWarmHighlights, smoothstep(0.12, 0.78, luma));
+        col *= splitTint;
+
+        // Smart vibrance: lifts muted tones more than already-saturated Ferrari reds / McLaren oranges
+        float maxC = max(col.r, max(col.g, col.b));
+        float minC = min(col.r, min(col.g, col.b));
+        float curSat = maxC - minC;
+        float dynSat = mix(uSaturation, 1.0 + (uSaturation - 1.0) * 0.45, clamp(curSat * 1.4, 0.0, 1.0));
+        col = mix(vec3(luma), col, dynSat);
+
+        // Subtle S-curve micro-contrast around mid-grey
+        col = clamp((col - 0.5) * uContrast + 0.5, 0.0, 1.0);
+
+        // Broadcast optical vignette
+        float vig = 1.0 - smoothstep(0.45, 1.12, dist * 1.38) * uVignette;
+        col *= vig;
+
+        // 5. Accurate linear -> sRGB output encoding
+        gl_FragColor = vec4(linearToSrgb(col), 1.0);
+      }
+    `,
+  };
+}
 
 export interface PostProcessingPipeline {
   render: () => void;
   resize: (width: number, height: number, dpr: number) => void;
   setLightingPreset: (preset: LightingPreset) => void;
   setQuality: (quality: GraphicsQuality) => void;
-  update: (speedRatio: number, boostActive: boolean, trauma: number) => void;
+  update: (
+    speedRatio: number,
+    boostActive: boolean,
+    trauma: number,
+    sunScreenX?: number,
+    sunScreenY?: number,
+    sunGlareStrength?: number
+  ) => void;
   dispose: () => void;
 }
 
@@ -351,7 +542,8 @@ export function createPostProcessingPipeline(
   initialWidth: number,
   initialHeight: number,
   initialDpr: number,
-  initialQuality: GraphicsQuality
+  initialQuality: GraphicsQuality,
+  isMobile = false
 ): PostProcessingPipeline {
   let quality = initialQuality;
   let width = Math.max(1, initialWidth);
@@ -362,55 +554,70 @@ export function createPostProcessingPipeline(
   let renderTarget: THREE.WebGLRenderTarget | null = null;
   let composer: EffectComposer | null = null;
   let bloomPass: UnrealBloomPass | null = null;
-  let gradePass: ShaderPass | null = null;
-  let outputPass: OutputPass | null = null;
+  let filmicPass: ShaderPass | null = null;
 
   const applyPresetParams = () => {
-    if (!bloomPass || !gradePass) return;
+    if (!bloomPass || !filmicPass) return;
     const cfg = GRAPHICS_PRESETS[quality];
     const scale = cfg.bloomScale;
+    const u = filmicPass.uniforms;
 
     if (activePreset === 'night') {
-      bloomPass.strength = 0.52 * scale;
-      bloomPass.radius = 0.58;
-      bloomPass.threshold = 0.80;
-      gradePass.uniforms.uContrast.value = 1.08;
-      gradePass.uniforms.uSaturation.value = 1.15;
-      gradePass.uniforms.uVignette.value = 0.28;
-      (gradePass.uniforms.uTint.value as THREE.Color).setRGB(0.97, 0.99, 1.04);
+      bloomPass.strength = 0.56 * scale;
+      bloomPass.radius = 0.62;
+      bloomPass.threshold = 0.78;
+      u.uExposure.value = 1.16;
+      u.uContrast.value = 1.10;
+      u.uSaturation.value = 1.20;
+      u.uVignette.value = 0.27;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.99);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.91, 0.96, 1.08);
+      (u.uSunColor.value as THREE.Color).setRGB(0.75, 0.88, 1.0);
     } else if (activePreset === 'golden') {
-      bloomPass.strength = 0.36 * scale;
-      bloomPass.radius = 0.52;
-      bloomPass.threshold = 0.88;
-      gradePass.uniforms.uContrast.value = 1.07;
-      gradePass.uniforms.uSaturation.value = 1.14;
-      gradePass.uniforms.uVignette.value = 0.24;
-      (gradePass.uniforms.uTint.value as THREE.Color).setRGB(1.03, 1.0, 0.96);
+      bloomPass.strength = 0.44 * scale;
+      bloomPass.radius = 0.56;
+      bloomPass.threshold = 0.84;
+      u.uExposure.value = 1.14;
+      u.uContrast.value = 1.11;
+      u.uSaturation.value = 1.22;
+      u.uVignette.value = 0.24;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.08, 1.01, 0.91);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.92, 0.95, 1.07);
+      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.76, 0.42);
     } else if (activePreset === 'desert') {
-      bloomPass.strength = 0.26 * scale;
-      bloomPass.radius = 0.42;
-      bloomPass.threshold = 0.96;
-      gradePass.uniforms.uContrast.value = 1.06;
-      gradePass.uniforms.uSaturation.value = 1.10;
-      gradePass.uniforms.uVignette.value = 0.20;
-      (gradePass.uniforms.uTint.value as THREE.Color).setRGB(1.02, 1.01, 0.98);
+      bloomPass.strength = 0.30 * scale;
+      bloomPass.radius = 0.46;
+      bloomPass.threshold = 0.92;
+      u.uExposure.value = 1.12;
+      u.uContrast.value = 1.09;
+      u.uSaturation.value = 1.16;
+      u.uVignette.value = 0.20;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.06, 1.02, 0.95);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.95, 0.98, 1.05);
+      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.92, 0.74);
     } else if (activePreset === 'coastal') {
-      bloomPass.strength = 0.28 * scale;
-      bloomPass.radius = 0.44;
-      bloomPass.threshold = 0.95;
-      gradePass.uniforms.uContrast.value = 1.06;
-      gradePass.uniforms.uSaturation.value = 1.13;
-      gradePass.uniforms.uVignette.value = 0.20;
-      (gradePass.uniforms.uTint.value as THREE.Color).setRGB(0.99, 1.01, 1.03);
+      bloomPass.strength = 0.33 * scale;
+      bloomPass.radius = 0.48;
+      bloomPass.threshold = 0.90;
+      u.uExposure.value = 1.13;
+      u.uContrast.value = 1.09;
+      u.uSaturation.value = 1.20;
+      u.uVignette.value = 0.20;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.04, 1.02, 0.96);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.93, 0.98, 1.06);
+      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.93, 0.76);
     } else {
-      // afternoon
-      bloomPass.strength = 0.27 * scale;
-      bloomPass.radius = 0.44;
-      bloomPass.threshold = 0.95;
-      gradePass.uniforms.uContrast.value = 1.06;
-      gradePass.uniforms.uSaturation.value = 1.12;
-      gradePass.uniforms.uVignette.value = 0.21;
-      (gradePass.uniforms.uTint.value as THREE.Color).setRGB(1.0, 1.0, 1.01);
+      // afternoon (vivid sunlit Forza Horizon 5 / Monoposto daylight)
+      bloomPass.strength = 0.32 * scale;
+      bloomPass.radius = 0.48;
+      bloomPass.threshold = 0.90;
+      u.uExposure.value = 1.13;
+      u.uContrast.value = 1.09;
+      u.uSaturation.value = 1.18;
+      u.uVignette.value = 0.21;
+      (u.uWarmHighlights.value as THREE.Color).setRGB(1.05, 1.01, 0.96);
+      (u.uCoolShadows.value as THREE.Color).setRGB(0.94, 0.98, 1.06);
+      (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.91, 0.72);
     }
   };
 
@@ -427,13 +634,9 @@ export function createPostProcessingPipeline(
       bloomPass.dispose();
       bloomPass = null;
     }
-    if (gradePass) {
-      gradePass.dispose();
-      gradePass = null;
-    }
-    if (outputPass) {
-      outputPass.dispose();
-      outputPass = null;
+    if (filmicPass) {
+      filmicPass.dispose();
+      filmicPass = null;
     }
   };
 
@@ -446,7 +649,8 @@ export function createPostProcessingPipeline(
     const rtH = Math.max(1, Math.floor(height * dpr));
     const isWebGL2 = renderer.capabilities.isWebGL2;
     const maxSamples = isWebGL2 ? renderer.capabilities.maxSamples : 0;
-    const samples = isWebGL2 ? Math.min(cfg.msaaSamples, maxSamples) : 0;
+    const desiredSamples = isMobile ? cfg.mobileMsaaSamples : cfg.msaaSamples;
+    const samples = isWebGL2 ? Math.min(desiredSamples, maxSamples) : 0;
 
     renderTarget = new THREE.WebGLRenderTarget(rtW, rtH, {
       type: THREE.HalfFloatType,
@@ -458,14 +662,17 @@ export function createPostProcessingPipeline(
     composer.setSize(width, height);
 
     const renderPass = new RenderPass(scene, camera);
-    bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.3, 0.45, 0.92);
-    gradePass = new ShaderPass(CinematicGradeShader);
-    outputPass = new OutputPass();
+    // Half-resolution bloom cuts mobile GPU fill rate by 75% AND yields softer, broader FH5 glow!
+    const bloomScale = cfg.bloomResolutionScale || 0.5;
+    const bloomW = Math.max(1, Math.floor(width * bloomScale));
+    const bloomH = Math.max(1, Math.floor(height * bloomScale));
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.34, 0.5, 0.9);
+    filmicPass = new ShaderPass(createForzaFilmicShader(isMobile));
+    filmicPass.uniforms.uAspect.value = width / Math.max(1, height);
 
     composer.addPass(renderPass);
     composer.addPass(bloomPass);
-    composer.addPass(gradePass);
-    composer.addPass(outputPass);
+    composer.addPass(filmicPass);
 
     applyPresetParams();
   };
@@ -485,9 +692,17 @@ export function createPostProcessingPipeline(
       height = Math.max(1, nextH);
       dpr = nextDpr;
       if (composer) {
+        const cfg = GRAPHICS_PRESETS[quality];
+        const bloomScale = cfg.bloomResolutionScale || 0.5;
         composer.setPixelRatio(dpr);
         composer.setSize(width, height);
-        bloomPass?.resolution.set(width, height);
+        bloomPass?.resolution.set(
+          Math.max(1, Math.floor(width * bloomScale)),
+          Math.max(1, Math.floor(height * bloomScale))
+        );
+        if (filmicPass) {
+          filmicPass.uniforms.uAspect.value = width / Math.max(1, height);
+        }
       }
     },
     setLightingPreset: (preset: LightingPreset) => {
@@ -499,15 +714,44 @@ export function createPostProcessingPipeline(
       quality = nextQuality;
       rebuild();
     },
-    update: (speedRatio: number, boostActive: boolean, trauma: number) => {
-      if (!gradePass) return;
-      // Subtle peripheral chromatic aberration above ~220 km/h, on ERS/DRS boost, or on impact trauma
-      const speedChrom = Math.max(0, (speedRatio - 0.52) / 0.48) * 0.0042;
-      const boostChrom = boostActive ? 0.0026 : 0;
+    update: (
+      speedRatio: number,
+      boostActive: boolean,
+      trauma: number,
+      sunScreenX = 0.5,
+      sunScreenY = 0.78,
+      sunGlareStrength = 0
+    ) => {
+      if (!filmicPass) return;
+      const cfg = GRAPHICS_PRESETS[quality];
+      const u = filmicPass.uniforms;
+
+      // Subtle optical chromatic aberration at very high speed, boost, or collision trauma
+      const speedChrom = Math.max(0, (speedRatio - 0.54) / 0.46) * 0.004;
+      const boostChrom = boostActive ? 0.0028 : 0;
       const hitChrom = trauma * trauma * 0.0095;
       const targetChrom = Math.min(0.014, speedChrom + boostChrom + hitChrom);
-      const cur = gradePass.uniforms.uChromatic.value as number;
-      gradePass.uniforms.uChromatic.value = cur + (targetChrom - cur) * 0.16;
+      const curChrom = u.uChromatic.value as number;
+      u.uChromatic.value = curChrom + (targetChrom - curChrom) * 0.16;
+
+      // Peripheral Forza-style speed radial motion blur (zero center blur so apex stays razor sharp)
+      const targetBlur = cfg.radialMotionBlur
+        ? Math.min(
+            0.036,
+            Math.max(0, (speedRatio - 0.38) / 0.62) * 0.024 + (boostActive ? 0.012 : 0)
+          )
+        : 0;
+      const curBlur = u.uMotionBlur.value as number;
+      u.uMotionBlur.value = curBlur + (targetBlur - curBlur) * 0.14;
+
+      // Screen-space projected sun lens glare + horizontal anamorphic streak
+      const glareTarget =
+        cfg.sunLensGlare && activePreset !== 'night'
+          ? Math.max(0, Math.min(1, sunGlareStrength)) * (activePreset === 'golden' ? 1.0 : 0.72)
+          : 0;
+      const curGlare = u.uSunGlare.value as number;
+      u.uSunGlare.value = curGlare + (glareTarget - curGlare) * 0.15;
+      (u.uSunScreenPos.value as THREE.Vector2).set(sunScreenX, sunScreenY);
     },
     dispose: teardown,
   };

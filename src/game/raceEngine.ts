@@ -14,8 +14,10 @@ import {
 } from './carFactory';
 import {
   GRAPHICS_PRESETS,
+  computeAdaptiveDprScale,
   createDynamicSkyEnvMap,
   createPostProcessingPipeline,
+  detectMobileGpu,
   resolveInitialGraphicsQuality,
   saveGraphicsQuality,
   type GraphicsQuality,
@@ -305,6 +307,7 @@ export class ApexRaceEngine {
   private onContextLost: (lost: boolean) => void;
 
   public readonly isSoftwareGl: boolean;
+  public readonly isMobileGpu: boolean;
   public readonly renderer: THREE.WebGLRenderer;
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
@@ -391,6 +394,11 @@ export class ApexRaceEngine {
     currentLap: 1,
   };
   private scratchRemoteStandings: RemoteStandingInput[] = [];
+  private scratchSunWorld = new THREE.Vector3();
+  private scratchCamFwd = new THREE.Vector3();
+  private dynamicResScale = 1.0;
+  private frameTimeEmaMs = 16.6;
+  private lastAdaptiveCheck = 0;
 
   private frameId = 0;
   private timerId = 0;
@@ -409,7 +417,8 @@ export class ApexRaceEngine {
     this.onContextLost = onContextLost;
 
     this.isSoftwareGl = detectSoftwareWebGL();
-    this.graphicsQuality = resolveInitialGraphicsQuality(this.isSoftwareGl);
+    this.isMobileGpu = detectMobileGpu();
+    this.graphicsQuality = resolveInitialGraphicsQuality(this.isSoftwareGl, this.isMobileGpu);
     const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
     this.audio = new F1AudioEngine();
 
@@ -420,7 +429,7 @@ export class ApexRaceEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.14;
+    this.renderer.toneMappingExposure = 1.18;
     const targetDpr = this.computeTargetDpr();
     const initW = container.clientWidth || window.innerWidth;
     const initH = Math.max(1, container.clientHeight || window.innerHeight);
@@ -431,8 +440,8 @@ export class ApexRaceEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xbcd3e6);
-    this.scene.fog = new THREE.Fog(0xbcd3e6, 560, 3550);
+    this.scene.background = new THREE.Color(0xc5def2);
+    this.scene.fog = new THREE.Fog(0xc5def2, 540, 3450);
 
     const aspect = initW / initH;
     this.camera = new THREE.PerspectiveCamera(56, aspect, 0.12, 7600);
@@ -441,10 +450,14 @@ export class ApexRaceEngine {
     this.hemiLight = new THREE.HemisphereLight(0xd2e7ff, 0x456331, 0.96);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff0d4, 2.55);
+    this.sunLight = new THREE.DirectionalLight(0xfff1d0, 3.0);
     this.sunLight.position.set(180, 290, 140);
     this.sunLight.castShadow = gfxCfg.shadowsEnabled && !this.isSoftwareGl;
-    const shadowRes = this.isSoftwareGl ? 1024 : gfxCfg.shadowMapSize;
+    const shadowRes = this.isSoftwareGl
+      ? 1024
+      : this.isMobileGpu
+      ? gfxCfg.mobileShadowMapSize
+      : gfxCfg.shadowMapSize;
     const frustumHalf = gfxCfg.shadowFrustumHalf;
     this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
     this.sunLight.shadow.camera.left = -frustumHalf;
@@ -453,13 +466,13 @@ export class ApexRaceEngine {
     this.sunLight.shadow.camera.bottom = -frustumHalf;
     this.sunLight.shadow.camera.near = 20;
     this.sunLight.shadow.camera.far = 750;
-    this.sunLight.shadow.bias = -0.00035;
-    this.sunLight.shadow.normalBias = 0.016;
+    this.sunLight.shadow.bias = -0.00032;
+    this.sunLight.shadow.normalBias = 0.015;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
     // Sculpted 3-point automotive fill / rim light opposite the sun for crisp sidepod & wing definition
-    this.rimLight = new THREE.DirectionalLight(0xaad2ff, 0.65);
+    this.rimLight = new THREE.DirectionalLight(0xaad2ff, 0.72);
     this.rimLight.position.set(-160, 120, -140);
     this.scene.add(this.rimLight);
     this.scene.add(this.rimLight.target);
@@ -477,12 +490,12 @@ export class ApexRaceEngine {
     this.carActionLight.position.set(0, -100, 0);
     this.scene.add(this.carActionLight);
 
-    this.skyDome = createSkyDome();
+    this.skyDome = createSkyDome(this.isMobileGpu);
     this.scene.add(this.skyDome.mesh);
     this.speedOverlay = createSpeedShaderOverlay(this.camera);
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.textures = createProceduralTextures(maxAniso);
+    this.textures = createProceduralTextures(maxAniso, this.isMobileGpu);
     this.scenery = buildTrackScenery(
       this.scene,
       this.activeTrack,
@@ -508,7 +521,8 @@ export class ApexRaceEngine {
       initW,
       initH,
       targetDpr,
-      this.graphicsQuality
+      this.graphicsQuality,
+      this.isMobileGpu
     );
 
     const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
@@ -549,7 +563,10 @@ export class ApexRaceEngine {
   private computeTargetDpr(): number {
     if (this.isSoftwareGl) return 1.25;
     const cfg = GRAPHICS_PRESETS[this.graphicsQuality];
-    return Math.min(cfg.maxDpr, Math.max(cfg.minDpr, window.devicePixelRatio || 2));
+    const maxDpr = this.isMobileGpu ? cfg.mobileMaxDpr : cfg.maxDpr;
+    const minDpr = this.isMobileGpu ? cfg.mobileMinDpr : cfg.minDpr;
+    const baseDpr = Math.min(maxDpr, Math.max(minDpr, window.devicePixelRatio || 2));
+    return Math.max(1.0, Math.round(baseDpr * this.dynamicResScale * 100) / 100);
   }
 
   private getOrCreateEnvMap(preset: LightingPreset): THREE.Texture {
@@ -578,7 +595,8 @@ export class ApexRaceEngine {
         this.isSoftwareGl,
         this.series,
         compound,
-        isPlayer && gfxCfg.wingtipVortices
+        isPlayer && gfxCfg.wingtipVortices,
+        !isPlayer && this.isMobileGpu
       );
     }
     return buildFallbackCarRig(
@@ -918,69 +936,69 @@ export class ApexRaceEngine {
     this.postFx.setLightingPreset(preset);
 
     if (preset === 'night') {
-      const fogColor = 0x0e1728;
+      const fogColor = 0x0c1628;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
-      this.hemiLight.color.setHex(0x6e90c8);
-      this.hemiLight.groundColor.setHex(0x1b2434);
-      this.hemiLight.intensity = 1.12;
-      this.sunLight.color.setHex(0xdce8ff);
-      this.sunLight.intensity = 1.75;
-      this.rimLight.color.setHex(0x4ea8ff);
-      this.rimLight.intensity = 0.85;
-      this.scene.environmentIntensity = 0.92;
-      this.scenery.setFloodlights(4.4);
+      this.hemiLight.color.setHex(0x7498d8);
+      this.hemiLight.groundColor.setHex(0x162030);
+      this.hemiLight.intensity = 1.18;
+      this.sunLight.color.setHex(0xdceaff);
+      this.sunLight.intensity = 1.95;
+      this.rimLight.color.setHex(0x4eb2ff);
+      this.rimLight.intensity = 0.96;
+      this.scene.environmentIntensity = 1.14;
+      this.scenery.setFloodlights(4.8);
     } else if (preset === 'golden') {
-      const fogColor = 0xe8ad7a;
+      const fogColor = 0xf0ae76;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
-      this.hemiLight.color.setHex(0xffd7b0);
-      this.hemiLight.groundColor.setHex(0x3a4326);
-      this.hemiLight.intensity = 0.86;
-      this.sunLight.color.setHex(0xffb866);
-      this.sunLight.intensity = 2.85;
-      this.rimLight.color.setHex(0x94a8e8);
-      this.rimLight.intensity = 0.72;
-      this.scene.environmentIntensity = 0.88;
-      this.scenery.setFloodlights(3.0);
+      this.hemiLight.color.setHex(0xffd7ad);
+      this.hemiLight.groundColor.setHex(0x3a3d24);
+      this.hemiLight.intensity = 0.92;
+      this.sunLight.color.setHex(0xffb75e);
+      this.sunLight.intensity = 3.30;
+      this.rimLight.color.setHex(0x88a4f0);
+      this.rimLight.intensity = 0.86;
+      this.scene.environmentIntensity = 1.10;
+      this.scenery.setFloodlights(3.2);
     } else if (preset === 'desert') {
-      const fogColor = 0xe8d5b6;
+      const fogColor = 0xefdac0;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
-      this.hemiLight.color.setHex(0xfff0d6);
-      this.hemiLight.groundColor.setHex(0x8c704c);
-      this.hemiLight.intensity = 1.05;
-      this.sunLight.color.setHex(0xfff5de);
-      this.sunLight.intensity = 2.75;
-      this.rimLight.color.setHex(0xb8d4f0);
-      this.rimLight.intensity = 0.58;
-      this.scene.environmentIntensity = 0.88;
+      this.hemiLight.color.setHex(0xfff1d8);
+      this.hemiLight.groundColor.setHex(0x94754d);
+      this.hemiLight.intensity = 1.08;
+      this.sunLight.color.setHex(0xfff4d6);
+      this.sunLight.intensity = 3.15;
+      this.rimLight.color.setHex(0xacd0f4);
+      this.rimLight.intensity = 0.68;
+      this.scene.environmentIntensity = 1.08;
       this.scenery.setFloodlights(0.4);
     } else if (preset === 'coastal') {
-      const fogColor = 0xcce8fa;
+      const fogColor = 0xd2edfc;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
-      this.hemiLight.color.setHex(0xdcf0ff);
-      this.hemiLight.groundColor.setHex(0x3f635a);
-      this.hemiLight.intensity = 1.0;
-      this.sunLight.color.setHex(0xfff6e0);
-      this.sunLight.intensity = 2.6;
-      this.rimLight.color.setHex(0x90cdf4);
-      this.rimLight.intensity = 0.68;
-      this.scene.environmentIntensity = 0.90;
+      this.hemiLight.color.setHex(0xdaf1ff);
+      this.hemiLight.groundColor.setHex(0x3a645a);
+      this.hemiLight.intensity = 1.05;
+      this.sunLight.color.setHex(0xfff6dc);
+      this.sunLight.intensity = 3.05;
+      this.rimLight.color.setHex(0x82caf8);
+      this.rimLight.intensity = 0.78;
+      this.scene.environmentIntensity = 1.12;
       this.scenery.setFloodlights(0.5);
     } else {
-      const fogColor = 0xc2d8ec;
+      const fogColor = 0xc8e0f4;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
-      this.hemiLight.color.setHex(0xd2e7ff);
-      this.hemiLight.groundColor.setHex(0x456331);
-      this.hemiLight.intensity = 0.94;
-      this.sunLight.color.setHex(0xfff1d6);
-      this.sunLight.intensity = 2.55;
-      this.rimLight.color.setHex(0x9fc4f0);
-      this.rimLight.intensity = 0.65;
-      this.scene.environmentIntensity = 0.86;
+      this.hemiLight.color.setHex(0xd0e8ff);
+      this.hemiLight.groundColor.setHex(0x41602c);
+      this.hemiLight.intensity = 0.98;
+      this.sunLight.color.setHex(0xfff1cf);
+      this.sunLight.intensity = 3.00;
+      this.rimLight.color.setHex(0x90c0f8);
+      this.rimLight.intensity = 0.76;
+      this.scene.environmentIntensity = 1.08;
       this.scenery.setFloodlights(0.75);
     }
 
@@ -998,9 +1016,19 @@ export class ApexRaceEngine {
     const p = this.playerPhysics;
     const fx = Math.sin(p.heading);
     const fz = Math.cos(p.heading);
-    // Lead shadow frustum slightly ahead of the car so crisp 4K shadows cover the car, battling rivals & apex ahead
-    const leadX = p.x + fx * 14;
-    const leadZ = p.z + fz * 14;
+    const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
+
+    // Lead shadow frustum ahead of car and snap to shadow-map texel grid to eliminate shadow edge crawling
+    const rawLeadX = p.x + fx * 14;
+    const rawLeadZ = p.z + fz * 14;
+    const shadowRes = this.isSoftwareGl
+      ? 1024
+      : this.isMobileGpu
+      ? gfxCfg.mobileShadowMapSize
+      : gfxCfg.shadowMapSize;
+    const texelStep = Math.max(0.05, (gfxCfg.shadowFrustumHalf * 2) / shadowRes);
+    const leadX = Math.round(rawLeadX / texelStep) * texelStep;
+    const leadZ = Math.round(rawLeadZ / texelStep) * texelStep;
 
     if (this.lighting === 'golden') {
       this.sunLight.position.set(leadX + 240, p.y + 110, leadZ - 180);
@@ -1016,7 +1044,6 @@ export class ApexRaceEngine {
     this.rimLight.target.position.set(p.x, p.y, p.z);
 
     // Position pooled overhead stadium PointLights on the closest floodlight towers for live night/dusk specular reflections
-    const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
     const activeLightCount =
       this.lighting === 'night' || this.lighting === 'golden'
         ? Math.min(this.dynamicFloodLights.length, gfxCfg.dynamicFloodlightCount)
@@ -1507,6 +1534,8 @@ export class ApexRaceEngine {
     const resolved: GraphicsQuality = this.isSoftwareGl ? 'medium' : quality;
     if (this.graphicsQuality === resolved) return;
     this.graphicsQuality = resolved;
+    this.dynamicResScale = 1.0;
+    this.frameTimeEmaMs = 16.6;
     saveGraphicsQuality(resolved);
 
     const cfg = GRAPHICS_PRESETS[resolved];
@@ -1518,7 +1547,11 @@ export class ApexRaceEngine {
     this.renderer.setSize(w, h);
     this.renderer.shadowMap.enabled = cfg.shadowsEnabled && !this.isSoftwareGl;
 
-    const shadowRes = this.isSoftwareGl ? 1024 : cfg.shadowMapSize;
+    const shadowRes = this.isSoftwareGl
+      ? 1024
+      : this.isMobileGpu
+      ? cfg.mobileShadowMapSize
+      : cfg.shadowMapSize;
     this.sunLight.castShadow = cfg.shadowsEnabled && !this.isSoftwareGl;
     this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
     this.sunLight.shadow.camera.left = -cfg.shadowFrustumHalf;
@@ -2487,15 +2520,65 @@ export class ApexRaceEngine {
           ? Math.min(1, Math.max(0, (Math.abs(this.playerPhysics.speedMs) - 38) / 56))
           : 0;
       const boostActive = this.playerPhysics.drsActive || this.playerPhysics.ersActive;
+      const sunDir = this.skyDome.getSunDir();
+
+      // Project distant sun position into normalized 2D screen space for FH5 lens glare & anamorphic streak (zero-GC)
+      this.camera.getWorldDirection(this.scratchCamFwd);
+      const sunFacing = Math.max(0, this.scratchCamFwd.dot(sunDir));
+      let sunScreenX = 0.5;
+      let sunScreenY = 0.85;
+      let sunGlareStrength = 0;
+      if (sunFacing > 0.28 && this.lighting !== 'night') {
+        this.scratchSunWorld
+          .copy(this.camera.position)
+          .addScaledVector(sunDir, 2200)
+          .project(this.camera);
+        sunScreenX = this.scratchSunWorld.x * 0.5 + 0.5;
+        sunScreenY = this.scratchSunWorld.y * 0.5 + 0.5;
+        const onScreenFade =
+          Math.max(0, 1 - Math.max(0, Math.abs(sunScreenX - 0.5) - 0.42) * 3.0) *
+          Math.max(0, 1 - Math.max(0, Math.abs(sunScreenY - 0.5) - 0.42) * 3.0);
+        sunGlareStrength = Math.pow((sunFacing - 0.28) / 0.72, 1.8) * onScreenFade;
+      }
+
       this.speedOverlay.update(this.elapsed, speedNorm, boostActive);
       this.skyDome.update(this.elapsed, this.camera.position);
       this.scenery.update(
         this.elapsed,
-        this.skyDome.getSunDir(),
+        sunDir,
         this.scene.background as THREE.Color
       );
-      this.postFx.update(speedNorm, boostActive, this.cameraTrauma);
+      this.postFx.update(
+        speedNorm,
+        boostActive,
+        this.cameraTrauma,
+        sunScreenX,
+        sunScreenY,
+        sunGlareStrength
+      );
       this.postFx.render();
+
+      // Adaptive Dynamic Resolution Scaling (DRS): keeps mobile GPUs smooth 50-60 FPS during dense grid starts
+      if (!this.isSoftwareGl && this.session.phase === 'racing') {
+        const frameMs = dt * 1000;
+        if (frameMs > 4 && frameMs < 100) {
+          this.frameTimeEmaMs += (frameMs - this.frameTimeEmaMs) * 0.08;
+        }
+        if (this.elapsed - this.lastAdaptiveCheck >= 1.4) {
+          this.lastAdaptiveCheck = this.elapsed;
+          const avgFps = 1000 / Math.max(8, this.frameTimeEmaMs);
+          const nextScale = computeAdaptiveDprScale(this.dynamicResScale, avgFps, 56);
+          if (Math.abs(nextScale - this.dynamicResScale) >= 0.04) {
+            this.dynamicResScale = nextScale;
+            const targetDpr = this.computeTargetDpr();
+            const w = this.container.clientWidth || window.innerWidth;
+            const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+            this.renderer.setPixelRatio(targetDpr);
+            this.renderer.setSize(w, h);
+            this.postFx.resize(w, h, targetDpr);
+          }
+        }
+      }
 
       if (this.session.phase === 'countdown' || this.session.phase === 'racing') {
         this.emitSnapshot(false);

@@ -208,51 +208,51 @@ function getSharedCarResources(
         name: 'carbon',
         color: 0xffffff,
         map: textures.carbonAlbedo,
-        roughness: 0.42,
-        metalness: 0.18,
+        roughness: 0.40,
+        metalness: 0.20,
         bumpMap: textures.carbonBump,
         bumpScale: 0.009,
-        envMapIntensity: 1.0,
+        envMapIntensity: 1.15,
       })
     : new THREE.MeshPhysicalMaterial({
         name: 'carbon',
         color: 0xffffff,
         map: textures.carbonAlbedo,
         normalMap: textures.carbonNormal,
-        normalScale: new THREE.Vector2(0.55, 0.55),
-        roughness: 0.36,
-        metalness: 0.20,
-        clearcoat: 0.48,
-        clearcoatRoughness: 0.24,
-        envMapIntensity: 1.28,
+        normalScale: new THREE.Vector2(0.62, 0.62),
+        roughness: 0.32,
+        metalness: 0.24,
+        clearcoat: 0.68,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 1.48,
       });
 
   const tireMat = new THREE.MeshStandardMaterial({
     name: 'tire',
-    color: 0x14161a,
-    roughness: 0.84,
-    metalness: 0.05,
+    color: 0x131519,
+    roughness: 0.80,
+    metalness: 0.06,
     normalMap: isSoftwareGl ? null : textures.tireNormal,
-    normalScale: new THREE.Vector2(0.45, 0.45),
+    normalScale: new THREE.Vector2(0.48, 0.48),
     bumpMap: isSoftwareGl ? textures.tireBump : null,
     bumpScale: 0.012,
-    envMapIntensity: 0.52,
+    envMapIntensity: 0.62,
   });
 
   const rimMat = new THREE.MeshStandardMaterial({
     name: 'rim',
-    color: 0x2a303a,
-    roughness: 0.24,
-    metalness: 0.88,
-    envMapIntensity: 1.55,
+    color: 0x2e3540,
+    roughness: 0.18,
+    metalness: 0.92,
+    envMapIntensity: 1.80,
   });
 
   const metalMat = new THREE.MeshStandardMaterial({
     name: 'metal',
-    color: 0xbac3cf,
-    roughness: 0.18,
-    metalness: 0.94,
-    envMapIntensity: 1.68,
+    color: 0xc8d1de,
+    roughness: 0.14,
+    metalness: 0.96,
+    envMapIntensity: 1.92,
   });
 
   const glassMat = isSoftwareGl
@@ -267,23 +267,23 @@ function getSharedCarResources(
       })
     : new THREE.MeshPhysicalMaterial({
         name: 'glass',
-        color: 0x0d1522,
-        roughness: 0.05,
-        metalness: 0.52,
+        color: 0x0b1320,
+        roughness: 0.04,
+        metalness: 0.56,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
-        iridescence: 0.85,
-        iridescenceIOR: 1.36,
+        clearcoatRoughness: 0.03,
+        iridescence: 0.92,
+        iridescenceIOR: 1.38,
         transparent: true,
-        opacity: 0.78,
-        envMapIntensity: 1.85,
+        opacity: 0.80,
+        envMapIntensity: 2.05,
       });
 
   const interiorMat = new THREE.MeshStandardMaterial({
     name: 'interior',
-    color: 0x101318,
-    roughness: 0.75,
-    metalness: 0.05,
+    color: 0x0e1116,
+    roughness: 0.76,
+    metalness: 0.06,
   });
 
   const visorMat = isSoftwareGl
@@ -295,37 +295,38 @@ function getSharedCarResources(
         metalness: 0.85,
       })
     : new THREE.MeshPhysicalMaterial({
-        color: 0x070c14,
-        emissive: 0x102a4a,
-        emissiveIntensity: 0.3,
-        roughness: 0.04,
-        metalness: 0.88,
+        color: 0x060b14,
+        emissive: 0x123258,
+        emissiveIntensity: 0.34,
+        roughness: 0.03,
+        metalness: 0.92,
         clearcoat: 1.0,
-        iridescence: 0.95,
-        iridescenceIOR: 1.42,
-        envMapIntensity: 1.9,
+        clearcoatRoughness: 0.02,
+        iridescence: 1.0,
+        iridescenceIOR: 1.44,
+        envMapIntensity: 2.15,
       });
 
   const rollHoopMat = new THREE.MeshStandardMaterial({
     color: 0x222832,
-    metalness: 0.78,
-    roughness: 0.28,
-    envMapIntensity: 1.3,
+    metalness: 0.82,
+    roughness: 0.24,
+    envMapIntensity: 1.45,
   });
 
   const tcamYellowMat = new THREE.MeshStandardMaterial({
     color: 0xfacc15,
-    emissive: 0x422006,
-    emissiveIntensity: 0.3,
-    roughness: 0.28,
-    metalness: 0.15,
+    emissive: 0x4a2504,
+    emissiveIntensity: 0.34,
+    roughness: 0.24,
+    metalness: 0.18,
   });
 
   const shadowMat = new THREE.MeshBasicMaterial({
     map: textures.contactShadow,
     transparent: true,
     depthWrite: false,
-    opacity: 0.82,
+    opacity: 0.88,
   });
 
   const rotorGeo = new THREE.CylinderGeometry(0.17, 0.17, 0.032, 16);
@@ -551,71 +552,74 @@ function resolveCarMaterial(
   origMat: THREE.Material,
   livery: CarLivery,
   shared: SharedCarResources,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  useFastMobileMaterial = false
 ): { mat: THREE.Material; owned: boolean } {
   const name = (origMat.name || '').toLowerCase();
+  const useStandardPaint = isSoftwareGl || useFastMobileMaterial;
 
   // Per-car livery materials (owned & disposed per car)
   if (name === 'body') {
-    const mat = isSoftwareGl
+    const mat = useStandardPaint
       ? new THREE.MeshStandardMaterial({
           name: 'body',
           color: livery.bodyColor,
-          roughness: 0.22,
-          metalness: 0.40,
-          envMapIntensity: 1.35,
+          roughness: useFastMobileMaterial ? 0.14 : 0.20,
+          metalness: 0.48,
+          envMapIntensity: useFastMobileMaterial ? 1.95 : 1.45,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'body',
           color: livery.bodyColor,
-          roughness: 0.19,
-          metalness: 0.42,
+          roughness: 0.16,
+          metalness: 0.48,
           clearcoat: 1.0,
-          clearcoatRoughness: 0.06,
-          reflectivity: 0.95,
-          envMapIntensity: 1.68,
+          clearcoatRoughness: 0.035,
+          ior: 1.54,
+          reflectivity: 1.0,
+          envMapIntensity: 1.98,
         });
     return { mat, owned: true };
   }
 
   if (name === 'secondary') {
-    const mat = isSoftwareGl
+    const mat = useStandardPaint
       ? new THREE.MeshStandardMaterial({
           name: 'secondary',
           color: livery.secondaryColor,
-          roughness: 0.30,
-          metalness: 0.28,
-          envMapIntensity: 1.15,
+          roughness: useFastMobileMaterial ? 0.22 : 0.28,
+          metalness: 0.34,
+          envMapIntensity: useFastMobileMaterial ? 1.62 : 1.25,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'secondary',
           color: livery.secondaryColor,
-          roughness: 0.28,
-          metalness: 0.32,
-          clearcoat: 0.78,
-          clearcoatRoughness: 0.14,
-          envMapIntensity: 1.42,
+          roughness: 0.24,
+          metalness: 0.36,
+          clearcoat: 0.85,
+          clearcoatRoughness: 0.10,
+          envMapIntensity: 1.65,
         });
     return { mat, owned: true };
   }
 
   if (name === 'accent') {
-    const mat = isSoftwareGl
+    const mat = useStandardPaint
       ? new THREE.MeshStandardMaterial({
           name: 'accent',
           color: livery.accentColor,
-          roughness: 0.24,
-          metalness: 0.22,
-          envMapIntensity: 1.2,
+          roughness: useFastMobileMaterial ? 0.18 : 0.24,
+          metalness: 0.28,
+          envMapIntensity: useFastMobileMaterial ? 1.65 : 1.28,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'accent',
           color: livery.accentColor,
-          roughness: 0.20,
-          metalness: 0.26,
-          clearcoat: 0.92,
-          clearcoatRoughness: 0.08,
-          envMapIntensity: 1.48,
+          roughness: 0.18,
+          metalness: 0.30,
+          clearcoat: 0.95,
+          clearcoatRoughness: 0.05,
+          envMapIntensity: 1.72,
         });
     return { mat, owned: true };
   }
@@ -624,9 +628,9 @@ function resolveCarMaterial(
     const mat = new THREE.MeshStandardMaterial({
       name: 'marking',
       color: livery.accentColor,
-      roughness: 0.30,
-      metalness: 0.15,
-      envMapIntensity: 1.15,
+      roughness: 0.26,
+      metalness: 0.18,
+      envMapIntensity: 1.28,
     });
     return { mat, owned: true };
   }
@@ -861,7 +865,8 @@ export function buildRealCarRig(
   isSoftwareGl: boolean,
   series: CarSeries = 'f1',
   tireCompound: TireCompound = 'soft',
-  enableVortices = false
+  enableVortices = false,
+  useFastMobileMaterial = false
 ): CarRig {
   const shared = getSharedCarResources(textures, isSoftwareGl);
   const root = new THREE.Group();
@@ -904,7 +909,13 @@ export function buildRealCarRig(
         const key = mesh.material.name || mesh.material.uuid;
         let resolved = matCache.get(key);
         if (!resolved) {
-          const { mat, owned } = resolveCarMaterial(mesh.material, livery, shared, isSoftwareGl);
+          const { mat, owned } = resolveCarMaterial(
+            mesh.material,
+            livery,
+            shared,
+            isSoftwareGl,
+            useFastMobileMaterial
+          );
           resolved = mat;
           matCache.set(key, resolved);
           if (owned) ownedDisposables.push(resolved);

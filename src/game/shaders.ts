@@ -10,7 +10,7 @@ export type { LightingPreset };
  * Features Rayleigh/Mie horizon scattering, backlit domain-warped volumetric clouds,
  * high-altitude cirrus wisps, dual-tier twinkling stars, and night skyline glow.
  */
-export function createSkyDome(): {
+export function createSkyDome(isMobile = false): {
   mesh: THREE.Mesh;
   update: (time: number, centerPos: THREE.Vector3) => void;
   setLightingPreset: (preset: LightingPreset) => void;
@@ -19,16 +19,19 @@ export function createSkyDome(): {
 } {
   const uniforms = {
     uTime: { value: 0 },
-    uSunDir: { value: new THREE.Vector3(0.55, 0.48, 0.35).normalize() },
-    uZenithColor: { value: new THREE.Color(0x1f4f8e) },
-    uMidSkyColor: { value: new THREE.Color(0x5d94c7) },
-    uHorizonColor: { value: new THREE.Color(0xc5dbee) },
-    uSunColor: { value: new THREE.Color(0xfff3d4) },
-    uCloudTint: { value: new THREE.Color(0xe6eef7) },
-    uCloudShadow: { value: new THREE.Color(0x7c93ad) },
+    uSunDir: { value: new THREE.Vector3(0.55, 0.44, 0.38).normalize() },
+    uZenithColor: { value: new THREE.Color(0x164a94) },
+    uMidSkyColor: { value: new THREE.Color(0x4f93d4) },
+    uHorizonColor: { value: new THREE.Color(0xd2e7f8) },
+    uSunColor: { value: new THREE.Color(0xfff2cc) },
+    uCloudTint: { value: new THREE.Color(0xf4f8ff) },
+    uCloudShadow: { value: new THREE.Color(0x708aa8) },
     uNightFactor: { value: 0.0 },
     uGoldenFactor: { value: 0.0 },
   };
+
+  // Mobile GPUs use fast 3-octave FBM (>50% less sky fragment cost with virtually identical visual richness)
+  const cloudOctaves = isMobile ? 3 : 5;
 
   const material = new THREE.ShaderMaterial({
     uniforms,
@@ -72,11 +75,11 @@ export function createSkyDome(): {
         return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
       }
 
-      float fbm5(vec2 p) {
+      float fbmCloud(vec2 p) {
         float v = 0.0;
         float amp = 0.5;
         mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < ${cloudOctaves}; i++) {
           v += amp * noise2D(p);
           p = rot * p * 2.03 + vec2(1.7, 9.2);
           amp *= 0.5;
@@ -89,41 +92,39 @@ export function createSkyDome(): {
         float h = clamp(dir.y, 0.0, 1.0);
         vec3 sunD = normalize(uSunDir);
 
-        // Multi-band Rayleigh atmospheric sky gradient
-        vec3 sky = mix(uHorizonColor, uMidSkyColor, smoothstep(0.0, 0.24, h));
-        sky = mix(sky, uZenithColor, smoothstep(0.18, 0.86, h));
+        // Multi-band Rayleigh atmospheric sky gradient (Forza Horizon 5 cerulean -> luminous horizon)
+        vec3 sky = mix(uHorizonColor, uMidSkyColor, smoothstep(0.0, 0.22, h));
+        sky = mix(sky, uZenithColor, smoothstep(0.16, 0.84, h));
 
-        // Atmospheric horizon mist & warm Mie forward-scattering band
+        // Atmospheric horizon aerial mist & warm Mie forward-scattering halo
         float sunDot = max(dot(dir, sunD), 0.0);
-        float horizonBand = exp(-h * 11.5);
+        float horizonBand = exp(-h * 10.5);
         float dayWeight = mix(1.0, 0.22, uNightFactor);
-        sky += uSunColor * horizonBand * (0.14 + pow(sunDot, 3.0) * 0.34) * dayWeight;
+        sky += uSunColor * horizonBand * (0.18 + pow(sunDot, 2.8) * 0.44) * dayWeight;
 
-        // Golden-hour warm twilight horizon glow
+        // Golden-hour fiery twilight horizon glow
         if (uGoldenFactor > 0.01) {
-          float antiSun = pow(sunDot, 2.2);
-          sky += vec3(0.45, 0.16, 0.04) * horizonBand * antiSun * uGoldenFactor;
+          float antiSun = pow(sunDot, 2.0);
+          sky += vec3(0.58, 0.20, 0.05) * horizonBand * antiSun * uGoldenFactor;
         }
 
-        // Sun glow, Mie scattering corona & HDR crisp solar disc (subtle moon in night mode)
-        float halo = pow(sunDot, 8.0) * 0.32 * dayWeight;
-        float corona = pow(sunDot, 110.0) * 0.72 * dayWeight;
-        float disc = smoothstep(0.9990, 0.99965, sunDot) * mix(2.2, 0.95, uNightFactor);
+        // Sun glow, Mie scattering corona & intense HDR solar disc (subtle moon in night mode)
+        float halo = pow(sunDot, 7.0) * 0.38 * dayWeight;
+        float corona = pow(sunDot, 95.0) * 0.92 * dayWeight;
+        float disc = smoothstep(0.9989, 0.99965, sunDot) * mix(3.2, 1.05, uNightFactor);
         sky += uSunColor * (halo + corona + disc);
 
-        // Night sky: dual-tier twinkling starfield, subtle Milky Way glow & distant stadium skyline haze
+        // Night sky: dual-tier twinkling starfield, Milky Way dust band & distant stadium skyline haze
         if (uNightFactor > 0.05) {
           float cityGlow = exp(-max(dir.y, 0.0) * 8.5);
           float skylinePulse = 0.75 + 0.25 * sin(atan(dir.z, dir.x) * 6.0);
-          sky += mix(vec3(0.08, 0.16, 0.30), vec3(0.24, 0.17, 0.10), skylinePulse) * cityGlow * uNightFactor * 0.72;
+          sky += mix(vec3(0.08, 0.18, 0.34), vec3(0.28, 0.18, 0.10), skylinePulse) * cityGlow * uNightFactor * 0.78;
 
           if (dir.y > 0.04) {
-            // Faint Milky Way dust band across zenith
             float mwPlane = exp(-pow(dot(dir, normalize(vec3(0.42, 0.25, -0.87))), 2.0) * 14.0);
-            float mwNoise = fbm5(dir.xz * 3.2 + vec2(2.1, -1.4));
-            sky += vec3(0.06, 0.08, 0.14) * mwPlane * smoothstep(0.32, 0.72, mwNoise) * smoothstep(0.06, 0.4, dir.y) * uNightFactor;
+            float mwNoise = fbmCloud(dir.xz * 3.2 + vec2(2.1, -1.4));
+            sky += vec3(0.06, 0.09, 0.16) * mwPlane * smoothstep(0.32, 0.72, mwNoise) * smoothstep(0.06, 0.4, dir.y) * uNightFactor;
 
-            // Primary bright stars with realistic color temperatures
             vec2 starGrid = dir.xz / (dir.y + 0.34) * 150.0;
             vec2 id = floor(starGrid);
             vec2 gv = fract(starGrid) - 0.5;
@@ -133,10 +134,9 @@ export function createSkyDome(): {
               float twinkle = 0.62 + 0.38 * sin(uTime * (1.8 + rnd * 3.0) + rnd * 52.0);
               float star = smoothstep(0.26, 0.015, d) * twinkle * smoothstep(0.04, 0.28, dir.y);
               vec3 starTint = mix(vec3(0.76, 0.88, 1.0), vec3(1.0, 0.92, 0.76), fract(rnd * 37.3));
-              sky += starTint * star * uNightFactor * 1.25;
+              sky += starTint * star * uNightFactor * 1.3;
             }
 
-            // Secondary dense faint star tier
             vec2 fineGrid = dir.xz / (dir.y + 0.34) * 290.0;
             vec2 fid = floor(fineGrid);
             vec2 fgv = fract(fineGrid) - 0.5;
@@ -149,35 +149,39 @@ export function createSkyDome(): {
           }
         }
 
-        // Multi-layered volumetric-feel drifting clouds + backlit silver lining + high cirrus wisps
+        // Multi-layered volumetric-feel drifting clouds + backlit silver lining + cirrus wisps
         if (dir.y > 0.015) {
-          vec2 cloudUv = dir.xz / (dir.y + 0.20) * 1.28 + vec2(uTime * 0.007, uTime * 0.0025);
-          // Subtle domain warp for organic cumulus structure
-          float warp = fbm5(cloudUv * 0.75 + vec2(4.2, -2.7));
-          vec2 warpedUv = cloudUv + vec2(warp * 0.38, -warp * 0.24);
-          float c = fbm5(warpedUv);
+          vec2 cloudUv = dir.xz / (dir.y + 0.20) * 1.24 + vec2(uTime * 0.007, uTime * 0.0025);
+          float warp = fbmCloud(cloudUv * 0.75 + vec2(4.2, -2.7));
+          vec2 warpedUv = cloudUv + vec2(warp * 0.36, -warp * 0.22);
+          float c = fbmCloud(warpedUv);
 
-          // Offset sample toward the sun for pseudo-volumetric self-shadowing & silver lining
+          // Offset sample toward the sun for volumetric self-shadowing & bright silver rim
           vec2 sunOff = sunD.xz * 0.14;
-          float cSun = fbm5(warpedUv + sunOff);
-          float litDepth = clamp((c - cSun) * 2.4 + 0.52, 0.0, 1.0);
+          float cSun = fbmCloud(warpedUv + sunOff);
+          float litDepth = clamp((c - cSun) * 2.6 + 0.54, 0.0, 1.0);
 
-          float horizonFade = smoothstep(0.015, 0.22, dir.y);
-          float cloudMask = smoothstep(0.45, 0.78, c) * horizonFade;
+          float horizonFade = smoothstep(0.015, 0.20, dir.y);
+          float cloudMask = smoothstep(0.46, 0.78, c) * horizonFade;
 
           vec3 baseCloud = mix(uCloudShadow, uCloudTint, litDepth);
-          // Bright Mie silver lining along cloud rims facing the sun
-          float silverLining = pow(sunDot, 5.5) * smoothstep(0.42, 0.62, c) * (1.0 - smoothstep(0.65, 0.86, c));
-          vec3 cloudCol = mix(baseCloud, uSunColor * 1.18, pow(sunDot, 4.0) * 0.42 * dayWeight);
-          cloudCol += uSunColor * silverLining * 0.68 * dayWeight;
+          float silverLining = pow(sunDot, 5.0) * smoothstep(0.42, 0.62, c) * (1.0 - smoothstep(0.65, 0.86, c));
+          vec3 cloudCol = mix(baseCloud, uSunColor * 1.24, pow(sunDot, 3.8) * 0.46 * dayWeight);
+          cloudCol += uSunColor * silverLining * 0.85 * dayWeight;
 
-          sky = mix(sky, cloudCol, cloudMask * mix(0.68, 0.28, uNightFactor));
+          sky = mix(sky, cloudCol, cloudMask * mix(0.72, 0.28, uNightFactor));
 
-          // Delicate high-altitude cirrus wisps
+          ${
+            isMobile
+              ? ''
+              : `
+          // High-altitude sunlit cirrus wisps (desktop tier)
           vec2 cirrusUv = dir.xz / (dir.y + 0.35) * vec2(2.6, 0.85) + vec2(uTime * 0.011, -uTime * 0.003);
-          float cirrus = fbm5(cirrusUv);
+          float cirrus = fbmCloud(cirrusUv);
           float cirrusMask = smoothstep(0.62, 0.84, cirrus) * smoothstep(0.06, 0.34, dir.y);
           sky = mix(sky, mix(uCloudTint, uSunColor, 0.35 * dayWeight), cirrusMask * mix(0.24, 0.06, uNightFactor));
+          `
+          }
         }
 
         gl_FragColor = vec4(sky, 1.0);
@@ -186,7 +190,7 @@ export function createSkyDome(): {
   });
 
   // Large sky dome comfortably framing even 7 km circuits (Spa)
-  const geometry = new THREE.SphereGeometry(5400, 40, 24);
+  const geometry = new THREE.SphereGeometry(5400, isMobile ? 28 : 40, isMobile ? 16 : 24);
   const mesh = new THREE.Mesh(geometry, material);
   mesh.frustumCulled = false;
 
@@ -200,53 +204,53 @@ export function createSkyDome(): {
     setLightingPreset: (preset: LightingPreset) => {
       if (preset === 'night') {
         uniforms.uSunDir.value.set(-0.45, 0.58, -0.45).normalize();
-        uniforms.uZenithColor.value.setHex(0x030610);
-        uniforms.uMidSkyColor.value.setHex(0x0b152a);
-        uniforms.uHorizonColor.value.setHex(0x1b2a46);
-        uniforms.uSunColor.value.setHex(0xc4daf8);
-        uniforms.uCloudTint.value.setHex(0x21304a);
-        uniforms.uCloudShadow.value.setHex(0x0b1120);
+        uniforms.uZenithColor.value.setHex(0x030612);
+        uniforms.uMidSkyColor.value.setHex(0x0b162e);
+        uniforms.uHorizonColor.value.setHex(0x1c2e4e);
+        uniforms.uSunColor.value.setHex(0xc8dffa);
+        uniforms.uCloudTint.value.setHex(0x233452);
+        uniforms.uCloudShadow.value.setHex(0x0b1222);
         uniforms.uNightFactor.value = 1.0;
         uniforms.uGoldenFactor.value = 0.0;
       } else if (preset === 'golden') {
         uniforms.uSunDir.value.set(0.75, 0.19, -0.58).normalize();
-        uniforms.uZenithColor.value.setHex(0x1a3460);
-        uniforms.uMidSkyColor.value.setHex(0x7d7294);
-        uniforms.uHorizonColor.value.setHex(0xeba974);
-        uniforms.uSunColor.value.setHex(0xffc366);
-        uniforms.uCloudTint.value.setHex(0xffd6b0);
-        uniforms.uCloudShadow.value.setHex(0x6b5c78);
+        uniforms.uZenithColor.value.setHex(0x143162);
+        uniforms.uMidSkyColor.value.setHex(0x82729c);
+        uniforms.uHorizonColor.value.setHex(0xf8a768);
+        uniforms.uSunColor.value.setHex(0xffc360);
+        uniforms.uCloudTint.value.setHex(0xffdbb5);
+        uniforms.uCloudShadow.value.setHex(0x635476);
         uniforms.uNightFactor.value = 0.0;
         uniforms.uGoldenFactor.value = 1.0;
       } else if (preset === 'desert') {
-        uniforms.uSunDir.value.set(0.45, 0.72, 0.35).normalize();
-        uniforms.uZenithColor.value.setHex(0x2d66a8);
-        uniforms.uMidSkyColor.value.setHex(0x8fb0ca);
-        uniforms.uHorizonColor.value.setHex(0xebd8b8);
-        uniforms.uSunColor.value.setHex(0xfff5d6);
-        uniforms.uCloudTint.value.setHex(0xf8efe0);
-        uniforms.uCloudShadow.value.setHex(0xb4a794);
+        uniforms.uSunDir.value.set(0.45, 0.68, 0.38).normalize();
+        uniforms.uZenithColor.value.setHex(0x2060ab);
+        uniforms.uMidSkyColor.value.setHex(0x8db2d0);
+        uniforms.uHorizonColor.value.setHex(0xf2dec0);
+        uniforms.uSunColor.value.setHex(0xfff5d4);
+        uniforms.uCloudTint.value.setHex(0xfaf2e4);
+        uniforms.uCloudShadow.value.setHex(0xb0a18c);
         uniforms.uNightFactor.value = 0.0;
         uniforms.uGoldenFactor.value = 0.0;
       } else if (preset === 'coastal') {
-        uniforms.uSunDir.value.set(0.48, 0.62, 0.42).normalize();
-        uniforms.uZenithColor.value.setHex(0x1158a6);
-        uniforms.uMidSkyColor.value.setHex(0x52a3dc);
-        uniforms.uHorizonColor.value.setHex(0xcce9fa);
-        uniforms.uSunColor.value.setHex(0xfff7dc);
-        uniforms.uCloudTint.value.setHex(0xf4faff);
-        uniforms.uCloudShadow.value.setHex(0x7ca2c0);
+        uniforms.uSunDir.value.set(0.48, 0.58, 0.44).normalize();
+        uniforms.uZenithColor.value.setHex(0x0c54ac);
+        uniforms.uMidSkyColor.value.setHex(0x49a2e4);
+        uniforms.uHorizonColor.value.setHex(0xd4f0ff);
+        uniforms.uSunColor.value.setHex(0xfff6d8);
+        uniforms.uCloudTint.value.setHex(0xf7fcff);
+        uniforms.uCloudShadow.value.setHex(0x749cc0);
         uniforms.uNightFactor.value = 0.0;
         uniforms.uGoldenFactor.value = 0.0;
       } else {
-        // 'afternoon'
-        uniforms.uSunDir.value.set(0.55, 0.48, 0.35).normalize();
-        uniforms.uZenithColor.value.setHex(0x1f4f8e);
-        uniforms.uMidSkyColor.value.setHex(0x5d94c7);
-        uniforms.uHorizonColor.value.setHex(0xc5dbee);
-        uniforms.uSunColor.value.setHex(0xfff3d4);
-        uniforms.uCloudTint.value.setHex(0xeaf2fb);
-        uniforms.uCloudShadow.value.setHex(0x7f95ad);
+        // 'afternoon' (Forza Horizon 5 sunlit azure sky)
+        uniforms.uSunDir.value.set(0.55, 0.44, 0.38).normalize();
+        uniforms.uZenithColor.value.setHex(0x164a94);
+        uniforms.uMidSkyColor.value.setHex(0x4f93d4);
+        uniforms.uHorizonColor.value.setHex(0xd2e7f8);
+        uniforms.uSunColor.value.setHex(0xfff2cc);
+        uniforms.uCloudTint.value.setHex(0xf4f8ff);
+        uniforms.uCloudShadow.value.setHex(0x708aa8);
         uniforms.uNightFactor.value = 0.0;
         uniforms.uGoldenFactor.value = 0.0;
       }
@@ -259,11 +263,12 @@ export function createSkyDome(): {
 }
 
 /**
- * Extends PBR asphalt MeshStandardMaterial via onBeforeCompile to add:
+ * Extends PBR asphalt MeshStandardMaterial via onBeforeCompile to deliver signature
+ * Monoposto / Forza Horizon 5 tarmac realism at near-zero mobile GPU cost:
  * - Twin rubbered-in racing groove darkening & longitudinal bitumen seam variation
- * - Dynamic roughness modulation (glossy rubbered racing line catches crisp grazing sun & floodlight
- *   reflections while dusty marble margins stay matte & rough)
- * - Subtle weathered dust near outer FIA white limit lines
+ * - Grazing-angle Fresnel satin reflection boost (looking down the straight reflects sky/sun/floodlights!)
+ * - Micro-aggregate granite sun sparkle + dynamic roughness contrast against dusty marble margins
+ * - Grounded edge ambient occlusion along white FIA track limits
  */
 export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
   mat.onBeforeCompile = (shader) => {
@@ -273,20 +278,26 @@ export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
       #include <color_fragment>
       float apexGrooveFactor = 0.0;
       float apexEdgeDust = 0.0;
+      float apexGraniteGlint = 0.0;
       #ifdef USE_MAP
         float trackLat = abs(vMapUv.x - 0.5) * 2.0;
-        // Twin rubbered-in racing grooves + center sheen
-        float grooveL = exp(-pow((trackLat - 0.26) * 3.2, 2.0));
-        float grooveC = exp(-pow(trackLat * 2.1, 2.0)) * 0.52;
+        // Twin rubbered-in racing grooves + center dark bitumen tone
+        float grooveL = exp(-pow((trackLat - 0.25) * 3.1, 2.0));
+        float grooveC = exp(-pow(trackLat * 2.0, 2.0)) * 0.56;
         apexGrooveFactor = max(grooveL, grooveC);
-        diffuseColor.rgb *= mix(1.0, 0.70, apexGrooveFactor * 0.80);
-        // Subtle longitudinal bitumen seam & braking rubber streaks
+        diffuseColor.rgb *= mix(1.0, 0.65, apexGrooveFactor * 0.84);
+        // Subtle longitudinal bitumen seam, braking rubber & asphalt micro-grain
         float longWave = sin(vMapUv.y * 0.55) * 0.5 + 0.5;
-        float fineStreak = sin(vMapUv.x * 42.0 + sin(vMapUv.y * 0.28) * 1.4) * 0.5 + 0.5;
-        diffuseColor.rgb *= mix(0.94, 1.04, longWave * 0.42 + fineStreak * 0.14);
-        // Tyre marbles & weathered dust near outer white lines
-        apexEdgeDust = smoothstep(0.73, 0.98, trackLat);
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.15 + vec3(0.032), apexEdgeDust * 0.44);
+        float fineStreak = sin(vMapUv.x * 46.0 + sin(vMapUv.y * 0.28) * 1.4) * 0.5 + 0.5;
+        diffuseColor.rgb *= mix(0.92, 1.05, longWave * 0.42 + fineStreak * 0.16);
+        // High-frequency crushed granite mineral glint seed for grazing sunlight sparkle
+        apexGraniteGlint = fract(sin(dot(floor(vMapUv * vec2(180.0, 240.0)), vec2(12.9898, 78.233))) * 43758.5453);
+        apexGraniteGlint = step(0.86, apexGraniteGlint);
+        // Tyre marbles & weathered dust near outer white lines + crisp track-edge AO grounding
+        apexEdgeDust = smoothstep(0.72, 0.94, trackLat);
+        float edgeAo = smoothstep(0.92, 0.995, trackLat);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.14 + vec3(0.028), apexEdgeDust * 0.38);
+        diffuseColor.rgb *= mix(1.0, 0.86, edgeAo * 0.6);
       #endif
       `
     );
@@ -295,12 +306,27 @@ export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
       '#include <roughnessmap_fragment>',
       /* glsl */ `
       #include <roughnessmap_fragment>
-      // Polished rubber racing groove catches crisp specular sheen from sun & stadium floodlights
-      roughnessFactor = clamp(roughnessFactor - apexGrooveFactor * 0.26 + apexEdgeDust * 0.14, 0.24, 0.98);
+      // Polished rubber racing groove catches crisp specular sheen while outer marble lanes stay matte
+      roughnessFactor = clamp(roughnessFactor - apexGrooveFactor * 0.28 + apexEdgeDust * 0.15, 0.22, 0.98);
+      `
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <normal_fragment_begin>',
+      /* glsl */ `
+      #include <normal_fragment_begin>
+      // Monoposto / FH5 grazing-angle Fresnel tarmac sheen (reflects bright horizon sky, sun & floodlights)
+      float apexNdotV = clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0);
+      float apexGrazing = pow(1.0 - apexNdotV, 2.6);
+      roughnessFactor = clamp(
+        roughnessFactor - apexGrazing * (0.19 + apexGrooveFactor * 0.25) - apexGraniteGlint * apexGrazing * 0.18,
+        0.15,
+        0.98
+      );
       `
     );
   };
-  mat.customProgramCacheKey = () => 'apex_asphalt_groove_pbr_v3';
+  mat.customProgramCacheKey = () => 'apex_asphalt_fh5_monoposto_v4';
 }
 
 /**

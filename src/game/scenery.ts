@@ -266,18 +266,18 @@ export function buildTrackScenery(
   const rightVerge = buildVergeEmbankment(1);
   disposables.push(leftVerge.geometry, rightVerge.geometry);
 
-  // 2. Track Surface (Asphalt + Racing Groove Roughness GLSL shader + Tangent Normal Map + Kerbs)
+  // 2. Track Surface (Asphalt + FH5/Monoposto Grazing Specular GLSL Shader + Tangent Normal Map + Kerbs)
   const asphaltMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.asphaltAlbedo,
     normalMap: isSoftwareGl ? null : textures.asphaltNormal,
-    normalScale: new THREE.Vector2(0.72, 0.72),
+    normalScale: new THREE.Vector2(0.80, 0.80),
     bumpMap: isSoftwareGl ? textures.asphaltBump : null,
     bumpScale: 0.024,
     roughnessMap: textures.asphaltRoughness,
-    roughness: 0.84,
-    metalness: 0.06,
-    envMapIntensity: 1.25,
+    roughness: 0.78,
+    metalness: 0.08,
+    envMapIntensity: 1.58,
   });
   enhanceAsphaltMaterial(asphaltMat);
   const vTiles = Math.max(120, Math.round(trackLen / 18));
@@ -285,8 +285,9 @@ export function buildTrackScenery(
   disposables.push(asphaltMesh.geometry, asphaltMat);
 
   const lineMat = new THREE.MeshStandardMaterial({
-    color: 0xf1f4f7,
-    roughness: 0.76,
+    color: 0xf6f9fc,
+    roughness: 0.68,
+    envMapIntensity: 1.15,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -299,10 +300,12 @@ export function buildTrackScenery(
     color: 0xffffff,
     map: textures.kerbAlbedo,
     normalMap: isSoftwareGl ? null : textures.kerbNormal,
-    normalScale: new THREE.Vector2(0.85, 0.85),
+    normalScale: new THREE.Vector2(0.92, 0.92),
     bumpMap: isSoftwareGl ? textures.kerbBump : null,
     bumpScale: 0.045,
-    roughness: 0.72,
+    roughness: 0.60,
+    metalness: 0.04,
+    envMapIntensity: 1.20,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -1253,6 +1256,44 @@ export function buildTrackScenery(
   group.add(marshalHuts, flagPanels, craneBooms);
   disposables.push(hutGeo, hutMat, flagPanelGeo, flagPanelMat, craneBoomGeo, craneMat);
 
+  // 10B. Instanced Broadcast TV Camera Gantry Towers (10 Towers Around Key Corners — 2 Draw Calls!)
+  {
+    const tvCount = 10;
+    const tvMastGeo = new THREE.CylinderGeometry(0.18, 0.34, 8.8, 6);
+    const tvPodGeo = new THREE.BoxGeometry(2.4, 2.2, 2.4);
+    const tvMasts = new THREE.InstancedMesh(tvMastGeo, steelMat, tvCount);
+    const tvPods = new THREE.InstancedMesh(tvPodGeo, roofMat, tvCount);
+    const tvLat = isStreet ? kerbOuter + 4.4 : track.barrierOffset + 5.2;
+    let tvi = 0;
+    for (let t = 0; t < tvCount; t++) {
+      const tu = wrapU(0.05 + t / tvCount);
+      const ts = sampleAt(tu, track);
+      const sd = t % 2 === 0 ? 1 : -1;
+      const tx = ts.x + ts.rx * (sd * tvLat);
+      const tz = ts.z + ts.rz * (sd * tvLat);
+      if (!isClearOfOtherTrackLoops(tx, tz, tu, 19, 0.03)) continue;
+
+      dummy.position.set(tx, ts.y + 4.4, tz);
+      dummy.rotation.set(0, Math.atan2(ts.tx, ts.tz), 0);
+      dummy.scale.setScalar(1);
+      dummy.updateMatrix();
+      tvMasts.setMatrixAt(tvi, dummy.matrix);
+
+      dummy.position.set(tx, ts.y + 9.4, tz);
+      dummy.updateMatrix();
+      tvPods.setMatrixAt(tvi, dummy.matrix);
+      tvi++;
+    }
+    tvMasts.count = tvi;
+    tvPods.count = tvi;
+    tvMasts.instanceMatrix.needsUpdate = true;
+    tvPods.instanceMatrix.needsUpdate = true;
+    tvMasts.computeBoundingSphere();
+    tvPods.computeBoundingSphere();
+    group.add(tvMasts, tvPods);
+    disposables.push(tvMastGeo, tvPodGeo);
+  }
+
   // Seeded deterministic PRNG per circuit
   let seed = 4219 + catalog.round * 7919;
   const rand = () => {
@@ -1260,39 +1301,55 @@ export function buildTrackScenery(
     return (seed - 1) / 2147483646;
   };
 
-  // 11A. Architectural Buildings: Dense City Skylines on Street/Semi-Urban Tracks + Paddock/Tech-Park Buildings on Permanent Tracks
+  // 11A. Architectural Buildings + Rooftop Crowns: Dense City Skylines on Street/Semi-Urban Tracks + Paddock/Tech-Park Structures on Permanent Tracks
   {
     const bldgGeo = new THREE.BoxGeometry(1, 1, 1);
+    const crownGeo = new THREE.BoxGeometry(0.68, 1, 0.68);
     const useLitFacade = isNight;
     const bldgMat = new THREE.MeshStandardMaterial({
       map: useLitFacade ? textures.buildingNightAlbedo : textures.buildingDayAlbedo,
-      color: useLitFacade ? 0xffffff : 0xd5dce3,
-      roughness: 0.68,
-      metalness: 0.25,
+      color: useLitFacade ? 0xffffff : 0xdbe2ea,
+      roughness: 0.62,
+      metalness: 0.28,
       emissive: useLitFacade ? new THREE.Color(0xdbeafe) : new THREE.Color(0x000000),
       emissiveMap: useLitFacade ? textures.buildingNightAlbedo : null,
-      emissiveIntensity: useLitFacade ? 0.95 : 0,
+      emissiveIntensity: useLitFacade ? 1.05 : 0,
+    });
+    const crownMat = new THREE.MeshStandardMaterial({
+      color: useLitFacade ? 0x1e293b : 0x384250,
+      roughness: 0.45,
+      metalness: 0.52,
+      emissive: useLitFacade ? new THREE.Color(0x38bdf8) : new THREE.Color(0x000000),
+      emissiveIntensity: useLitFacade ? 0.55 : 0,
     });
 
-    const maxBldgs = catalog.hasStreetWalls ? 175 : catalog.isSemiUrban ? 95 : 42;
+    const maxBldgs = catalog.hasStreetWalls ? 225 : catalog.isSemiUrban ? 135 : 74;
     const buildings = new THREE.InstancedMesh(bldgGeo, bldgMat, maxBldgs);
+    const rooftops = new THREE.InstancedMesh(crownGeo, crownMat, maxBldgs);
     const bldgCol = new THREE.Color();
     const minClear = catalog.hasStreetWalls
       ? Math.max(24, vergeOuter + 4)
-      : Math.max(36, vergeOuter + 12);
+      : Math.max(36, vergeOuter + 11);
     const minClearSq = minClear * minClear;
-    const searchSpan = Math.max(900, bounds.span * 1.25);
+    const searchSpan = Math.max(960, bounds.span * 1.28);
+
+    const isWarmEuro =
+      catalog.slug === 'monaco' ||
+      catalog.slug === 'barcelona' ||
+      catalog.slug === 'madring' ||
+      catalog.slug === 'monza' ||
+      catalog.slug === 'baku';
 
     let bPlaced = 0;
     let bGuard = 0;
-    while (bPlaced < maxBldgs && bGuard++ < 5200) {
+    while (bPlaced < maxBldgs && bGuard++ < 6800) {
       let x: number;
       let z: number;
       let heading = 0;
-      if (rand() < 0.82) {
+      if (rand() < 0.84) {
         const s = samples[Math.floor(rand() * nSeg)];
         const side = rand() > 0.5 ? 1 : -1;
-        const offset = minClear + 10 + rand() * (isStreet ? 48 : 85);
+        const offset = minClear + 9 + rand() * (isStreet ? 58 : 96);
         x = s.x + s.rx * side * offset;
         z = s.z + s.rz * side * offset;
         heading = Math.atan2(s.tx, s.tz);
@@ -1330,14 +1387,18 @@ export function buildTrackScenery(
       }
       if (!ok) continue;
 
-      const bw = 16 + rand() * 22;
-      const bd = 16 + rand() * 24;
+      const bw = 15 + rand() * 24;
+      const bd = 15 + rand() * 26;
       const bh =
-        catalog.slug === 'singapore' || catalog.slug === 'las-vegas' || catalog.slug === 'baku'
-          ? 24 + rand() * 58
+        catalog.slug === 'singapore' ||
+        catalog.slug === 'las-vegas' ||
+        catalog.slug === 'baku' ||
+        catalog.slug === 'melbourne' ||
+        catalog.slug === 'jeddah'
+          ? 24 + rand() * 64
           : isStreet || catalog.isSemiUrban
-          ? 14 + rand() * 32
-          : 9 + rand() * 15;
+          ? 15 + rand() * 36
+          : 9 + rand() * 17;
 
       dummy.position.set(x, bh * 0.5 + GROUND_Y, z);
       dummy.rotation.set(0, heading, 0);
@@ -1345,23 +1406,94 @@ export function buildTrackScenery(
       dummy.updateMatrix();
       buildings.setMatrixAt(bPlaced, dummy.matrix);
 
+      // Stepped architectural rooftop penthouse / mechanical crown for realistic skyline silhouettes
+      const crownH = 2.2 + rand() * 4.5;
+      dummy.position.set(x, bh + crownH * 0.5 + GROUND_Y, z);
+      dummy.scale.set(bw, crownH, bd);
+      dummy.updateMatrix();
+      rooftops.setMatrixAt(bPlaced, dummy.matrix);
+
       if (useLitFacade) {
-        bldgCol.setHSL(0.55 + rand() * 0.15, 0.2, 0.75 + rand() * 0.25);
-      } else if (catalog.slug === 'monaco') {
-        bldgCol.setHSL(0.08 + rand() * 0.05, 0.25, 0.72 + rand() * 0.18);
+        bldgCol.setHSL(0.55 + rand() * 0.15, 0.22, 0.78 + rand() * 0.22);
+      } else if (isWarmEuro) {
+        bldgCol.setHSL(0.08 + rand() * 0.05, 0.26, 0.74 + rand() * 0.18);
       } else {
-        bldgCol.setHSL(0.58, 0.08, 0.65 + rand() * 0.22);
+        bldgCol.setHSL(0.58, 0.09, 0.68 + rand() * 0.22);
       }
       buildings.setColorAt(bPlaced, bldgCol);
       bPlaced++;
     }
 
     buildings.count = bPlaced;
+    rooftops.count = bPlaced;
     buildings.instanceMatrix.needsUpdate = true;
+    rooftops.instanceMatrix.needsUpdate = true;
     if (buildings.instanceColor) buildings.instanceColor.needsUpdate = true;
     buildings.computeBoundingSphere();
-    group.add(buildings);
-    disposables.push(bldgGeo, bldgMat);
+    rooftops.computeBoundingSphere();
+    group.add(buildings, rooftops);
+    disposables.push(bldgGeo, crownGeo, bldgMat, crownMat);
+  }
+
+  // 11A-2. Regional Coastal/Desert Palm Boulevards (Miami, Monaco, Bahrain, Jeddah, Singapore, Yas Marina, Lusail, Sepang, Melbourne, Vegas)
+  const hasPalms =
+    catalog.slug === 'miami' ||
+    catalog.slug === 'monaco' ||
+    catalog.slug === 'bahrain' ||
+    catalog.slug === 'jeddah' ||
+    catalog.slug === 'singapore' ||
+    catalog.slug === 'yas-marina' ||
+    catalog.slug === 'lusail' ||
+    catalog.slug === 'sepang' ||
+    catalog.slug === 'melbourne' ||
+    catalog.slug === 'las-vegas';
+  if (hasPalms) {
+    const palmCount = 72;
+    const pTrunkGeo = new THREE.CylinderGeometry(0.18, 0.34, 8.8, 6);
+    const pCrownGeo = new THREE.ConeGeometry(3.4, 2.2, 7);
+    pCrownGeo.rotateX(Math.PI);
+    const pTrunkMat = new THREE.MeshStandardMaterial({ color: 0x7c5e42, roughness: 0.92 });
+    const pCrownMat = new THREE.MeshStandardMaterial({
+      color: 0x3b7a2a,
+      map: textures.foliageAlbedo,
+      roughness: 0.78,
+    });
+    const palmTrunks = new THREE.InstancedMesh(pTrunkGeo, pTrunkMat, palmCount);
+    const palmCrowns = new THREE.InstancedMesh(pCrownGeo, pCrownMat, palmCount);
+    const pLat = isStreet ? kerbOuter + 6.5 : track.barrierOffset + 7.2;
+    let pi = 0;
+    for (let i = 0; i < palmCount; i++) {
+      const pu = wrapU((i + 0.3) / palmCount);
+      const ps = sampleAt(pu, track);
+      const sd = i % 2 === 0 ? 1 : -1;
+      const dist = pLat + (i % 3) * 4.5;
+      const px = ps.x + ps.rx * (sd * dist);
+      const pz = ps.z + ps.rz * (sd * dist);
+      if (!isClearOfOtherTrackLoops(px, pz, pu, 20, 0.03)) continue;
+
+      const sc = 0.85 + rand() * 0.45;
+      const lean = (rand() - 0.5) * 0.14;
+      dummy.position.set(px, ps.y + 4.2 * sc, pz);
+      dummy.rotation.set(lean, rand() * Math.PI * 2, lean * 0.6);
+      dummy.scale.setScalar(sc);
+      dummy.updateMatrix();
+      palmTrunks.setMatrixAt(pi, dummy.matrix);
+
+      dummy.position.set(px + lean * 3, ps.y + 8.6 * sc, pz);
+      dummy.rotation.set(0, rand() * Math.PI * 2, 0);
+      dummy.scale.set(sc * 1.1, sc, sc * 1.1);
+      dummy.updateMatrix();
+      palmCrowns.setMatrixAt(pi, dummy.matrix);
+      pi++;
+    }
+    palmTrunks.count = pi;
+    palmCrowns.count = pi;
+    palmTrunks.instanceMatrix.needsUpdate = true;
+    palmCrowns.instanceMatrix.needsUpdate = true;
+    palmTrunks.computeBoundingSphere();
+    palmCrowns.computeBoundingSphere();
+    group.add(palmTrunks, palmCrowns);
+    disposables.push(pTrunkGeo, pCrownGeo, pTrunkMat, pCrownMat);
   }
 
   // 11B. Lush Trackside Trees, Forest Groves & Conical Pines/Cypresses (Framed Close to Barriers, Strictly Never On Track!)

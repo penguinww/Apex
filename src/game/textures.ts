@@ -161,8 +161,11 @@ export function createDynamicGantryBanner(
   return tex;
 }
 
-export function createProceduralTextures(maxAnisotropy: number): ProceduralTextureSet {
-  const aniso = Math.min(16, Math.max(1, maxAnisotropy));
+export function createProceduralTextures(
+  maxAnisotropy: number,
+  isMobile = false
+): ProceduralTextureSet {
+  const aniso = Math.min(isMobile ? 8 : 16, Math.max(1, maxAnisotropy));
   const rng = createSeededRng(90210);
 
   // 1. High-Definition 1024px Multi-Scale Graded Asphalt Albedo + Tangent Normal + Roughness
@@ -174,17 +177,19 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     for (let x = 0; x < 1024; x++) {
       const u = x / 1024;
       const lat = Math.abs(u - 0.5) * 2;
-      // Rubbered racing groove base tone
-      const groove = Math.exp(-Math.pow((lat - 0.25) * 3.0, 2)) * 13 + Math.exp(-Math.pow(lat * 2.2, 2)) * 7;
+      // Rich dark motorsport asphalt with twin rubbered racing grooves
+      const groove =
+        Math.exp(-Math.pow((lat - 0.25) * 3.0, 2)) * 15 +
+        Math.exp(-Math.pow(lat * 2.2, 2)) * 8;
       // Multi-scale crushed granite mineral speckles
       const r1 = rng();
-      const fineGrain = (r1 - 0.5) * 36;
-      const sparkle = r1 > 0.965 ? 24 : r1 < 0.03 ? -14 : 0;
-      const base = Math.max(16, Math.min(115, 48 - groove + fineGrain + sparkle + rowWave));
+      const fineGrain = (r1 - 0.5) * 38;
+      const sparkle = r1 > 0.962 ? 28 : r1 < 0.03 ? -15 : 0;
+      const base = Math.max(14, Math.min(112, 44 - groove + fineGrain + sparkle + rowWave));
       const idx = (y * 1024 + x) * 4;
-      aData[idx] = Math.round(base * 0.96);
-      aData[idx + 1] = Math.round(base * 1.0);
-      aData[idx + 2] = Math.round(base * 1.06);
+      aData[idx] = Math.round(base * 0.95);
+      aData[idx + 1] = Math.round(base * 0.99);
+      aData[idx + 2] = Math.round(base * 1.07);
       aData[idx + 3] = 255;
     }
   }
