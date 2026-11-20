@@ -68,6 +68,79 @@ function buildTrackStrip(
   return mesh;
 }
 
+/**
+ * Builds a 3D beveled FIA serrated kerb strip with a 4-vertex cross-section:
+ * inner trackside base -> slanted inner bevel ramp -> elevated serrated crown -> outer step drop.
+ */
+function buildBeveledKerbStrip(
+  parent: THREE.Group,
+  track: TrackData,
+  innerLat: number,
+  outerLat: number,
+  mat: THREE.Material,
+  vRepeat: number,
+  receiveShadow: boolean
+): THREE.Mesh {
+  const samples = track.samples;
+  const n = samples.length;
+  const posArr: number[] = [];
+  const uvArr: number[] = [];
+  const idxArr: number[] = [];
+
+  // Ensure winding order is counter-clockwise (upward normal) whether left (-X) or right (+X)
+  const leftToRight = innerLat < outerLat;
+  const l0 = leftToRight ? innerLat : outerLat;
+  const l3 = leftToRight ? outerLat : innerLat;
+  const l1 = l0 + (l3 - l0) * (leftToRight ? 0.26 : 0.14);
+  const l2 = l0 + (l3 - l0) * (leftToRight ? 0.86 : 0.74);
+
+  const y0 = leftToRight ? 0.008 : 0.004;
+  const y1 = leftToRight ? 0.068 : 0.056;
+  const y2 = leftToRight ? 0.056 : 0.068;
+  const y3 = leftToRight ? 0.004 : 0.008;
+
+  for (let i = 0; i <= n; i++) {
+    const s = samples[i % n];
+    const v = (i / n) * vRepeat;
+    posArr.push(
+      s.x + s.rx * l0,
+      s.y + y0,
+      s.z + s.rz * l0,
+      s.x + s.rx * l1,
+      s.y + y1,
+      s.z + s.rz * l1,
+      s.x + s.rx * l2,
+      s.y + y2,
+      s.z + s.rz * l2,
+      s.x + s.rx * l3,
+      s.y + y3,
+      s.z + s.rz * l3
+    );
+    uvArr.push(0, v, 0.25, v, 0.85, v, 1, v);
+    if (i < n) {
+      const k = i * 4;
+      for (let c = 0; c < 3; c++) {
+        const a = k + c;
+        const b = k + c + 1;
+        const d = k + 4 + c;
+        const e = k + 4 + c + 1;
+        idxArr.push(a, b, d, b, e, d);
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(posArr, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvArr, 2));
+  geo.setIndex(idxArr);
+  geo.computeVertexNormals();
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = receiveShadow;
+  parent.add(mesh);
+  return mesh;
+}
+
 function buildPitLaneRibbon(
   parent: THREE.Group,
   track: TrackData,
@@ -311,8 +384,8 @@ export function buildTrackScenery(
     polygonOffsetUnits: -1,
   });
   const kerbTiles = Math.max(180, Math.round(trackLen / 14));
-  const leftKerb = buildTrackStrip(group, track, -kerbOuter, -(halfW + 0.28), 0.016, kerbMat, kerbTiles, true);
-  const rightKerb = buildTrackStrip(group, track, halfW + 0.28, kerbOuter, 0.016, kerbMat, kerbTiles, true);
+  const leftKerb = buildBeveledKerbStrip(group, track, -(halfW + 0.28), -kerbOuter, kerbMat, kerbTiles, true);
+  const rightKerb = buildBeveledKerbStrip(group, track, halfW + 0.28, kerbOuter, kerbMat, kerbTiles, true);
   disposables.push(leftKerb.geometry, rightKerb.geometry, kerbMat);
 
   if (isStreet) {
@@ -984,13 +1057,16 @@ export function buildTrackScenery(
   }
   disposables.push(poleGeo, floodHeadGeo, floodHeadMat);
 
-  // 8. Continuous Instanced Safety Barriers + Overhead FIA Debris Catch Fencing
+  // 8. Continuous Instanced Safety Barriers (Metallic Armco / Concrete Street Walls) + Overhead FIA Debris Catch Fencing
   const wallHeight = isStreet ? 2.15 : 1.15;
   const wallGeo = new THREE.BoxGeometry(0.48, wallHeight, 7.6);
   const wallMat = new THREE.MeshStandardMaterial({
     map: isStreet ? textures.streetWallAlbedo : textures.wallAlbedo,
-    roughness: 0.55,
-    metalness: 0.18,
+    normalMap: isSoftwareGl ? null : textures.concreteNormal,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughness: isStreet ? 0.52 : 0.34,
+    metalness: isStreet ? 0.22 : 0.72,
+    envMapIntensity: isStreet ? 0.9 : 1.35,
   });
   const wallSegCount = Math.floor(trackLen / 7.4);
   const walls = new THREE.InstancedMesh(wallGeo, wallMat, wallSegCount * 2);
@@ -1131,7 +1207,8 @@ export function buildTrackScenery(
           dummy.rotation.set(0, Math.atan2(ss.tx, ss.tz), 0);
           dummy.scale.setScalar(1);
           dummy.updateMatrix();
-          tecproCol.setHex((tpi + seg + 2) % 2 === 0 ? 0xdc0700 : 0xf8fafc);
+          const tecproPalette = [0xdc0700, 0xf8fafc, 0x0284c7, 0xf8fafc];
+          tecproCol.setHex(tecproPalette[(tpi + seg + 4) % tecproPalette.length]);
           tecproBlocks.setMatrixAt(tpi, dummy.matrix);
           tecproBlocks.setColorAt(tpi, tecproCol);
           tpi++;

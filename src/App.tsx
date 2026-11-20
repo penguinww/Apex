@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CareerHub } from './components/CareerHub';
+import { GraphicsDebugOverlay } from './components/GraphicsDebugOverlay';
 import { LobbyMusicPlayer } from './components/LobbyMusicPlayer';
 import { MobileController, type SteerMode } from './components/MobileController';
 import { MultiplayerLobby } from './components/MultiplayerLobby';
@@ -68,6 +69,7 @@ import {
   GRAPHICS_QUALITY_LIST,
   getNextGraphicsQuality,
   type GraphicsQuality,
+  type GraphicsTuningOverrides,
 } from './game/graphics';
 import {
   ApexRaceEngine,
@@ -528,6 +530,14 @@ export default function App() {
     const next = getNextGraphicsQuality(snapshot.graphicsQuality);
     engineRef.current?.setGraphicsQuality(next);
   }, [snapshot.graphicsQuality]);
+
+  const handleUpdateGraphicsTuning = useCallback((patch: Partial<GraphicsTuningOverrides>) => {
+    engineRef.current?.setGraphicsTuning(patch);
+  }, []);
+
+  const handleResetGraphicsTuning = useCallback(() => {
+    engineRef.current?.resetGraphicsTuning();
+  }, []);
 
   const handleSelectLivery = useCallback((liveryId: string) => {
     engineRef.current?.setLivery(liveryId);
@@ -1095,6 +1105,12 @@ export default function App() {
           onStartRace={handleMpStartRace}
           onLeaveRoom={handleMpLeaveRoom}
           onClose={() => setMpLobbyOpen(false)}
+        />
+
+        {/* Live Graphics Debug Overlay (G Key) */}
+        <GraphicsDebugOverlay
+          onUpdateTuning={handleUpdateGraphicsTuning}
+          onResetTuning={handleResetGraphicsTuning}
         />
 
         {/* ACTIVE RACE HUD & HORIZONTAL MOBILE CONTROLLER */}

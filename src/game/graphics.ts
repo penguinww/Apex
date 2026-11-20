@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
@@ -12,6 +13,24 @@ export const GRAPHICS_QUALITY_STORAGE_KEY = 'apex_gp_graphics_quality_v1';
 export type MotionBlurMode = 'off' | 'short';
 export type SsaoQuality = 'medium' | 'high';
 export type LensEffectsQuality = 'low' | 'medium' | 'high';
+
+export interface GraphicsTuningOverrides {
+  envMapIntensity: number;
+  exposure: number;
+  clearcoatRoughness: number;
+  bloomIntensity: number;
+  fogDensity: number;
+  sunElevation: number;
+}
+
+export const DEFAULT_GRAPHICS_TUNING: GraphicsTuningOverrides = {
+  envMapIntensity: 1.4,
+  exposure: 1.0,
+  clearcoatRoughness: 0.06,
+  bloomIntensity: 0.16,
+  fogDensity: 1.0,
+  sunElevation: 48,
+};
 
 export interface VisualSettingsConfig {
   /** SDR Brightness (0..100, optimal 50 — balanced mid-tone gamma) */
@@ -594,11 +613,41 @@ function createForzaFilmicShader(isMobile: boolean) {
   };
 }
 
+/**
+ * Asynchronously loads the verified Radiance .hdr environment map for the given time-of-day
+ * preset (/textures/env_<preset>.hdr) via RGBELoader and converts it to a PMREM reflection cubemap.
+ */
+export function loadHdrEnvMapAsync(
+  renderer: THREE.WebGLRenderer,
+  preset: LightingPreset,
+  onLoaded: (pmremTexture: THREE.Texture) => void
+): void {
+  if (typeof window === 'undefined') return;
+  const loader = new RGBELoader();
+  loader.load(
+    `/textures/env_${preset}.hdr`,
+    (hdrTex) => {
+      hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      pmrem.compileEquirectangularShader();
+      const rt = pmrem.fromEquirectangular(hdrTex);
+      hdrTex.dispose();
+      pmrem.dispose();
+      onLoaded(rt.texture);
+    },
+    undefined,
+    () => {
+      // Procedural PMREM environment map is already active as instant fallback
+    }
+  );
+}
+
 export interface PostProcessingPipeline {
   render: () => void;
   resize: (width: number, height: number, dpr: number) => void;
   setLightingPreset: (preset: LightingPreset) => void;
   setQuality: (quality: GraphicsQuality) => void;
+  setTuningOverrides: (overrides: Partial<GraphicsTuningOverrides>) => void;
   update: (
     speedRatio: number,
     boostActive: boolean,
@@ -625,6 +674,8 @@ export function createPostProcessingPipeline(
   let height = Math.max(1, initialHeight);
   let dpr = initialDpr;
   let activePreset: LightingPreset = 'afternoon';
+  let customExposureOverride: number | null = null;
+  let customBloomOverride: number | null = null;
 
   let renderTarget: THREE.WebGLRenderTarget | null = null;
   let composer: EffectComposer | null = null;
@@ -654,10 +705,10 @@ export function createPostProcessingPipeline(
 
     if (activePreset === 'night') {
       // Night: readable shadow detail + crisp popping headlights & floodlights
-      bloomPass.strength = 0.34 * scale;
+      bloomPass.strength = customBloomOverride ?? 0.34 * scale;
       bloomPass.radius = 0.50;
       bloomPass.threshold = 0.90;
-      u.uExposure.value = 1.14 * hdrPaperWhiteScale;
+      u.uExposure.value = (customExposureOverride ?? 1.14) * hdrPaperWhiteScale;
       u.uContrast.value = 1.05;
       u.uVignette.value = 0.14;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.02, 1.01, 0.99);
@@ -665,10 +716,10 @@ export function createPostProcessingPipeline(
       (u.uSunColor.value as THREE.Color).setRGB(0.75, 0.88, 1.0);
     } else if (activePreset === 'golden') {
       // Golden hour: Medium Lens Effects keeps sunset glow rich without washing out road contrast
-      bloomPass.strength = 0.20 * scale;
+      bloomPass.strength = customBloomOverride ?? 0.20 * scale;
       bloomPass.radius = 0.42;
-      bloomPass.threshold = 1.06;
-      u.uExposure.value = 1.05 * hdrPaperWhiteScale;
+      bloomPass.threshold = 1.08;
+      u.uExposure.value = (customExposureOverride ?? 1.05) * hdrPaperWhiteScale;
       u.uContrast.value = 1.05;
       u.uVignette.value = 0.12;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.05, 1.01, 0.93);
@@ -676,31 +727,31 @@ export function createPostProcessingPipeline(
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.78, 0.46);
     } else if (activePreset === 'desert') {
       // Desert midday: 150-nit Paper White prevents chalky sand & keeps rich sky cloud texture
-      bloomPass.strength = 0.14 * scale;
+      bloomPass.strength = customBloomOverride ?? 0.14 * scale;
       bloomPass.radius = 0.36;
-      bloomPass.threshold = 1.16;
-      u.uExposure.value = 1.03 * hdrPaperWhiteScale;
+      bloomPass.threshold = 1.12;
+      u.uExposure.value = (customExposureOverride ?? 1.03) * hdrPaperWhiteScale;
       u.uContrast.value = 1.05;
       u.uVignette.value = 0.10;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.96);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.95, 0.98, 1.04);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.92, 0.76);
     } else if (activePreset === 'coastal') {
-      bloomPass.strength = 0.17 * scale;
+      bloomPass.strength = customBloomOverride ?? 0.17 * scale;
       bloomPass.radius = 0.38;
-      bloomPass.threshold = 1.12;
-      u.uExposure.value = 1.06 * hdrPaperWhiteScale;
+      bloomPass.threshold = 1.10;
+      u.uExposure.value = (customExposureOverride ?? 1.06) * hdrPaperWhiteScale;
       u.uContrast.value = 1.05;
       u.uVignette.value = 0.10;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.97);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.94, 0.98, 1.05);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.93, 0.78);
     } else {
-      // Afternoon: FH5 optimal 50 SDR / 150-nit HDR / 118 Saturation / 0.35 CAS
-      bloomPass.strength = 0.16 * scale;
+      // Afternoon: FH5 optimal 50 SDR / 150-nit HDR / 118 Saturation / 0.35 CAS / 1.10 Bloom threshold
+      bloomPass.strength = customBloomOverride ?? 0.16 * scale;
       bloomPass.radius = 0.38;
-      bloomPass.threshold = 1.12;
-      u.uExposure.value = 1.06 * hdrPaperWhiteScale;
+      bloomPass.threshold = 1.10;
+      u.uExposure.value = (customExposureOverride ?? 1.06) * hdrPaperWhiteScale;
       u.uContrast.value = 1.05;
       u.uVignette.value = 0.10;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.97);
@@ -761,7 +812,7 @@ export function createPostProcessingPipeline(
     const bloomScale = cfg.bloomResolutionScale || 0.5;
     const bloomW = Math.max(1, Math.floor(width * bloomScale));
     const bloomH = Math.max(1, Math.floor(height * bloomScale));
-    bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.16, 0.38, 1.12);
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.16, 0.38, 1.10);
     filmicPass = new ShaderPass(createForzaFilmicShader(isMobile));
 
     composer.addPass(renderPass);
@@ -806,6 +857,15 @@ export function createPostProcessingPipeline(
       if (nextQuality === quality) return;
       quality = nextQuality;
       rebuild();
+    },
+    setTuningOverrides: (overrides: Partial<GraphicsTuningOverrides>) => {
+      if (overrides.exposure !== undefined) {
+        customExposureOverride = overrides.exposure;
+      }
+      if (overrides.bloomIntensity !== undefined) {
+        customBloomOverride = overrides.bloomIntensity;
+      }
+      applyPresetParams();
     },
     update: (
       speedRatio: number,

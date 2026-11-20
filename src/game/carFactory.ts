@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { CarLivery } from './liveries';
@@ -208,7 +209,8 @@ function getSharedCarResources(
         name: 'carbon',
         color: 0xffffff,
         map: textures.carbonAlbedo,
-        roughness: 0.40,
+        roughnessMap: textures.carbonBump,
+        roughness: 0.35,
         metalness: 0.20,
         bumpMap: textures.carbonBump,
         bumpScale: 0.009,
@@ -220,17 +222,18 @@ function getSharedCarResources(
         map: textures.carbonAlbedo,
         normalMap: textures.carbonNormal,
         normalScale: new THREE.Vector2(0.62, 0.62),
-        roughness: 0.32,
-        metalness: 0.24,
+        roughnessMap: textures.carbonBump,
+        roughness: 0.35,
+        metalness: 0.20,
         clearcoat: 0.68,
         clearcoatRoughness: 0.18,
-        envMapIntensity: 1.48,
+        envMapIntensity: 1.4,
       });
 
   const tireMat = new THREE.MeshStandardMaterial({
     name: 'tire',
     color: 0x131519,
-    roughness: 0.80,
+    roughness: 0.85,
     metalness: 0.06,
     normalMap: isSoftwareGl ? null : textures.tireNormal,
     normalScale: new THREE.Vector2(0.48, 0.48),
@@ -517,17 +520,57 @@ export function disposeSharedCarResources(): void {
 
 let cachedTemplatePromise: Promise<THREE.Group | null> | null = null;
 
+/**
+ * Computes the imported GLB model's Box3 bounding box, auto-scales and centers it
+ * to match the car collider dimensions (~5.1m length) if outside expected bounds,
+ * and grounds the wheel bottoms to y = 0.
+ */
+export function normalizeAndGroundCarTemplate(scene: THREE.Group): THREE.Group {
+  scene.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(scene);
+  if (box.isEmpty()) return scene;
+
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  // Target F1 collider length is ~5.0m..5.6m along Z; auto-scale if imported model uses different units
+  const maxSpan = Math.max(size.x, size.y, size.z);
+  if (maxSpan > 0.01 && (maxSpan < 3.8 || maxSpan > 6.8)) {
+    const scaleFactor = 5.2 / maxSpan;
+    scene.scale.multiplyScalar(scaleFactor);
+    scene.updateMatrixWorld(true);
+    box.setFromObject(scene);
+    box.getCenter(center);
+  }
+
+  // Center X laterally and ground wheel bottoms cleanly to y = 0
+  if (Math.abs(center.x) > 0.05 || Math.abs(box.min.y) > 0.025) {
+    scene.position.x -= center.x;
+    scene.position.y -= box.min.y;
+    scene.updateMatrixWorld(true);
+  }
+  return scene;
+}
+
 export function preloadF1CarModel(): Promise<THREE.Group | null> {
   if (cachedTemplatePromise) return cachedTemplatePromise;
   const loader = new GLTFLoader();
+  const dracoLoader = new DRACOLoader();
+  dracoLoader.setDecoderPath('/draco/');
+  loader.setDRACOLoader(dracoLoader);
+
   cachedTemplatePromise = new Promise((resolve) => {
     loader.load(
       '/models/f1_car.glb',
       (gltf) => {
-        resolve(gltf.scene);
+        dracoLoader.dispose();
+        resolve(normalizeAndGroundCarTemplate(gltf.scene));
       },
       undefined,
       (err) => {
+        dracoLoader.dispose();
         console.warn('Failed to load /models/f1_car.glb, falling back:', err);
         resolve(null);
       }
@@ -566,7 +609,7 @@ function resolveCarMaterial(
           color: livery.bodyColor,
           roughness: useFastMobileMaterial ? 0.16 : 0.22,
           metalness: 0.44,
-          envMapIntensity: useFastMobileMaterial ? 1.55 : 1.12,
+          envMapIntensity: useFastMobileMaterial ? 1.4 : 1.12,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'body',
@@ -574,10 +617,10 @@ function resolveCarMaterial(
           roughness: 0.18,
           metalness: 0.44,
           clearcoat: 1.0,
-          clearcoatRoughness: 0.045,
-          ior: 1.52,
+          clearcoatRoughness: 0.06,
+          ior: 1.5,
           reflectivity: 0.95,
-          envMapIntensity: 1.55,
+          envMapIntensity: 1.4,
         });
     return { mat, owned: true };
   }
@@ -596,8 +639,9 @@ function resolveCarMaterial(
           color: livery.secondaryColor,
           roughness: 0.26,
           metalness: 0.34,
-          clearcoat: 0.80,
-          clearcoatRoughness: 0.12,
+          clearcoat: 0.85,
+          clearcoatRoughness: 0.08,
+          ior: 1.5,
           envMapIntensity: 1.35,
         });
     return { mat, owned: true };
@@ -617,9 +661,10 @@ function resolveCarMaterial(
           color: livery.accentColor,
           roughness: 0.20,
           metalness: 0.28,
-          clearcoat: 0.90,
+          clearcoat: 1.0,
           clearcoatRoughness: 0.06,
-          envMapIntensity: 1.40,
+          ior: 1.5,
+          envMapIntensity: 1.4,
         });
     return { mat, owned: true };
   }
@@ -932,11 +977,56 @@ export function buildRealCarRig(
 
   // Wrap each of the 4 wheel nodes in an orthogonal steerPivot -> spinNode hierarchy
   const wheelSpecs = [
-    { name: 'FrontLeftWheel', isFront: true, radius: 0.3525 * spec.wheelScale[1] },
-    { name: 'FrontRightWheel', isFront: true, radius: 0.3525 * spec.wheelScale[1] },
-    { name: 'RearLeftWheel', isFront: false, radius: 0.355 * spec.wheelScale[1] },
-    { name: 'RearRightWheel', isFront: false, radius: 0.355 * spec.wheelScale[1] },
+    {
+      name: 'FrontLeftWheel',
+      aliases: ['front_left', 'wheel_fl', 'tire_fl', 'rim_fl', 'fl_wheel'],
+      isFront: true,
+      isLeft: true,
+      radius: 0.3525 * spec.wheelScale[1],
+    },
+    {
+      name: 'FrontRightWheel',
+      aliases: ['front_right', 'wheel_fr', 'tire_fr', 'rim_fr', 'fr_wheel'],
+      isFront: true,
+      isLeft: false,
+      radius: 0.3525 * spec.wheelScale[1],
+    },
+    {
+      name: 'RearLeftWheel',
+      aliases: ['rear_left', 'wheel_rl', 'tire_rl', 'rim_rl', 'rl_wheel'],
+      isFront: false,
+      isLeft: true,
+      radius: 0.355 * spec.wheelScale[1],
+    },
+    {
+      name: 'RearRightWheel',
+      aliases: ['rear_right', 'wheel_rr', 'tire_rr', 'rim_rr', 'rr_wheel'],
+      isFront: false,
+      isLeft: false,
+      radius: 0.355 * spec.wheelScale[1],
+    },
   ];
+
+  const findWheelNode = (wSpec: (typeof wheelSpecs)[number]): THREE.Object3D | null => {
+    const exact = model.getObjectByName(wSpec.name);
+    if (exact) return exact;
+    let matched: THREE.Object3D | null = null;
+    model.traverse((child) => {
+      if (matched) return;
+      const lower = (child.name || '').toLowerCase();
+      if (!lower) return;
+      if (wSpec.aliases.some((alias) => lower.includes(alias))) {
+        matched = child;
+      } else if (
+        (lower.includes('wheel') || lower.includes('tire') || lower.includes('rim')) &&
+        (wSpec.isFront ? lower.includes('front') : lower.includes('rear')) &&
+        (wSpec.isLeft ? lower.includes('left') : lower.includes('right'))
+      ) {
+        matched = child;
+      }
+    });
+    return matched;
+  };
 
   // Pirelli-style sidewall compound color stripe ring (Red=Soft, Yellow=Medium, White=Hard)
   const stripeHex = TIRE_COMPOUND_RING_HEX[tireCompound] ?? 0xef4444;
@@ -952,7 +1042,7 @@ export function buildRealCarRig(
   const wheels: WheelRig[] = [];
   for (let i = 0; i < wheelSpecs.length; i++) {
     const wSpec = wheelSpecs[i];
-    const wheelNode = model.getObjectByName(wSpec.name);
+    const wheelNode = findWheelNode(wSpec);
     if (!wheelNode || !wheelNode.parent) continue;
 
     const parent = wheelNode.parent;
@@ -1005,13 +1095,13 @@ export function buildRealCarRig(
     canReceiveShadow
   );
 
-  // Glowing HDR brake rotors tucked inside wheel hubs
+  // Heat-reactive cherry-red HDR brake rotors tucked inside wheel hubs (emissiveIntensity > 1.5 under heavy braking)
   const brakeGlowMat = new THREE.MeshStandardMaterial({
-    color: 0x26120c,
-    emissive: 0xff4500,
+    color: 0x26100c,
+    emissive: 0xff1e08,
     emissiveIntensity: 0,
-    roughness: 0.42,
-    metalness: 0.5,
+    roughness: 0.40,
+    metalness: 0.52,
   });
   ownedDisposables.push(brakeGlowMat);
   for (let i = 0; i < wheels.length; i++) {

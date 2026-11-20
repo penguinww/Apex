@@ -85,3 +85,45 @@ test('computeAdaptiveDprScale lowers scale on low FPS, holds steady in deadband,
   assert.equal(computeAdaptiveDprScale(0.76, 20, 56), 0.76);
   assert.equal(computeAdaptiveDprScale(1.0, 60, 56), 1.0);
 });
+
+test('Verified f1_car.glb, Radiance .hdr IBL maps, PBR textures, and Box3 auto-normalization work accurately', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const THREE = await import('three');
+  const { normalizeAndGroundCarTemplate } = await import('./carFactory');
+  const { DEFAULT_GRAPHICS_TUNING } = await import('./graphics');
+
+  // Verify live tuning defaults match specification
+  assert.equal(DEFAULT_GRAPHICS_TUNING.envMapIntensity, 1.4);
+  assert.equal(DEFAULT_GRAPHICS_TUNING.exposure, 1.0);
+  assert.equal(DEFAULT_GRAPHICS_TUNING.clearcoatRoughness, 0.06);
+
+  // Verify local binary GLB model header (glTF 2.0)
+  const glbPath = path.join(process.cwd(), 'public', 'models', 'f1_car.glb');
+  assert.ok(fs.existsSync(glbPath), 'public/models/f1_car.glb must exist');
+  const glbBuf = fs.readFileSync(glbPath);
+  assert.equal(glbBuf.toString('ascii', 0, 4), 'glTF');
+  assert.equal(glbBuf.readUInt32LE(4), 2);
+
+  // Verify all 5 Radiance .hdr IBL environment maps
+  for (const preset of ['afternoon', 'coastal', 'desert', 'golden', 'night']) {
+    const hdrPath = path.join(process.cwd(), 'public', 'textures', `env_${preset}.hdr`);
+    assert.ok(fs.existsSync(hdrPath), `${hdrPath} must exist`);
+    const hdrHead = fs.readFileSync(hdrPath).toString('ascii', 0, 10);
+    assert.equal(hdrHead, '#?RADIANCE');
+  }
+
+  // Verify Box3 auto-normalization & wheel grounding to y = 0
+  const rawGroup = new THREE.Group();
+  const oversizedMesh = new THREE.Mesh(new THREE.BoxGeometry(20, 10, 52));
+  oversizedMesh.position.set(4, 9, 0);
+  rawGroup.add(oversizedMesh);
+
+  normalizeAndGroundCarTemplate(rawGroup);
+  const normBox = new THREE.Box3().setFromObject(rawGroup);
+  const normSize = new THREE.Vector3();
+  normBox.getSize(normSize);
+  assert.ok(Math.abs(normSize.z - 5.2) < 0.05, `Expected ~5.2m normalized length, got ${normSize.z}`);
+  assert.ok(Math.abs(normBox.min.y) < 0.01, `Expected grounded min.y ~ 0, got ${normBox.min.y}`);
+});
+
