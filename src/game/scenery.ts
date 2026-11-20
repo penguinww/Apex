@@ -275,9 +275,9 @@ export function buildTrackScenery(
     bumpMap: isSoftwareGl ? textures.asphaltBump : null,
     bumpScale: 0.024,
     roughnessMap: textures.asphaltRoughness,
-    roughness: 0.82,
+    roughness: 0.78,
     metalness: 0.06,
-    envMapIntensity: 1.05,
+    envMapIntensity: 1.2,
   });
   enhanceAsphaltMaterial(asphaltMat);
   const vTiles = Math.max(120, Math.round(trackLen / 18));
@@ -287,7 +287,7 @@ export function buildTrackScenery(
   const lineMat = new THREE.MeshStandardMaterial({
     color: 0xe6ecf2,
     roughness: 0.74,
-    envMapIntensity: 0.75,
+    envMapIntensity: 0.9,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -305,7 +305,7 @@ export function buildTrackScenery(
     bumpScale: 0.045,
     roughness: 0.66,
     metalness: 0.03,
-    envMapIntensity: 0.78,
+    envMapIntensity: 0.95,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -1454,7 +1454,7 @@ export function buildTrackScenery(
     pCrownGeo.rotateX(Math.PI);
     const pTrunkMat = new THREE.MeshStandardMaterial({ color: 0x7c5e42, roughness: 0.92 });
     const pCrownMat = new THREE.MeshStandardMaterial({
-      color: 0x3b7a2a,
+      color: 0xd8f5c8,
       map: textures.foliageAlbedo,
       roughness: 0.78,
     });
@@ -1692,8 +1692,8 @@ export function buildTrackScenery(
   ridgeGeo.computeVertexNormals();
   const ridgeMat = new THREE.MeshStandardMaterial({
     map: isDesert ? textures.sandAlbedo : textures.grassAlbedo,
-    color: isNight ? 0x1a263a : isDesert ? 0xc2ab87 : 0x627c5e,
-    roughness: 0.96,
+    color: isNight ? 0x3c5278 : isDesert ? 0xf2dfc2 : 0xb8d8a8,
+    roughness: 0.94,
   });
   const ridgeMesh = new THREE.Mesh(ridgeGeo, ridgeMat);
   group.add(ridgeMesh);

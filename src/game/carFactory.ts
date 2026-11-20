@@ -566,7 +566,7 @@ function resolveCarMaterial(
           color: livery.bodyColor,
           roughness: useFastMobileMaterial ? 0.16 : 0.22,
           metalness: 0.44,
-          envMapIntensity: useFastMobileMaterial ? 1.38 : 1.12,
+          envMapIntensity: useFastMobileMaterial ? 1.55 : 1.12,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'body',
@@ -577,7 +577,7 @@ function resolveCarMaterial(
           clearcoatRoughness: 0.045,
           ior: 1.52,
           reflectivity: 0.95,
-          envMapIntensity: 1.35,
+          envMapIntensity: 1.55,
         });
     return { mat, owned: true };
   }
@@ -589,7 +589,7 @@ function resolveCarMaterial(
           color: livery.secondaryColor,
           roughness: useFastMobileMaterial ? 0.24 : 0.30,
           metalness: 0.32,
-          envMapIntensity: useFastMobileMaterial ? 1.18 : 0.98,
+          envMapIntensity: useFastMobileMaterial ? 1.35 : 0.98,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'secondary',
@@ -598,7 +598,7 @@ function resolveCarMaterial(
           metalness: 0.34,
           clearcoat: 0.80,
           clearcoatRoughness: 0.12,
-          envMapIntensity: 1.18,
+          envMapIntensity: 1.35,
         });
     return { mat, owned: true };
   }
@@ -610,7 +610,7 @@ function resolveCarMaterial(
           color: livery.accentColor,
           roughness: useFastMobileMaterial ? 0.20 : 0.26,
           metalness: 0.26,
-          envMapIntensity: useFastMobileMaterial ? 1.20 : 1.02,
+          envMapIntensity: useFastMobileMaterial ? 1.38 : 1.02,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'accent',
@@ -619,7 +619,7 @@ function resolveCarMaterial(
           metalness: 0.28,
           clearcoat: 0.90,
           clearcoatRoughness: 0.06,
-          envMapIntensity: 1.22,
+          envMapIntensity: 1.40,
         });
     return { mat, owned: true };
   }

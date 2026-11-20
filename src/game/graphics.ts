@@ -294,7 +294,7 @@ export function createDynamicSkyEnvMap(
           col = mix(uHorizon, uZenith, smoothstep(0.0, 0.68, d.y));
           // Controlled automotive horizon reflection band for crisp clearcoat sheen without blow-out
           float ribbon = exp(-pow((d.y - 0.045) * 14.0, 2.0));
-          col += uHorizonRibbon * ribbon * 0.32;
+          col += uHorizonRibbon * ribbon * 0.5;
         } else {
           // Ground bounce for balanced light/dark reflection contrast on curved sidepods
           col = mix(uGround * 0.58, uGround, smoothstep(0.0, 0.42, -d.y));
@@ -348,7 +348,7 @@ export function createDynamicSkyEnvMap(
   } else {
     // Balanced sky softboxes for glossy car paint specular sweeps without over-brightening
     const skySoftboxMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.35, 1.40, 1.48),
+      color: new THREE.Color(1.7, 1.76, 1.85),
       side: THREE.DoubleSide,
     });
     disposables.push(skySoftboxMat);
@@ -383,11 +383,13 @@ function createForzaFilmicShader(isMobile: boolean) {
   return {
     uniforms: {
       tDiffuse: { value: null as THREE.Texture | null },
-      uExposure: { value: 1.12 },
-      uVignette: { value: 0.22 },
+      uExposure: { value: 1.18 },
+      uVignette: { value: 0.14 },
       uChromatic: { value: 0.0 },
       uMotionBlur: { value: 0.0 },
-      uContrast: { value: 1.09 },
+      uContrast: { value: 1.04 },
+      uMidLift: { value: 0.90 },
+      uShadowLift: { value: 0.022 },
       uSaturation: { value: 1.16 },
       uWarmHighlights: { value: new THREE.Color(1.04, 1.01, 0.96) },
       uCoolShadows: { value: new THREE.Color(0.95, 0.98, 1.05) },
@@ -410,6 +412,8 @@ function createForzaFilmicShader(isMobile: boolean) {
       uniform float uChromatic;
       uniform float uMotionBlur;
       uniform float uContrast;
+      uniform float uMidLift;
+      uniform float uShadowLift;
       uniform float uSaturation;
       uniform vec3 uWarmHighlights;
       uniform vec3 uCoolShadows;
@@ -492,6 +496,9 @@ function createForzaFilmicShader(isMobile: boolean) {
 
         // 3. HDR exposure & ACES Filmic tone mapping
         col = acesFilmic(max(col, vec3(0.0)) * uExposure);
+        // Remaster mid-tone lift + gentle shadow fill: keeps depth without crushing the scene dark
+        col = pow(max(col, vec3(0.0)), vec3(uMidLift));
+        col += uShadowLift * (1.0 - col);
 
         // 4. Warm-sun / cool-shadow split-toning & motorsport vibrance (Monoposto / FH5 punch)
         float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -566,10 +573,10 @@ export function createPostProcessingPipeline(
       bloomPass.strength = 0.38 * scale;
       bloomPass.radius = 0.56;
       bloomPass.threshold = 0.88;
-      u.uExposure.value = 0.92;
-      u.uContrast.value = 1.08;
+      u.uExposure.value = 1.22;
+      u.uContrast.value = 1.04;
       u.uSaturation.value = 1.16;
-      u.uVignette.value = 0.26;
+      u.uVignette.value = 0.18;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.02, 1.01, 0.99);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.92, 0.96, 1.06);
       (u.uSunColor.value as THREE.Color).setRGB(0.75, 0.88, 1.0);
@@ -577,10 +584,10 @@ export function createPostProcessingPipeline(
       bloomPass.strength = 0.26 * scale;
       bloomPass.radius = 0.48;
       bloomPass.threshold = 1.02;
-      u.uExposure.value = 0.88;
-      u.uContrast.value = 1.09;
+      u.uExposure.value = 1.16;
+      u.uContrast.value = 1.04;
       u.uSaturation.value = 1.18;
-      u.uVignette.value = 0.23;
+      u.uVignette.value = 0.15;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.06, 1.01, 0.92);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.93, 0.96, 1.06);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.76, 0.42);
@@ -588,10 +595,10 @@ export function createPostProcessingPipeline(
       bloomPass.strength = 0.18 * scale;
       bloomPass.radius = 0.40;
       bloomPass.threshold = 1.12;
-      u.uExposure.value = 0.86;
-      u.uContrast.value = 1.08;
+      u.uExposure.value = 1.18;
+      u.uContrast.value = 1.04;
       u.uSaturation.value = 1.14;
-      u.uVignette.value = 0.20;
+      u.uVignette.value = 0.12;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.04, 1.01, 0.96);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.95, 0.98, 1.04);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.92, 0.74);
@@ -599,10 +606,10 @@ export function createPostProcessingPipeline(
       bloomPass.strength = 0.20 * scale;
       bloomPass.radius = 0.42;
       bloomPass.threshold = 1.08;
-      u.uExposure.value = 0.88;
-      u.uContrast.value = 1.08;
+      u.uExposure.value = 1.18;
+      u.uContrast.value = 1.04;
       u.uSaturation.value = 1.16;
-      u.uVignette.value = 0.20;
+      u.uVignette.value = 0.12;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.97);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.94, 0.98, 1.05);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.93, 0.76);
@@ -611,10 +618,10 @@ export function createPostProcessingPipeline(
       bloomPass.strength = 0.19 * scale;
       bloomPass.radius = 0.42;
       bloomPass.threshold = 1.08;
-      u.uExposure.value = 0.88;
-      u.uContrast.value = 1.08;
+      u.uExposure.value = 1.18;
+      u.uContrast.value = 1.04;
       u.uSaturation.value = 1.15;
-      u.uVignette.value = 0.21;
+      u.uVignette.value = 0.12;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.97);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.94, 0.98, 1.05);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.91, 0.72);

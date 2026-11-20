@@ -114,45 +114,334 @@ function createSeededRng(seed: number): () => number {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Procedural toolkit: tileable value-noise / fbm, cellular (worley) grids,
+// pre-baked low-frequency fields and a per-pixel painter.
+// ---------------------------------------------------------------------------
+
+const TAU = Math.PI * 2;
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function smooth01(t: number): number {
+  const c = clamp01(t);
+  return c * c * (3 - 2 * c);
+}
+
+/** Fast deterministic integer-lattice hash -> [0,1). */
+function hash2(ix: number, iy: number, seed: number): number {
+  let h = (Math.imul(ix | 0, 0x27d4eb2d) ^ Math.imul(iy | 0, 0x165667b1) ^ Math.imul(seed | 0, 0x9e3779b1)) | 0;
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+/** Periodic smooth value noise on a (px x py) lattice. */
+function vnoise(x: number, y: number, px: number, py: number, seed: number): number {
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const fx = x - x0;
+  const fy = y - y0;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+  const ax = ((x0 % px) + px) % px;
+  const ay = ((y0 % py) + py) % py;
+  const bx = (ax + 1) % px;
+  const by = (ay + 1) % py;
+  const a = hash2(ax, ay, seed);
+  const b = hash2(bx, ay, seed);
+  const c = hash2(ax, by, seed);
+  const d = hash2(bx, by, seed);
+  return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
+}
+
+/** Tileable fractal Brownian motion; u,v in [0,1), base lattice (fx x fy). Returns ~[0,1]. */
+function fbm(u: number, v: number, fx: number, fy: number, octaves: number, seed: number): number {
+  let sum = 0;
+  let amp = 0.5;
+  let norm = 0;
+  let px = fx;
+  let py = fy;
+  for (let o = 0; o < octaves; o++) {
+    sum += amp * vnoise(u * px, v * py, px, py, seed + o * 17);
+    norm += amp;
+    amp *= 0.5;
+    px *= 2;
+    py *= 2;
+  }
+  return sum / norm;
+}
+
+interface Field {
+  w: number;
+  h: number;
+  d: Float32Array;
+}
+
+/** Pre-bakes a (tileable) scalar field on a coarse grid for cheap bilinear lookup. */
+function makeField(w: number, h: number, fn: (u: number, v: number) => number): Field {
+  const d = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      d[y * w + x] = fn((x + 0.5) / w, (y + 0.5) / h);
+    }
+  }
+  return { w, h, d };
+}
+
+function sampleField(f: Field, u: number, v: number): number {
+  const x = u * f.w - 0.5;
+  const y = v * f.h - 0.5;
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const fx = x - x0;
+  const fy = y - y0;
+  const xa = ((x0 % f.w) + f.w) % f.w;
+  const ya = ((y0 % f.h) + f.h) % f.h;
+  const xb = (xa + 1) % f.w;
+  const yb = (ya + 1) % f.h;
+  const a = f.d[ya * f.w + xa];
+  const b = f.d[ya * f.w + xb];
+  const c = f.d[yb * f.w + xa];
+  const d = f.d[yb * f.w + xb];
+  return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+}
+
+interface CellHit {
+  d1: number;
+  d2: number;
+  id: number;
+  dx: number;
+  dy: number;
+}
+
+/** Tileable jittered cellular grid (worley) with pre-baked feature points. */
+class CellGrid {
+  private readonly ox: Float32Array;
+  private readonly oy: Float32Array;
+  private readonly ids: Float32Array;
+  constructor(
+    private readonly n: number,
+    seed: number,
+    jitter = 0.8
+  ) {
+    this.ox = new Float32Array(n * n);
+    this.oy = new Float32Array(n * n);
+    this.ids = new Float32Array(n * n);
+    for (let gy = 0; gy < n; gy++) {
+      for (let gx = 0; gx < n; gx++) {
+        const i = gy * n + gx;
+        this.ox[i] = 0.5 + (hash2(gx, gy, seed) - 0.5) * jitter;
+        this.oy[i] = 0.5 + (hash2(gx, gy, seed + 101) - 0.5) * jitter;
+        this.ids[i] = hash2(gx, gy, seed + 7);
+      }
+    }
+  }
+  query(u: number, v: number, out: CellHit): void {
+    const n = this.n;
+    const x = u * n;
+    const y = v * n;
+    const cx = Math.floor(x);
+    const cy = Math.floor(y);
+    let d1 = 9;
+    let d2 = 9;
+    let bi = 0;
+    let bdx = 0;
+    let bdy = 0;
+    for (let j = -1; j <= 1; j++) {
+      const gy = cy + j;
+      const wy = gy < 0 ? gy + n : gy >= n ? gy - n : gy;
+      for (let i = -1; i <= 1; i++) {
+        const gx = cx + i;
+        const wx = gx < 0 ? gx + n : gx >= n ? gx - n : gx;
+        const idx = wy * n + wx;
+        const dx = x - (gx + this.ox[idx]);
+        const dy = y - (gy + this.oy[idx]);
+        const d = dx * dx + dy * dy;
+        if (d < d1) {
+          d2 = d1;
+          d1 = d;
+          bi = idx;
+          bdx = dx;
+          bdy = dy;
+        } else if (d < d2) {
+          d2 = d;
+        }
+      }
+    }
+    out.d1 = Math.sqrt(d1);
+    out.d2 = Math.sqrt(d2);
+    out.id = this.ids[bi];
+    out.dx = bdx;
+    out.dy = bdy;
+  }
+}
+
+function newHit(): CellHit {
+  return { d1: 0, d2: 0, id: 0, dx: 0, dy: 0 };
+}
+
+type Px = [number, number, number, number];
+
+/** Per-pixel painter: fn writes RGBA (0-255, auto clamped) into `o` (alpha defaults to 255). */
+function paintCanvas(
+  w: number,
+  h: number,
+  fn: (u: number, v: number, x: number, y: number, o: Px) => void
+): [HTMLCanvasElement, CanvasRenderingContext2D] {
+  const [c, ctx] = makeCanvas(w, h);
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  const o: Px = [0, 0, 0, 255];
+  let i = 0;
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h;
+    for (let x = 0; x < w; x++) {
+      o[3] = 255;
+      fn((x + 0.5) / w, v, x, y, o);
+      d[i] = o[0];
+      d[i + 1] = o[1];
+      d[i + 2] = o[2];
+      d[i + 3] = o[3];
+      i += 4;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return [c, ctx];
+}
+
+/** Paints a grayscale height value (0-1) per pixel. */
+function paintHeight(
+  w: number,
+  h: number,
+  fn: (u: number, v: number, x: number, y: number) => number
+): [HTMLCanvasElement, CanvasRenderingContext2D] {
+  return paintCanvas(w, h, (u, v, x, y, o) => {
+    const g = fn(u, v, x, y) * 255;
+    o[0] = g;
+    o[1] = g;
+    o[2] = g;
+  });
+}
+
+/** Offsets needed to draw a shape wrapped across a tile border. */
+function wrapOffsets(p: number, size: number, margin: number): number[] {
+  if (p < margin) return [0, size];
+  if (p > size - margin) return [0, -size];
+  return [0];
+}
+
+function drawWrapped(
+  w: number,
+  h: number,
+  x: number,
+  y: number,
+  margin: number,
+  draw: (ox: number, oy: number) => void
+): void {
+  for (const ox of wrapOffsets(x, w, margin)) {
+    for (const oy of wrapOffsets(y, h, margin)) {
+      draw(ox, oy);
+    }
+  }
+}
+
+function configureTex(
+  tex: THREE.CanvasTexture,
+  aniso: number,
+  opts: { srgb?: boolean; repeat?: [number, number]; wrap?: boolean } = {}
+): THREE.CanvasTexture {
+  if (opts.wrap) tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  if (opts.repeat) tex.repeat.set(opts.repeat[0], opts.repeat[1]);
+  if (opts.srgb) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = aniso;
+  return tex;
+}
+
 export function createDynamicGantryBanner(
   circuitName: string,
   city: string,
   isNight: boolean
 ): THREE.CanvasTexture {
   const [c, ctx] = makeCanvas(2048, 256);
+
+  // Vibrant royal-blue LED panel (daylight) / deep electric navy (night)
   const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, isNight ? '#050912' : '#090e16');
-  grad.addColorStop(0.5, isNight ? '#111d32' : '#162030');
-  grad.addColorStop(1, isNight ? '#050912' : '#090e16');
+  if (isNight) {
+    grad.addColorStop(0, '#0a1b44');
+    grad.addColorStop(0.5, '#173577');
+    grad.addColorStop(1, '#0a1b44');
+  } else {
+    grad.addColorStop(0, '#1747a8');
+    grad.addColorStop(0.5, '#2f6fe0');
+    grad.addColorStop(1, '#1747a8');
+  }
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 2048, 256);
 
-  // Subtle LED dot-matrix scanline backing
-  ctx.fillStyle = 'rgba(255,255,255,0.03)';
-  for (let y = 24; y < 232; y += 8) {
-    ctx.fillRect(40, y, 1968, 2);
+  // Diagonal speed-sheen sweeps
+  for (let i = 0; i < 9; i++) {
+    const sx = -200 + i * 270;
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.07)' : 'rgba(255,255,255,0.035)';
+    ctx.beginPath();
+    ctx.moveTo(sx, 256);
+    ctx.lineTo(sx + 90, 256);
+    ctx.lineTo(sx + 260, 0);
+    ctx.lineTo(sx + 170, 0);
+    ctx.closePath();
+    ctx.fill();
   }
 
-  ctx.fillStyle = isNight ? '#00e5ff' : '#dc0700';
+  // LED dot-matrix backing
+  ctx.fillStyle = 'rgba(255,255,255,0.05)';
+  for (let y = 26; y < 232; y += 8) {
+    for (let x = 44; x < 2004; x += 8) {
+      ctx.fillRect(x, y, 3, 3);
+    }
+  }
+
+  // Frame: team-red (day) / cyan (night) with warm aluminium inner trim
+  ctx.fillStyle = isNight ? '#22d3ee' : '#ff2a1a';
   ctx.fillRect(0, 0, 2048, 20);
   ctx.fillRect(0, 236, 2048, 20);
   ctx.fillRect(0, 0, 36, 256);
   ctx.fillRect(2012, 0, 36, 256);
 
-  // Brushed aluminum rivet frame
-  ctx.fillStyle = 'rgba(255,255,255,0.26)';
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
   ctx.fillRect(36, 20, 1976, 4);
   ctx.fillRect(36, 232, 1976, 4);
+
+  // Chequered corner motif
+  for (let i = 0; i < 6; i++) {
+    for (let j = 0; j < 2; j++) {
+      ctx.fillStyle = (i + j) % 2 === 0 ? '#ffffff' : '#0b1220';
+      ctx.fillRect(48 + i * 14, 36 + j * 14, 14, 14);
+      ctx.fillRect(2048 - 48 - (i + 1) * 14, 36 + j * 14, 14, 14);
+    }
+  }
 
   ctx.font = 'italic 900 84px sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(0,10,40,0.55)';
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 4;
   ctx.fillStyle = '#ffffff';
   const label = `${circuitName.toUpperCase()}  ·  ${city.toUpperCase()}`;
   ctx.fillText(label.slice(0, 44), 1024, 114);
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
 
   ctx.font = 'bold 34px sans-serif';
-  ctx.fillStyle = isNight ? '#38bdf8' : '#f87171';
+  ctx.fillStyle = isNight ? '#7dd3fc' : '#ffe27a';
   ctx.fillText('APEX GP WORLD CHAMPIONSHIP  ·  OFFICIAL FIA TIMING', 1024, 194);
 
   const tex = new THREE.CanvasTexture(c);
@@ -167,659 +456,1131 @@ export function createProceduralTextures(
 ): ProceduralTextureSet {
   const aniso = Math.min(isMobile ? 8 : 16, Math.max(1, maxAnisotropy));
   const rng = createSeededRng(90210);
+  const hit = newHit();
+  const hit2 = newHit();
 
-  // 1. High-Definition 1024px Multi-Scale Graded Asphalt Albedo + Tangent Normal + Roughness
-  const [ac, ax] = makeCanvas(1024, 1024);
-  const aImg = ax.createImageData(1024, 1024);
-  const aData = aImg.data;
-  for (let y = 0; y < 1024; y++) {
-    const rowWave = Math.sin(y * 0.04) * 3.5;
-    for (let x = 0; x < 1024; x++) {
-      const u = x / 1024;
-      const lat = Math.abs(u - 0.5) * 2;
-      // Rich dark motorsport asphalt with twin rubbered racing grooves
-      const groove =
-        Math.exp(-Math.pow((lat - 0.25) * 3.0, 2)) * 15 +
-        Math.exp(-Math.pow(lat * 2.2, 2)) * 8;
-      // Multi-scale crushed granite mineral speckles
-      const r1 = rng();
-      const fineGrain = (r1 - 0.5) * 38;
-      const sparkle = r1 > 0.962 ? 28 : r1 < 0.03 ? -15 : 0;
-      const base = Math.max(14, Math.min(112, 44 - groove + fineGrain + sparkle + rowWave));
-      const idx = (y * 1024 + x) * 4;
-      aData[idx] = Math.round(base * 0.95);
-      aData[idx + 1] = Math.round(base * 0.99);
-      aData[idx + 2] = Math.round(base * 1.07);
-      aData[idx + 3] = 255;
+  // ======================================================================
+  // 1. ASPHALT: cellular aggregate + fbm tone + rubbered racing line + seams
+  //    UV: u across the track (white limit lines at x~14-30 / 994-1010), v along it.
+  // ======================================================================
+  const AS = isMobile ? 512 : 1024;
+  const ak = AS / 1024;
+  const aggGrid = new CellGrid(Math.round(150 * ak), 21, 0.85);
+  const macroField = makeField(256, 256, (u, v) => fbm(u, v, 3, 3, 4, 11));
+  const streakField = makeField(128, 512, (u, v) => fbm(u, v, 24, 2, 3, 31));
+  const lineA0 = 14 * ak;
+  const lineA1 = 30 * ak;
+  const lineB0 = 994 * ak;
+  const lineB1 = 1010 * ak;
+
+  const [ac, ax] = paintCanvas(AS, AS, (u, v, x, y, o) => {
+    const lat = Math.abs(u - 0.5) * 2;
+    const macro = sampleField(macroField, u, v);
+    aggGrid.query(u, v, hit);
+    const edge = clamp01((hit.d2 - hit.d1) * 3.4);
+
+    // Mid-charcoal bitumen with large-scale weathering
+    let L = 88 + (macro - 0.5) * 34;
+    // Crushed granite chips: per-stone tone, dome shading, dark bitumen in the gaps
+    L += (hit.id - 0.5) * 38 * (0.45 + 0.55 * edge);
+    L -= (1 - edge) * 13;
+    L += (-hit.dx - hit.dy) * 8;
+    const grain = hash2(x, y, 5);
+    L += (grain - 0.5) * 16;
+    if (grain > 0.987) L += 26;
+    else if (grain < 0.012) L -= 14;
+
+    // Tyre-rubbered racing line: two wheel lanes + a faint centre line
+    const lane = Math.exp(-(((lat - 0.3) / 0.14) ** 2)) + 0.55 * Math.exp(-((lat / 0.1) ** 2));
+    const streak = sampleField(streakField, u, v);
+    L -= lane * (5 + 14 * streak);
+    // Dusty marbles drifting toward the track edges
+    const dust = smooth01((lat - 0.62) / 0.3);
+    L += dust * (7 + (macro - 0.5) * 16);
+    if (grain > 0.972) L += dust * 20;
+    // Longitudinal paver joints
+    if (Math.abs(x + 0.5 - 340 * ak) < 1.3 * ak || Math.abs(x + 0.5 - 682 * ak) < 1.3 * ak) {
+      L -= 24;
+    }
+
+    let r = L * 0.98;
+    let g = L * 1.0;
+    let b = L * 1.045;
+
+    // Crisp FIA white limit lines with tyre wear
+    const px = x + 0.5;
+    const inA = Math.min(px - lineA0, lineA1 - px);
+    const inB = Math.min(px - lineB0, lineB1 - px);
+    const inside = Math.max(inA, inB);
+    if (inside > -0.5) {
+      let cov = clamp01(inside + 0.5);
+      const wear = sampleField(streakField, u * 3, v);
+      cov *= (0.94 - 0.2 * wear) * (0.86 + 0.14 * edge);
+      if (grain < 0.03) cov *= 0.7;
+      r = lerp(r, 246, cov);
+      g = lerp(g, 248, cov);
+      b = lerp(b, 252, cov);
+    }
+    o[0] = r;
+    o[1] = g;
+    o[2] = b;
+  });
+
+  // Repair strips with sealed seams (kept inside the limit lines)
+  const seamYs = [0.17, 0.46, 0.73, 0.9];
+  for (let i = 0; i < seamYs.length; i++) {
+    const y0 = seamYs[i] * AS;
+    const hgt = (0.035 + (i % 2) * 0.05) * AS;
+    ax.fillStyle = i % 2 === 0 ? 'rgba(18,20,24,0.10)' : 'rgba(150,156,166,0.07)';
+    ax.fillRect(34 * ak, y0, 956 * ak, hgt);
+    ax.fillStyle = 'rgba(12,13,15,0.46)';
+    for (let x = 34 * ak; x < 990 * ak; x += 6 * ak) {
+      ax.fillRect(x, y0 + Math.sin(x * 0.05 + i) * 1.4 * ak, 6 * ak, 1.6 * ak);
+      ax.fillRect(x, y0 + hgt + Math.sin(x * 0.04 + i * 2) * 1.4 * ak, 6 * ak, 1.6 * ak);
     }
   }
-  ax.putImageData(aImg, 0, 0);
-
-  // Broad bitumen weathering patches & paver seams
-  for (let i = 0; i < 240; i++) {
-    const px = rng() * 1024;
-    const py = rng() * 1024;
-    const rw = 26 + rng() * 130;
-    const rh = 44 + rng() * 240;
-    ax.fillStyle = i % 2 === 0 ? 'rgba(14,17,21,0.18)' : 'rgba(72,78,88,0.12)';
-    ax.fillRect(px, py, rw, rh);
-  }
-  // Subtle longitudinal paver joints
-  ax.fillStyle = 'rgba(10,12,15,0.22)';
-  ax.fillRect(340, 0, 3, 1024);
-  ax.fillRect(682, 0, 3, 1024);
-  // Longitudinal tire-rubber marble streaks
-  for (let i = 0; i < 320; i++) {
-    const sx = 95 + rng() * 834;
-    ax.fillStyle = 'rgba(8,10,13,0.24)';
-    ax.fillRect(sx, rng() * 1024, 1.5 + rng() * 3.8, 55 + rng() * 210);
-  }
-  // Crisp FIA white track-edge limit lines with subtle tire scuffing
-  ax.globalAlpha = 0.92;
-  ax.fillStyle = '#f1f5f9';
-  ax.fillRect(14, 0, 16, 1024);
-  ax.fillRect(994, 0, 16, 1024);
-  for (let i = 0; i < 120; i++) {
-    ax.fillStyle = 'rgba(22,25,30,0.22)';
-    ax.fillRect(i % 2 === 0 ? 12 : 992, rng() * 1024, 20, 4 + rng() * 10);
-  }
-  ax.globalAlpha = 1;
-  const asphaltAlbedo = new THREE.CanvasTexture(ac);
-  asphaltAlbedo.wrapS = asphaltAlbedo.wrapT = THREE.RepeatWrapping;
-  asphaltAlbedo.colorSpace = THREE.SRGBColorSpace;
-  asphaltAlbedo.anisotropy = aniso;
-
-  // High-detail asphalt micro-aggregate heightmap -> both Bump and Tangent Normal Map
-  const [abc, abx] = makeCanvas(512, 512);
-  const abImg = abx.createImageData(512, 512);
-  const abData = abImg.data;
-  for (let y = 0; y < 512; y++) {
-    for (let x = 0; x < 512; x++) {
-      const n1 = rng();
-      const coarse = Math.sin(x * 0.16) * Math.cos(y * 0.12) * 14;
-      const v = Math.max(0, Math.min(255, Math.round(92 + n1 * 124 + coarse)));
-      const idx = (y * 512 + x) * 4;
-      abData[idx] = v;
-      abData[idx + 1] = v;
-      abData[idx + 2] = v;
-      abData[idx + 3] = 255;
+  // Meandering tar-sealed cracks
+  ax.lineJoin = 'round';
+  ax.lineCap = 'round';
+  for (let i = 0; i < 22; i++) {
+    let cx = (60 + rng() * 904) * ak;
+    let cy = (40 + rng() * 900) * ak;
+    let ang = rng() * TAU;
+    const segs = 8 + Math.floor(rng() * 14);
+    ax.strokeStyle = 'rgba(10,11,13,0.55)';
+    ax.lineWidth = (0.8 + rng() * 1.1) * ak;
+    ax.beginPath();
+    ax.moveTo(cx, cy);
+    for (let s = 0; s < segs; s++) {
+      ang += (rng() - 0.5) * 1.1;
+      cx += Math.cos(ang) * 6 * ak;
+      cy += Math.sin(ang) * 6 * ak;
+      cx = Math.max(40 * ak, Math.min(984 * ak, cx));
+      ax.lineTo(cx, cy);
     }
+    ax.stroke();
   }
-  abx.putImageData(abImg, 0, 0);
-  const asphaltBump = new THREE.CanvasTexture(abc);
-  asphaltBump.wrapS = asphaltBump.wrapT = THREE.RepeatWrapping;
-  asphaltBump.anisotropy = aniso;
-  const asphaltNormal = heightCanvasToNormalTexture(abc, 2.2, aniso);
+  // Fresh black tyre-skid streaks along the wheel lanes
+  for (let i = 0; i < 90; i++) {
+    const lat = (rng() < 0.5 ? 0.3 : -0.3) + (rng() - 0.5) * 0.18;
+    const sx = (0.5 + lat * 0.5) * AS;
+    ax.fillStyle = `rgba(8,9,12,${0.05 + rng() * 0.08})`;
+    ax.fillRect(sx, rng() * AS, (1.5 + rng() * 3) * ak, (60 + rng() * 220) * ak);
+  }
+  const asphaltAlbedo = configureTex(new THREE.CanvasTexture(ac), aniso, { srgb: true, wrap: true });
 
-  const [arc, arx] = makeCanvas(512, 512);
-  arx.fillStyle = '#dcdcdc';
-  arx.fillRect(0, 0, 512, 512);
-  // Rubbered-in racing line smoother (darker = lower roughness -> sharp floodlight & sun sheen)
-  const rGrad = arx.createLinearGradient(0, 0, 512, 0);
-  rGrad.addColorStop(0.0, 'rgba(242,242,242,0.95)');
-  rGrad.addColorStop(0.24, 'rgba(150,150,150,0.95)');
-  rGrad.addColorStop(0.5, 'rgba(132,132,132,0.95)');
-  rGrad.addColorStop(0.76, 'rgba(150,150,150,0.95)');
-  rGrad.addColorStop(1.0, 'rgba(242,242,242,0.95)');
-  arx.fillStyle = rGrad;
-  arx.fillRect(0, 0, 512, 512);
-  for (let i = 0; i < 18000; i++) {
-    const v = 115 + Math.floor(rng() * 120);
-    arx.fillStyle = `rgba(${v},${v},${v},0.26)`;
-    arx.fillRect(rng() * 512, rng() * 512, 2, 3);
-  }
-  const asphaltRoughness = new THREE.CanvasTexture(arc);
-  asphaltRoughness.wrapS = asphaltRoughness.wrapT = THREE.RepeatWrapping;
-  asphaltRoughness.anisotropy = aniso;
+  // Asphalt height field -> Bump + Tangent Normal
+  const BS = 512;
+  const bumpGridBig = new CellGrid(96, 61, 0.85);
+  const bumpGridFine = new CellGrid(230, 71, 0.9);
+  const [abc] = paintHeight(BS, BS, (u, v, x, y) => {
+    bumpGridBig.query(u, v, hit);
+    bumpGridFine.query(u, v, hit2);
+    const dome = 1 - smooth01(hit.d1 / 0.72);
+    const chip = 0.3 + 0.55 * (0.35 + hit.id * 0.65) * dome;
+    const sand = 0.22 * (1 - smooth01(hit2.d1 / 0.7)) * (0.5 + hit2.id * 0.5);
+    const macro = sampleField(macroField, u, v);
+    const grain = hash2(x, y, 9);
+    return clamp01(0.12 + chip + sand + (macro - 0.5) * 0.12 + (grain - 0.5) * 0.05);
+  });
+  const asphaltBump = configureTex(new THREE.CanvasTexture(abc), aniso, { wrap: true });
+  const asphaltNormal = heightCanvasToNormalTexture(abc, 1.5, aniso);
 
-  // 2. Natural Grass Turf (Multi-scale organic meadow + mowing stripes + micro-bump)
-  const [gc, gx] = makeCanvas(512, 512);
-  gx.fillStyle = '#3b5f24';
-  gx.fillRect(0, 0, 512, 512);
-  for (let stripe = 0; stripe < 4; stripe++) {
-    gx.fillStyle = stripe % 2 === 0 ? 'rgba(86,132,52,0.24)' : 'rgba(38,68,22,0.24)';
-    gx.fillRect(stripe * 128, 0, 128, 512);
+  // Roughness (G channel): rubbered lanes are smoother/glossier, edges are dusty & rough
+  const [arc] = paintCanvas(BS, BS, (u, v, x, y, o) => {
+    const lat = Math.abs(u - 0.5) * 2;
+    aggGrid.query(u, v, hit);
+    const lane = Math.exp(-(((lat - 0.3) / 0.14) ** 2)) + 0.55 * Math.exp(-((lat / 0.1) ** 2));
+    const streak = sampleField(streakField, u, v);
+    let r = 226 - lane * (52 + 30 * streak);
+    r += (hit.id - 0.5) * 34;
+    r += (hash2(x, y, 13) - 0.5) * 22;
+    r += smooth01((lat - 0.62) / 0.3) * 14;
+    o[0] = r;
+    o[1] = r;
+    o[2] = r;
+  });
+  const asphaltRoughness = configureTex(new THREE.CanvasTexture(arc), aniso, { wrap: true });
+
+  // ======================================================================
+  // 2. GRASS: vivid lush turf: fbm hue patches + soft mowing stripes + blades/clover
+  // ======================================================================
+  const grassHueField = makeField(128, 128, (u, v) => fbm(u, v, 4, 4, 4, 201));
+  const [gc, gx] = paintCanvas(512, 512, (u, v, x, y, o) => {
+    const patch = sampleField(grassHueField, u, v);
+    // Soft-edged mowing stripes (2 full cycles -> 4 bands, tileable)
+    const mow = Math.max(-1, Math.min(1, Math.sin(TAU * 2 * u) * 1.6));
+    const blade = fbm(u, v, 96, 24, 2, 211);
+    const grain = hash2(x, y, 3);
+    // Yellow-green sunlit turf <-> lush emerald turf
+    const r = lerp(112, 68, patch);
+    const g = lerp(176, 154, patch);
+    const b = lerp(52, 54, patch);
+    const lum = 1 + mow * 0.075 + (blade - 0.5) * 0.42 + (grain - 0.5) * 0.14;
+    o[0] = r * lum;
+    o[1] = g * lum;
+  });
+  // Individual blades (wrapped so the 512 tile stays seamless at repeat 180)
+  const bladeTones = ['#9be05a', '#7fcf4a', '#5fb83b', '#b8e86a', '#46a534', '#cdf27a', '#3b9a35'];
+  gx.lineCap = 'round';
+  for (let i = 0; i < 9000; i++) {
+    const x = rng() * 512;
+    const y = rng() * 512;
+    const lean = (rng() - 0.5) * 4;
+    const len = 3 + rng() * 6;
+    gx.strokeStyle = bladeTones[Math.floor(rng() * bladeTones.length)];
+    gx.globalAlpha = 0.28 + rng() * 0.4;
+    gx.lineWidth = 0.8 + rng() * 0.7;
+    drawWrapped(512, 512, x, y, 12, (ox, oy) => {
+      gx.beginPath();
+      gx.moveTo(x + ox, y + oy);
+      gx.lineTo(x + ox + lean, y + oy - len);
+      gx.stroke();
+    });
   }
-  for (let i = 0; i < 140; i++) {
-    gx.fillStyle = i % 2 === 0 ? 'rgba(92,114,48,0.17)' : 'rgba(32,56,18,0.19)';
-    gx.beginPath();
-    gx.arc(rng() * 512, rng() * 512, 10 + rng() * 34, 0, Math.PI * 2);
-    gx.fill();
+  // Clover clusters + a few daisies / dandelions
+  for (let i = 0; i < 70; i++) {
+    const x = rng() * 512;
+    const y = rng() * 512;
+    const r = 1.6 + rng() * 1.6;
+    const a0 = rng();
+    drawWrapped(512, 512, x, y, 10, (ox, oy) => {
+      for (let k = 0; k < 3; k++) {
+        const a = k * (TAU / 3) + a0;
+        gx.globalAlpha = 0.78;
+        gx.fillStyle = k === 0 ? '#8ee06a' : '#6fcb52';
+        gx.beginPath();
+        gx.arc(x + ox + Math.cos(a) * r, y + oy + Math.sin(a) * r, r, 0, TAU);
+        gx.fill();
+      }
+      gx.fillStyle = '#c8f59a';
+      gx.globalAlpha = 0.6;
+      gx.beginPath();
+      gx.arc(x + ox, y + oy, r * 0.7, 0, TAU);
+      gx.fill();
+    });
   }
-  const gTones = ['#2a4818', '#4e7930', '#608c3d', '#406526', '#718f46'];
-  for (let i = 0; i < 30000; i++) {
-    gx.fillStyle = gTones[i % gTones.length];
-    gx.globalAlpha = 0.14 + rng() * 0.25;
-    gx.fillRect(rng() * 512, rng() * 512, 1 + rng() * 2, 2 + rng() * 4);
+  for (let i = 0; i < 46; i++) {
+    const x = rng() * 512;
+    const y = rng() * 512;
+    gx.globalAlpha = 0.95;
+    gx.fillStyle = i % 3 === 0 ? '#ffd83a' : '#fffbe8';
+    drawWrapped(512, 512, x, y, 4, (ox, oy) => {
+      gx.beginPath();
+      gx.arc(x + ox, y + oy, 1, 0, TAU);
+      gx.fill();
+    });
   }
   gx.globalAlpha = 1;
-  const grassAlbedo = new THREE.CanvasTexture(gc);
-  grassAlbedo.wrapS = grassAlbedo.wrapT = THREE.RepeatWrapping;
-  grassAlbedo.repeat.set(180, 180);
-  grassAlbedo.colorSpace = THREE.SRGBColorSpace;
-  grassAlbedo.anisotropy = aniso;
+  const grassAlbedo = configureTex(new THREE.CanvasTexture(gc), aniso, {
+    srgb: true,
+    wrap: true,
+    repeat: [180, 180],
+  });
 
-  const [gbc, gbx] = makeCanvas(256, 256);
-  gbx.fillStyle = '#808080';
-  gbx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 12000; i++) {
-    const v = 64 + Math.floor(rng() * 128);
-    gbx.fillStyle = `rgb(${v},${v},${v})`;
-    gbx.fillRect(rng() * 256, rng() * 256, 1, 3);
-  }
-  const grassBump = new THREE.CanvasTexture(gbc);
-  grassBump.wrapS = grassBump.wrapT = THREE.RepeatWrapping;
-  grassBump.repeat.set(180, 180);
-  grassBump.anisotropy = aniso;
+  const [gbc] = paintHeight(256, 256, (u, v, x, y) => {
+    const blade = fbm(u, v, 64, 16, 3, 221);
+    const clump = fbm(u, v, 8, 8, 3, 231);
+    const grain = hash2(x, y, 17);
+    return clamp01(0.18 + blade * 0.5 + clump * 0.22 + grain * 0.14);
+  });
+  const grassBump = configureTex(new THREE.CanvasTexture(gbc), aniso, {
+    wrap: true,
+    repeat: [180, 180],
+  });
 
-  // 2b. Desert Sand / Wind-Rippled Arid Earth
-  const [sdc, sdx] = makeCanvas(512, 512);
-  sdx.fillStyle = '#b7986d';
-  sdx.fillRect(0, 0, 512, 512);
-  for (let y = 0; y < 512; y += 10) {
-    sdx.fillStyle = y % 20 === 0 ? 'rgba(224,198,156,0.18)' : 'rgba(130,104,70,0.15)';
-    sdx.fillRect(0, y, 512, 5);
+  // ======================================================================
+  // 2b. DESERT SAND: wind ripples, dune tone drift, quartz glints
+  // ======================================================================
+  const duneField = makeField(128, 128, (u, v) => fbm(u, v, 3, 3, 4, 301));
+  const rippleWarp = makeField(128, 128, (u, v) => fbm(u, v, 5, 5, 3, 311));
+  const [sdc, sdx] = paintCanvas(512, 512, (u, v, x, y, o) => {
+    const dune = sampleField(duneField, u, v);
+    const warp = sampleField(rippleWarp, u, v);
+    const phase = TAU * (v * 22 + (warp - 0.5) * 3.2 + Math.sin(TAU * u * 2) * 0.08);
+    // Asymmetric ripple profile (steep lee face, gentle stoss)
+    const rip = Math.sin(phase) + 0.32 * Math.sin(phase * 2 + 0.9);
+    const grain = hash2(x, y, 23);
+    // Warm golden <-> rusty orange dune drift
+    let r = lerp(240, 222, dune);
+    let g = lerp(204, 176, dune);
+    let b = lerp(146, 112, dune);
+    const lum = 1 + rip * 0.06 + (grain - 0.5) * 0.12;
+    r *= lum;
+    g *= lum;
+    b *= lum;
+    if (grain > 0.996) {
+      r *= 1.12;
+      g *= 1.12;
+      b *= 1.12;
+    } else if (grain < 0.004) {
+      r *= 0.55;
+      g *= 0.52;
+      b *= 0.5;
+    }
+    o[0] = r;
+    o[1] = g;
+    o[2] = b;
+  });
+  for (let i = 0; i < 90; i++) {
+    const x = rng() * 512;
+    const y = rng() * 512;
+    const r = 1 + rng() * 2.4;
+    drawWrapped(512, 512, x, y, 6, (ox, oy) => {
+      sdx.fillStyle = 'rgba(120,98,70,0.45)';
+      sdx.beginPath();
+      sdx.ellipse(x + ox + 0.6, y + oy + 0.6, r, r * 0.8, 0, 0, TAU);
+      sdx.fill();
+      sdx.fillStyle = i % 2 === 0 ? 'rgba(236,214,176,0.85)' : 'rgba(196,170,132,0.85)';
+      sdx.beginPath();
+      sdx.ellipse(x + ox, y + oy, r, r * 0.8, 0, 0, TAU);
+      sdx.fill();
+    });
   }
-  const sdTones = ['#ceb084', '#9e8157', '#d8bf95', '#8b7049'];
-  for (let i = 0; i < 24000; i++) {
-    sdx.fillStyle = sdTones[i % sdTones.length];
-    sdx.globalAlpha = 0.14 + rng() * 0.22;
-    sdx.fillRect(rng() * 512, rng() * 512, 2, 2);
-  }
-  sdx.globalAlpha = 1;
-  const sandAlbedo = new THREE.CanvasTexture(sdc);
-  sandAlbedo.wrapS = sandAlbedo.wrapT = THREE.RepeatWrapping;
-  sandAlbedo.repeat.set(160, 160);
-  sandAlbedo.colorSpace = THREE.SRGBColorSpace;
-  sandAlbedo.anisotropy = aniso;
+  const sandAlbedo = configureTex(new THREE.CanvasTexture(sdc), aniso, {
+    srgb: true,
+    wrap: true,
+    repeat: [160, 160],
+  });
 
-  // 2c. Urban Plaza / Architectural Paving
-  const [upc, upx] = makeCanvas(512, 512);
-  upx.fillStyle = '#363b43';
-  upx.fillRect(0, 0, 512, 512);
-  upx.strokeStyle = '#252930';
-  upx.lineWidth = 2;
-  for (let g = 0; g <= 512; g += 64) {
-    upx.beginPath();
-    upx.moveTo(g, 0);
-    upx.lineTo(g, 512);
-    upx.stroke();
-    upx.beginPath();
-    upx.moveTo(0, g);
-    upx.lineTo(512, g);
-    upx.stroke();
-  }
-  for (let i = 0; i < 16000; i++) {
-    upx.fillStyle = i % 2 === 0 ? '#494f58' : '#282c33';
-    upx.globalAlpha = 0.16;
-    upx.fillRect(rng() * 512, rng() * 512, 2, 2);
-  }
-  upx.globalAlpha = 1;
-  const urbanPlazaAlbedo = new THREE.CanvasTexture(upc);
-  urbanPlazaAlbedo.wrapS = urbanPlazaAlbedo.wrapT = THREE.RepeatWrapping;
-  urbanPlazaAlbedo.repeat.set(140, 140);
-  urbanPlazaAlbedo.colorSpace = THREE.SRGBColorSpace;
-  urbanPlazaAlbedo.anisotropy = aniso;
+  // ======================================================================
+  // 2c. URBAN PLAZA: running-bond granite pavers with bevels & grout
+  // ======================================================================
+  const paverField = makeField(64, 64, (u, v) => fbm(u, v, 8, 8, 3, 401));
+  const [upc] = paintCanvas(512, 512, (u, v, x, y, o) => {
+    const row = Math.floor(y / 64);
+    const xo = row % 2 === 0 ? 0 : 32;
+    const xx = (x + xo) % 512;
+    const col = Math.floor(xx / 64);
+    const lx = xx % 64;
+    const ly = y % 64;
+    const id = hash2(col, row, 41);
+    const id2 = hash2(col, row, 43);
+    const d = Math.min(lx, 63 - lx, ly, 63 - ly);
+    const tone = sampleField(paverField, u, v);
+    const grain = hash2(x, y, 47);
+    // Warm light-granite palette: cream / sand-grey / blue-grey slabs
+    let r = lerp(188, 206, id2) + (id - 0.5) * 30;
+    let g = lerp(186, 194, id2) + (id - 0.5) * 28;
+    let b = lerp(190, 176, id2) + (id - 0.5) * 26;
+    const lum = 1 + (tone - 0.5) * 0.18 + (grain - 0.5) * 0.1;
+    r *= lum;
+    g *= lum;
+    b *= lum;
+    if (grain > 0.985) {
+      r *= 0.8;
+      g *= 0.8;
+      b *= 0.8;
+    }
+    if (d < 2) {
+      // Grout joint with soil/dirt
+      const k = 0.62 + (grain - 0.5) * 0.12;
+      r = 112 * k;
+      g = 108 * k;
+      b = 104 * k;
+    } else if (d < 3.5) {
+      // Chamfer: lit on top-left edges, shaded on bottom-right
+      const lit = lx < 3.5 || ly < 3.5 ? 1.1 : 0.86;
+      r *= lit;
+      g *= lit;
+      b *= lit;
+    }
+    o[0] = r;
+    o[1] = g;
+    o[2] = b;
+  });
+  const urbanPlazaAlbedo = configureTex(new THREE.CanvasTexture(upc), aniso, {
+    srgb: true,
+    wrap: true,
+    repeat: [140, 140],
+  });
 
-  // 3. High-Resolution FIA 3D-Ribbed Painted Kerbs + Tangent Normal Map
-  const [kc, kx] = makeCanvas(512, 512);
-  kx.fillStyle = '#cc0e18';
-  kx.fillRect(0, 0, 512, 256);
-  kx.fillStyle = '#f0f4f8';
-  kx.fillRect(0, 256, 512, 256);
-  // Concrete drainage step bevels & painted edge weathering
-  kx.fillStyle = 'rgba(12,15,20,0.32)';
-  for (let y = 0; y < 512; y += 32) {
-    kx.fillRect(0, y, 512, 6);
+  // ======================================================================
+  // 3. FIA KERBS: vivid painted ribs, paint chips, rubber scuffs + Normal
+  //    Top half = red, bottom half = white (v axis), 16 ribs per tile.
+  // ======================================================================
+  const kerbWear = makeField(128, 128, (u, v) => fbm(u, v, 8, 8, 4, 501));
+  const [kc, kx] = paintCanvas(512, 512, (u, v, x, y, o) => {
+    const red = y < 256;
+    const t = (y % 32) / 32;
+    const rib = 0.86 + 0.14 * Math.sin(Math.PI * Math.min(1, t * 1.05));
+    const groove = t < 0.07 ? 0.72 : 1;
+    const wear = sampleField(kerbWear, u, v);
+    const grain = hash2(x, y, 53);
+    let r: number;
+    let g: number;
+    let b: number;
+    if (red) {
+      r = 238;
+      g = 20;
+      b = 34;
+    } else {
+      r = 252;
+      g = 252;
+      b = 254;
+    }
+    const shade = rib * groove * (0.97 + (grain - 0.5) * 0.08);
+    r *= shade;
+    g *= shade;
+    b *= shade;
+    // Chipped paint exposing grey concrete
+    const chip = clamp01((wear - 0.62) * 3.2) * (grain > 0.45 ? 1 : 0.25) * (red ? 0.5 : 0.3);
+    o[0] = lerp(r, 186, chip);
+    o[1] = lerp(g, 182, chip);
+    o[2] = lerp(b, 176, chip);
+  });
+  for (let i = 0; i < 320; i++) {
+    kx.fillStyle = i % 4 === 0 ? 'rgba(255,255,255,0.08)' : 'rgba(18,18,22,0.09)';
+    kx.fillRect(rng() * 440, rng() * 506, 20 + rng() * 70, 2 + rng() * 4);
   }
-  kx.fillStyle = 'rgba(255,255,255,0.16)';
-  for (let y = 6; y < 512; y += 32) {
-    kx.fillRect(0, y, 512, 3);
-  }
-  // Black tire rubber scuffs across apex kerbs
-  for (let i = 0; i < 1100; i++) {
-    kx.fillStyle = i % 3 === 0 ? 'rgba(10,12,16,0.28)' : 'rgba(255,255,255,0.09)';
-    kx.fillRect(rng() * 460, rng() * 504, 14 + rng() * 48, 3 + rng() * 5);
-  }
-  const kerbAlbedo = new THREE.CanvasTexture(kc);
-  kerbAlbedo.wrapS = kerbAlbedo.wrapT = THREE.RepeatWrapping;
-  kerbAlbedo.colorSpace = THREE.SRGBColorSpace;
-  kerbAlbedo.anisotropy = aniso;
+  const kerbAlbedo = configureTex(new THREE.CanvasTexture(kc), aniso, { srgb: true, wrap: true });
 
-  const [kbc, kbx] = makeCanvas(256, 256);
-  kbx.fillStyle = '#808080';
-  kbx.fillRect(0, 0, 256, 256);
-  for (let y = 0; y < 256; y += 32) {
-    const grad = kbx.createLinearGradient(0, y, 0, y + 32);
-    grad.addColorStop(0, '#323232');
-    grad.addColorStop(0.28, '#efefef');
-    grad.addColorStop(0.72, '#dcdcdc');
-    grad.addColorStop(1, '#323232');
-    kbx.fillStyle = grad;
-    kbx.fillRect(0, y, 256, 32);
-  }
-  const kerbBump = new THREE.CanvasTexture(kbc);
-  kerbBump.wrapS = kerbBump.wrapT = THREE.RepeatWrapping;
-  kerbBump.anisotropy = aniso;
+  const [kbc] = paintHeight(256, 256, (_u, _v, x, y) => {
+    const t = (y % 16) / 16;
+    // Raised plateau rib with rounded shoulders
+    const prof = smooth01(t / 0.2) * smooth01((1 - t) / 0.2);
+    return clamp01(0.14 + prof * 0.7 + (hash2(x, y, 59) - 0.5) * 0.05);
+  });
+  const kerbBump = configureTex(new THREE.CanvasTexture(kbc), aniso, { wrap: true });
   const kerbNormal = heightCanvasToNormalTexture(kbc, 3.0, aniso);
 
-  // 4. Deep Pebble Gravel Trap
-  const [grc, grx] = makeCanvas(512, 512);
-  grx.fillStyle = '#82745e';
-  grx.fillRect(0, 0, 512, 512);
-  const grTones = ['#a19176', '#615543', '#b3a388', '#746753'];
-  for (let i = 0; i < 28000; i++) {
-    grx.fillStyle = grTones[i % grTones.length];
-    grx.globalAlpha = 0.30;
-    const sz = 1.5 + rng() * 3.2;
-    grx.fillRect(rng() * 512, rng() * 512, sz, sz);
+  // ======================================================================
+  // 4. GRAVEL TRAP: two-scale cellular pebbles over sandy fill
+  // ======================================================================
+  const pebbleBig = new CellGrid(52, 601, 0.9);
+  const pebbleSmall = new CellGrid(140, 611, 0.9);
+  const pebblePal: Array<[number, number, number]> = [
+    [188, 170, 138],
+    [214, 198, 164],
+    [150, 136, 112],
+    [226, 214, 188],
+    [168, 158, 146],
+    [200, 160, 118],
+  ];
+  const [grc] = paintCanvas(512, 512, (u, v, x, y, o) => {
+    pebbleBig.query(u, v, hit);
+    pebbleSmall.query(u, v, hit2);
+    const p = pebblePal[Math.floor(hit.id * pebblePal.length) % pebblePal.length];
+    const q = pebblePal[Math.floor(hit2.id * pebblePal.length) % pebblePal.length];
+    const gap = smooth01((hit.d2 - hit.d1) * 6);
+    const dome = 1 - hit.d1 * hit.d1 * 1.5;
+    const light = (0.72 + 0.4 * dome + (-hit.dx - hit.dy) * 0.24) * (0.5 + 0.5 * gap);
+    const sm = 0.82 + (hit2.id - 0.5) * 0.4 + (-hit2.dx - hit2.dy) * 0.18;
+    const grain = 0.94 + (hash2(x, y, 67) - 0.5) * 0.12;
+    const pr = p[0] * light * grain;
+    const pg = p[1] * light * grain;
+    const pb = p[2] * light * grain;
+    const sr = q[0] * sm * 0.8;
+    const sg = q[1] * sm * 0.78;
+    const sb = q[2] * sm * 0.74;
+    o[0] = lerp(sr, pr, gap);
+    o[1] = lerp(sg, pg, gap);
+    o[2] = lerp(sb, pb, gap);
+  });
+  const gravelAlbedo = configureTex(new THREE.CanvasTexture(grc), aniso, { srgb: true, wrap: true });
+
+  // ======================================================================
+  // 5. START/FINISH CHECKER (16 x 4 squares of 32px)
+  // ======================================================================
+  const [chc, chx] = paintCanvas(512, 128, (_u, _v, x, y, o) => {
+    const dark = (Math.floor(x / 32) + Math.floor(y / 32)) % 2 === 0;
+    const grain = hash2(x, y, 71);
+    const lx = x % 32;
+    const ly = y % 32;
+    const bevel = lx < 1 || ly < 1 ? 0.92 : 1;
+    const base = dark ? 22 : 252;
+    const k = base * bevel * (0.96 + grain * 0.06);
+    o[0] = k;
+    o[1] = dark ? k * 1.02 : k;
+    o[2] = dark ? k * 1.08 : k;
+  });
+  for (let i = 0; i < 260; i++) {
+    chx.fillStyle = i % 3 === 0 ? 'rgba(10,12,16,0.10)' : 'rgba(255,255,255,0.06)';
+    chx.fillRect(rng() * 500, rng() * 126, 6 + rng() * 16, 1 + rng() * 2);
   }
-  grx.globalAlpha = 1;
-  const gravelAlbedo = new THREE.CanvasTexture(grc);
-  gravelAlbedo.wrapS = gravelAlbedo.wrapT = THREE.RepeatWrapping;
-  gravelAlbedo.colorSpace = THREE.SRGBColorSpace;
-  gravelAlbedo.anisotropy = aniso;
+  const checkerAlbedo = configureTex(new THREE.CanvasTexture(chc), aniso, { srgb: true });
 
-  // 5. Start/Finish Checker Line
-  const [chc, chx] = makeCanvas(512, 128);
-  for (let r = 0; r < 4; r++) {
-    for (let c = 0; c < 16; c++) {
-      chx.fillStyle = (r + c) % 2 === 0 ? '#111419' : '#f1f5f9';
-      chx.fillRect(c * 32, r * 32, 32, 32);
-    }
-  }
-  for (let i = 0; i < 1100; i++) {
-    chx.fillStyle = 'rgba(18,20,24,0.18)';
-    chx.fillRect(rng() * 512, rng() * 128, 2, 3);
-  }
-  const checkerAlbedo = new THREE.CanvasTexture(chc);
-  checkerAlbedo.colorSpace = THREE.SRGBColorSpace;
-  checkerAlbedo.anisotropy = aniso;
-
-  // 6. Authentic 2x2 Diagonal Twill Motorsport Carbon Fiber Albedo + Height + Normal Map
-  const [cac, cax] = makeCanvas(128, 128);
-  const [cbc, cbx] = makeCanvas(128, 128);
-  cax.fillStyle = '#15181e';
-  cax.fillRect(0, 0, 128, 128);
-  cbx.fillStyle = '#555555';
-  cbx.fillRect(0, 0, 128, 128);
-  const cell = 8;
-  for (let gy = 0; gy < 16; gy++) {
-    for (let gx0 = 0; gx0 < 16; gx0++) {
-      const phase = (gx0 + gy) % 4;
-      const isWarp = phase < 2;
-      const px = gx0 * cell;
-      const py = gy * cell;
-      if (isWarp) {
-        const gA = cax.createLinearGradient(px, py, px + cell, py);
-        gA.addColorStop(0, '#14171d');
-        gA.addColorStop(0.5, '#2b313c');
-        gA.addColorStop(1, '#14171d');
-        cax.fillStyle = gA;
-        cax.fillRect(px, py, cell, cell - 1);
-
-        const gH = cbx.createLinearGradient(px, py, px + cell, py);
-        gH.addColorStop(0, '#444444');
-        gH.addColorStop(0.5, '#dadada');
-        gH.addColorStop(1, '#444444');
-        cbx.fillStyle = gH;
-        cbx.fillRect(px, py, cell, cell - 1);
-      } else {
-        const gA = cax.createLinearGradient(px, py, px, py + cell);
-        gA.addColorStop(0, '#101318');
-        gA.addColorStop(0.5, '#232933');
-        gA.addColorStop(1, '#101318');
-        cax.fillStyle = gA;
-        cax.fillRect(px, py, cell - 1, cell);
-
-        const gH = cbx.createLinearGradient(px, py, px, py + cell);
-        gH.addColorStop(0, '#3a3a3a');
-        gH.addColorStop(0.5, '#b6b6b6');
-        gH.addColorStop(1, '#3a3a3a');
-        cbx.fillStyle = gH;
-        cbx.fillRect(px, py, cell - 1, cell);
-      }
-    }
-  }
-  const carbonAlbedo = new THREE.CanvasTexture(cac);
-  carbonAlbedo.wrapS = carbonAlbedo.wrapT = THREE.RepeatWrapping;
-  carbonAlbedo.repeat.set(14, 14);
-  carbonAlbedo.colorSpace = THREE.SRGBColorSpace;
-  carbonAlbedo.anisotropy = aniso;
-
+  // ======================================================================
+  // 6. CARBON FIBRE: 2x2 twill tows with strand striation + Height + Normal
+  // ======================================================================
+  const carbonTow = (x: number, y: number): { warp: boolean; h: number; strand: number } => {
+    const gxi = Math.floor(x / 8);
+    const gyi = Math.floor(y / 8);
+    const warp = (gxi + gyi) % 4 < 2;
+    const lx = x % 8;
+    const ly = y % 8;
+    const cross = warp ? ly : lx;
+    const along = warp ? lx : ly;
+    const across = Math.sin((Math.PI * (cross + 0.5)) / 8);
+    const dip = 0.68 + 0.32 * Math.sin((Math.PI * (along + 0.5)) / 8);
+    const strand = warp ? hash2(y, gxi, 81) : hash2(x, gyi, 83);
+    return { warp, h: across * dip, strand };
+  };
+  const [cac] = paintCanvas(128, 128, (_u, _v, x, y, o) => {
+    const t = carbonTow(x, y);
+    let lum = 26 + 86 * t.h * (t.warp ? 1 : 0.8) + t.strand * 12;
+    if (t.h < 0.28) lum *= 0.62;
+    o[0] = lum * 0.9;
+    o[1] = lum * 0.99;
+    o[2] = lum * 1.14;
+  });
+  const [cbc] = paintHeight(128, 128, (_u, _v, x, y) => 0.1 + carbonTow(x, y).h * 0.8);
+  const carbonAlbedo = configureTex(new THREE.CanvasTexture(cac), aniso, {
+    srgb: true,
+    wrap: true,
+    repeat: [14, 14],
+  });
   const carbonBump = new THREE.CanvasTexture(cbc);
   carbonBump.wrapS = carbonBump.wrapT = THREE.RepeatWrapping;
   carbonBump.repeat.set(14, 14);
   const carbonNormal = heightCanvasToNormalTexture(cbc, 2.4, aniso, 14, 14);
 
-  // 7. Slick Tire Rubber Micro-Grain & Tread Seam Bump + Normal Map
-  const [trc, trx] = makeCanvas(128, 128);
-  trx.fillStyle = '#808080';
-  trx.fillRect(0, 0, 128, 128);
-  for (let y = 0; y < 128; y += 4) {
-    trx.fillStyle = y % 8 === 0 ? '#686868' : '#969696';
-    trx.fillRect(0, y, 128, 2);
-  }
-  for (let i = 0; i < 2400; i++) {
-    const v = 96 + Math.floor(rng() * 64);
-    trx.fillStyle = `rgb(${v},${v},${v})`;
-    trx.fillRect(rng() * 128, rng() * 128, 2, 1);
-  }
+  // ======================================================================
+  // 7. TYRE RUBBER: circumferential micro-ribs, sipes, moulding grain
+  // ======================================================================
+  const rubberField = makeField(32, 32, (u, v) => fbm(u, v, 4, 4, 3, 701));
+  const [trc] = paintHeight(128, 128, (u, v, x, y) => {
+    const rib = 0.5 + 0.5 * Math.sin((TAU * y) / 8);
+    const sipe = x % 32 < 1.5 && y % 64 < 38 ? 0.28 : 0;
+    const rubber = sampleField(rubberField, u, v);
+    const grain = hash2(x, y, 91);
+    return clamp01(0.36 + rib * 0.22 + rubber * 0.18 + grain * 0.14 - sipe);
+  });
   const tireBump = new THREE.CanvasTexture(trc);
   tireBump.wrapS = tireBump.wrapT = THREE.RepeatWrapping;
   tireBump.repeat.set(4, 12);
   const tireNormal = heightCanvasToNormalTexture(trc, 1.8, aniso, 4, 12);
 
-  // 8. Tecpro / Armco Barrier Albedo (Permanent Kit)
-  const [wc, wx] = makeCanvas(512, 128);
-  wx.fillStyle = '#d8dee6';
-  wx.fillRect(0, 0, 256, 128);
-  wx.fillStyle = '#c41028';
-  wx.fillRect(256, 0, 256, 128);
-  wx.fillStyle = 'rgba(0,0,0,0.30)';
-  wx.fillRect(0, 44, 512, 10);
-  wx.fillRect(0, 110, 512, 18);
-  wx.fillStyle = 'rgba(255,255,255,0.24)';
-  wx.fillRect(0, 36, 512, 6);
-  for (let i = 0; i < 450; i++) {
-    wx.fillStyle = 'rgba(18,20,24,0.20)';
-    wx.fillRect(rng() * 490, 50 + rng() * 60, 12 + rng() * 24, 3);
-  }
-  const wallAlbedo = new THREE.CanvasTexture(wc);
-  wallAlbedo.colorSpace = THREE.SRGBColorSpace;
-  wallAlbedo.anisotropy = aniso;
-
-  // 8b. Concrete Street Barrier + Catch Fence Band (Street Kit)
-  const [swc, swx] = makeCanvas(512, 256);
-  swx.fillStyle = '#8e96a0';
-  swx.fillRect(0, 112, 512, 144);
-  for (let i = 0; i < 4500; i++) {
-    swx.fillStyle = i % 2 === 0 ? 'rgba(60,65,72,0.16)' : 'rgba(220,225,232,0.12)';
-    swx.fillRect(rng() * 512, 112 + rng() * 144, 2, 2);
-  }
-  swx.fillStyle = '#dc0700';
-  swx.fillRect(0, 112, 256, 22);
-  swx.fillStyle = '#eef2f6';
-  swx.fillRect(256, 112, 256, 22);
-  swx.fillStyle = '#1f252e';
-  swx.fillRect(0, 0, 512, 112);
-  swx.fillStyle = '#647080';
-  for (let x = 0; x < 512; x += 24) {
-    swx.fillRect(x, 0, 4, 112);
-  }
-  swx.fillStyle = 'rgba(140,155,175,0.28)';
-  for (let y = 16; y < 112; y += 20) {
-    swx.fillRect(0, y, 512, 2);
-  }
-  const streetWallAlbedo = new THREE.CanvasTexture(swc);
-  streetWallAlbedo.colorSpace = THREE.SRGBColorSpace;
-  streetWallAlbedo.anisotropy = aniso;
-
-  // 8c. High-Resolution Curtain-Wall City Building Day & Night Facades (512x1024)
-  const [bdc, bdx] = makeCanvas(512, 1024);
-  bdx.fillStyle = '#53606e';
-  bdx.fillRect(0, 0, 512, 1024);
-  for (let y = 24; y < 1004; y += 36) {
-    bdx.fillStyle = '#3a4450';
-    bdx.fillRect(0, y - 6, 512, 6);
-    bdx.fillStyle = 'rgba(255,255,255,0.08)';
-    bdx.fillRect(0, y - 8, 512, 2);
-    for (let x = 18; x < 490; x += 38) {
-      const wGrad = bdx.createLinearGradient(x, y, x, y + 22);
-      const bright = rng() > 0.28;
-      wGrad.addColorStop(0, bright ? '#a8cae4' : '#3a4a5c');
-      wGrad.addColorStop(1, bright ? '#6d94b5' : '#263342');
-      bdx.fillStyle = wGrad;
-      bdx.fillRect(x, y, 26, 22);
-      // Sky reflection diagonal glint
-      bdx.fillStyle = 'rgba(255,255,255,0.20)';
-      bdx.fillRect(x + 2, y + 2, 10, 4);
+  // ======================================================================
+  // 8. TECPRO BARRIER: gloss white / racing red barrels with seams & bolts
+  //    Left half white, right half red.
+  // ======================================================================
+  const [wc, wx] = paintCanvas(512, 128, (_u, _v, x, y, o) => {
+    const left = x < 256;
+    let r = left ? 246 : 228;
+    let g = left ? 248 : 30;
+    let b = left ? 252 : 46;
+    let shade: number;
+    if (y < 36) shade = 0.88 + 0.12 * Math.sin((Math.PI * y) / 36);
+    else if (y < 42) shade = 1.1;
+    else if (y < 44) shade = 0.9;
+    else if (y < 54) shade = 0.62;
+    else if (y < 110) shade = 0.9 + 0.12 * Math.sin((Math.PI * (y - 54)) / 56);
+    else shade = 0.7 - ((y - 110) / 18) * 0.2;
+    if (x % 128 < 2) shade *= 0.72;
+    const grain = hash2(x, y, 97);
+    shade *= 0.98 + grain * 0.04;
+    r *= shade;
+    g *= shade;
+    b *= shade;
+    if (y >= 110) {
+      r = lerp(r, 70, 0.4);
+      g = lerp(g, 74, 0.4);
+      b = lerp(b, 82, 0.4);
+    }
+    o[0] = r;
+    o[1] = g;
+    o[2] = b;
+  });
+  for (let i = 0; i < 4; i++) {
+    for (const by of [24, 82]) {
+      const bx = i * 128 + 64;
+      wx.fillStyle = 'rgba(40,44,52,0.55)';
+      wx.beginPath();
+      wx.arc(bx + 0.8, by + 0.8, 3.2, 0, TAU);
+      wx.fill();
+      wx.fillStyle = 'rgba(210,216,226,0.95)';
+      wx.beginPath();
+      wx.arc(bx, by, 2.6, 0, TAU);
+      wx.fill();
     }
   }
-  const buildingDayAlbedo = new THREE.CanvasTexture(bdc);
-  buildingDayAlbedo.colorSpace = THREE.SRGBColorSpace;
-  buildingDayAlbedo.anisotropy = aniso;
+  for (let i = 0; i < 220; i++) {
+    wx.fillStyle = i % 3 === 0 ? 'rgba(20,20,24,0.16)' : 'rgba(255,255,255,0.10)';
+    wx.fillRect(rng() * 490, 56 + rng() * 52, 10 + rng() * 26, 1 + rng() * 2.5);
+  }
+  const wallAlbedo = configureTex(new THREE.CanvasTexture(wc), aniso, { srgb: true });
+
+  // 8b. Street kit: concrete barrier + red/white block strip + catch-fence band
+  const concreteField = makeField(64, 64, (u, v) => fbm(u, v, 6, 6, 4, 801));
+  const [swc] = paintCanvas(512, 256, (u, v, x, y, o) => {
+    const grain = hash2(x, y, 103);
+    if (y < 112) {
+      // Catch fence: steel-blue backdrop, silver diamond mesh, posts and rails
+      const t = y / 112;
+      let r = lerp(36, 62, t);
+      let g = lerp(58, 92, t);
+      let b = lerp(92, 132, t);
+      const d1 = (x + y) % 12;
+      const d2 = (x - y + 1024) % 12;
+      if (d1 < 1.6 || d2 < 1.6) {
+        r = 196;
+        g = 212;
+        b = 232;
+      }
+      if (x % 32 < 5) {
+        const s = 0.8 + 0.2 * Math.sin((Math.PI * (x % 32)) / 5);
+        r = 170 * s;
+        g = 188 * s;
+        b = 212 * s;
+      }
+      if (y < 8 || y > 104) {
+        r = 208;
+        g = 220;
+        b = 238;
+      }
+      o[0] = r;
+      o[1] = g;
+      o[2] = b;
+      return;
+    }
+    if (y < 134) {
+      // Red / white painted kerb-block strip
+      const red = Math.floor(x / 64) % 2 === 0;
+      const t = (y - 112) / 22;
+      const shade = 0.88 + 0.14 * Math.sin(Math.PI * t) + (x % 64 < 2 ? -0.18 : 0);
+      o[0] = (red ? 238 : 250) * shade;
+      o[1] = (red ? 24 : 250) * shade;
+      o[2] = (red ? 34 : 252) * shade;
+      return;
+    }
+    // Pale concrete jersey barrier with grime toward the base
+    const tone = sampleField(concreteField, u, v);
+    let L = 192 + (tone - 0.5) * 34 + (grain - 0.5) * 12;
+    if (x % 128 < 2) L *= 0.72;
+    if (grain > 0.99) L *= 0.74;
+    L *= 1 - smooth01((y - 200) / 56) * 0.22;
+    o[0] = L * 0.99;
+    o[1] = L * 1.0;
+    o[2] = L * 1.02;
+  });
+  const streetWallAlbedo = configureTex(new THREE.CanvasTexture(swc), aniso, { srgb: true });
+
+  // ======================================================================
+  // 8c. CITY FACADES (512x1024): daylight sky-mirror glass + night lit windows
+  // ======================================================================
+  const skyCloud = makeField(64, 128, (u, v) => fbm(u, v, 3, 6, 4, 901));
+  const [bdc, bdx] = paintCanvas(512, 1024, (u, v, x, y, o) => {
+    // Light warm-white cladding with soft grime streaks toward the base
+    const tone = sampleField(concreteField, u, v);
+    const grain = hash2(x, y, 107);
+    let L = 214 + (tone - 0.5) * 22 + (grain - 0.5) * 8;
+    L *= 1 - smooth01((v - 0.7) / 0.3) * 0.1;
+    o[0] = L * 0.97;
+    o[1] = L * 0.99;
+    o[2] = L * 1.03;
+  });
+  const dayWindowTop: [number, number, number] = [158, 214, 250];
+  const dayWindowBot: [number, number, number] = [64, 134, 198];
+  for (let y = 24; y < 1004; y += 36) {
+    // Floor slab with sunlit lip and cast shadow
+    bdx.fillStyle = '#9fb0c4';
+    bdx.fillRect(0, y - 7, 512, 6);
+    bdx.fillStyle = 'rgba(255,255,255,0.55)';
+    bdx.fillRect(0, y - 9, 512, 2);
+    bdx.fillStyle = 'rgba(60,84,116,0.20)';
+    bdx.fillRect(0, y - 1, 512, 3);
+    const ty = y / 1024;
+    for (let x = 18; x < 490; x += 38) {
+      const roll = rng();
+      const cloud = sampleField(skyCloud, (x + 13) / 512, ty);
+      const k = ty;
+      let top: [number, number, number] = [
+        lerp(dayWindowTop[0], dayWindowBot[0], k * 0.7),
+        lerp(dayWindowTop[1], dayWindowBot[1], k * 0.7),
+        lerp(dayWindowTop[2], dayWindowBot[2], k * 0.7),
+      ];
+      let bot: [number, number, number] = [
+        lerp(dayWindowTop[0], dayWindowBot[0], 0.5 + k * 0.5),
+        lerp(dayWindowTop[1], dayWindowBot[1], 0.5 + k * 0.5),
+        lerp(dayWindowTop[2], dayWindowBot[2], 0.5 + k * 0.5),
+      ];
+      if (roll < 0.14) {
+        top = [112, 172, 214];
+        bot = [48, 104, 160];
+      } else if (roll > 0.93) {
+        // Drawn blinds / warm interior
+        top = [248, 232, 196];
+        bot = [226, 196, 150];
+      }
+      const wGrad = bdx.createLinearGradient(x, y, x, y + 22);
+      wGrad.addColorStop(0, `rgb(${top[0] | 0},${top[1] | 0},${top[2] | 0})`);
+      wGrad.addColorStop(1, `rgb(${bot[0] | 0},${bot[1] | 0},${bot[2] | 0})`);
+      bdx.fillStyle = wGrad;
+      bdx.fillRect(x, y, 26, 22);
+      // Cloud reflections & sun glint
+      const cl = clamp01((cloud - 0.52) * 2.6);
+      if (cl > 0) {
+        bdx.fillStyle = `rgba(255,255,255,${(cl * 0.7).toFixed(3)})`;
+        bdx.fillRect(x, y, 26, 22);
+      }
+      bdx.fillStyle = 'rgba(255,255,255,0.32)';
+      bdx.beginPath();
+      bdx.moveTo(x + 2, y + 1);
+      bdx.lineTo(x + 12, y + 1);
+      bdx.lineTo(x + 5, y + 11);
+      bdx.lineTo(x + 2, y + 11);
+      bdx.closePath();
+      bdx.fill();
+      // Frame & mullion
+      bdx.strokeStyle = 'rgba(244,248,252,0.95)';
+      bdx.lineWidth = 1.5;
+      bdx.strokeRect(x + 0.5, y + 0.5, 25, 21);
+      bdx.fillStyle = 'rgba(244,248,252,0.85)';
+      bdx.fillRect(x + 13, y, 1, 22);
+    }
+  }
+  const buildingDayAlbedo = configureTex(new THREE.CanvasTexture(bdc), aniso, { srgb: true });
 
   const [bnc, bnx] = makeCanvas(512, 1024);
-  bnx.fillStyle = '#090e1a';
+  const nightFacade = bnx.createLinearGradient(0, 0, 0, 1024);
+  nightFacade.addColorStop(0, '#26385c');
+  nightFacade.addColorStop(1, '#141f38');
+  bnx.fillStyle = nightFacade;
   bnx.fillRect(0, 0, 512, 1024);
-  const nightGlass = ['#fde19d', '#dceeff', '#8fc6f8', '#ffdf9e', '#bfefff', '#ffd0a6'];
+  for (let i = 0; i < 4000; i++) {
+    bnx.fillStyle = i % 2 === 0 ? 'rgba(120,150,200,0.05)' : 'rgba(0,0,0,0.07)';
+    bnx.fillRect(rng() * 512, rng() * 1024, 2, 2);
+  }
+  const nightGlass = ['#ffd98a', '#fff1c8', '#9fd4ff', '#ffc27a', '#c9f2ff', '#ffb98f', '#e8f0ff'];
   for (let y = 24; y < 1004; y += 34) {
-    const floorLitBias = rng() > 0.32 ? 0.56 : 0.22;
+    const floorLitBias = rng() > 0.3 ? 0.6 : 0.26;
     for (let x = 16; x < 492; x += 36) {
       const lit = rng() < floorLitBias;
       if (lit) {
         const baseCol = nightGlass[Math.floor(rng() * nightGlass.length)];
         bnx.fillStyle = baseCol;
         bnx.fillRect(x, y, 24, 18);
-        // Subtle interior ceiling band & Venetian blind silhouette
-        bnx.fillStyle = 'rgba(255,255,255,0.35)';
+        // Ceiling light band, blinds and furniture silhouette
+        bnx.fillStyle = 'rgba(255,255,255,0.5)';
         bnx.fillRect(x, y, 24, 4);
-        bnx.fillStyle = 'rgba(12,18,32,0.22)';
-        bnx.fillRect(x, y + 12, 24, 6);
+        bnx.fillStyle = 'rgba(60,40,24,0.20)';
+        bnx.fillRect(x + 3 + Math.floor(rng() * 10), y + 11, 8, 7);
       } else {
-        bnx.fillStyle = '#121c30';
+        const g = bnx.createLinearGradient(x, y, x, y + 18);
+        g.addColorStop(0, '#34507a');
+        g.addColorStop(1, '#1a2a47');
+        bnx.fillStyle = g;
         bnx.fillRect(x, y, 24, 18);
+        bnx.fillStyle = 'rgba(180,215,255,0.16)';
+        bnx.fillRect(x + 2, y + 2, 9, 3);
       }
     }
   }
-  // Neon architectural crown accent stripe
-  bnx.fillStyle = '#38bdf8';
+  // Neon architectural crown accent stripes
+  bnx.fillStyle = '#38d6ff';
   bnx.fillRect(0, 0, 512, 10);
-  bnx.fillStyle = '#f43f5e';
+  bnx.fillStyle = '#ff4f7a';
   bnx.fillRect(0, 12, 512, 4);
-  const buildingNightAlbedo = new THREE.CanvasTexture(bnc);
-  buildingNightAlbedo.colorSpace = THREE.SRGBColorSpace;
-  buildingNightAlbedo.anisotropy = aniso;
+  const buildingNightAlbedo = configureTex(new THREE.CanvasTexture(bnc), aniso, { srgb: true });
 
-  // 9. High-Definition 2048x512 Pit Complex Architectural Facade
+  // ======================================================================
+  // 9. PIT COMPLEX FACADE (2048x512): white cladding, team-coloured garages, sky glass
+  // ======================================================================
   const [pc, px] = makeCanvas(2048, 512);
   const pGrad = px.createLinearGradient(0, 0, 0, 512);
-  pGrad.addColorStop(0, '#2a323e');
-  pGrad.addColorStop(0.5, '#1d242e');
-  pGrad.addColorStop(1, '#12171e');
+  pGrad.addColorStop(0, '#d9e1ea');
+  pGrad.addColorStop(0.5, '#c3cfdb');
+  pGrad.addColorStop(1, '#a6b4c4');
   px.fillStyle = pGrad;
   px.fillRect(0, 0, 2048, 512);
-  // Signature championship red & brushed aluminum fascia
-  px.fillStyle = '#dc0700';
+  // Cladding panel seams + subtle brushed streaks
+  for (let sx = 0; sx < 2048; sx += 64) {
+    px.fillStyle = 'rgba(70,90,116,0.16)';
+    px.fillRect(sx, 42, 2, 470);
+    px.fillStyle = 'rgba(255,255,255,0.32)';
+    px.fillRect(sx + 2, 42, 1, 470);
+  }
+  for (let i = 0; i < 700; i++) {
+    px.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.10)' : 'rgba(80,100,128,0.07)';
+    px.fillRect(rng() * 2048, 42 + rng() * 470, 40 + rng() * 120, 1);
+  }
+  // Signature championship red fascia & aluminium trim
+  px.fillStyle = '#ee1a0c';
   px.fillRect(0, 0, 2048, 34);
-  px.fillStyle = '#edf2f7';
+  px.fillStyle = '#fafcff';
   px.fillRect(0, 34, 2048, 8);
+  const teamCols = ['#ee1a0c', '#00d2be', '#ff8000', '#2653ff', '#ffd800', '#9b5cff', '#00a9e8', '#22c55e'];
   for (let gx0 = 36; gx0 < 1980; gx0 += 128) {
-    // Lower F1 team garage bay with illuminated overhead LED ceiling strip
-    px.fillStyle = '#0a0e14';
+    const team = teamCols[Math.floor((gx0 - 36) / 128) % teamCols.length];
+    // Lower team garage bay: graphite interior, illuminated LED ceiling, team door header
+    px.fillStyle = '#2b3442';
     px.fillRect(gx0, 268, 102, 204);
-    px.fillStyle = '#e0f2fe';
-    px.fillRect(gx0 + 8, 274, 86, 8);
-    // Garage metallic door slats & pit equipment silhouette
-    px.fillStyle = '#252d38';
-    for (let sy = 294; sy < 460; sy += 18) {
+    px.fillStyle = team;
+    px.fillRect(gx0, 268, 102, 12);
+    px.fillStyle = '#f2fbff';
+    px.fillRect(gx0 + 8, 284, 86, 8);
+    px.fillStyle = '#4a586c';
+    for (let sy = 300; sy < 460; sy += 18) {
       px.fillRect(gx0 + 6, sy, 90, 7);
+      px.fillStyle = 'rgba(255,255,255,0.18)';
+      px.fillRect(gx0 + 6, sy, 90, 2);
+      px.fillStyle = '#4a586c';
     }
-    // Upper Paddock Club glass hospitality suite with interior glow + specular sky reflection
+    px.fillStyle = 'rgba(255,255,255,0.6)';
+    px.fillRect(gx0 - 3, 268, 3, 204);
+    px.fillRect(gx0 + 102, 268, 3, 204);
+    // Upper paddock club glass suite with sky reflection
     const gGrad = px.createLinearGradient(gx0, 86, gx0, 202);
-    gGrad.addColorStop(0, '#4c7190');
-    gGrad.addColorStop(1, '#22364a');
+    gGrad.addColorStop(0, '#9fdcff');
+    gGrad.addColorStop(0.6, '#5aa6dc');
+    gGrad.addColorStop(1, '#3a76ad');
     px.fillStyle = gGrad;
     px.fillRect(gx0, 86, 102, 116);
-    px.fillStyle = 'rgba(210,235,255,0.24)';
-    px.fillRect(gx0 + 8, 92, 34, 102);
+    px.fillStyle = 'rgba(255,255,255,0.40)';
+    px.beginPath();
+    px.moveTo(gx0 + 6, 90);
+    px.lineTo(gx0 + 44, 90);
+    px.lineTo(gx0 + 14, 196);
+    px.lineTo(gx0 + 6, 196);
+    px.closePath();
+    px.fill();
+    px.fillStyle = 'rgba(255,255,255,0.9)';
+    px.fillRect(gx0 + 50, 86, 2, 116);
+    px.fillRect(gx0, 86, 102, 2);
     // Balcony safety glass rail
-    px.fillStyle = 'rgba(255,255,255,0.28)';
+    px.fillStyle = 'rgba(255,255,255,0.75)';
     px.fillRect(gx0 - 4, 198, 110, 4);
   }
   px.font = 'bold 44px sans-serif';
-  px.fillStyle = '#f8fafc';
+  px.textBaseline = 'alphabetic';
+  px.textAlign = 'left';
+  px.fillStyle = '#12254a';
   px.fillText('FIA PADDOCK CLUB  ·  TEAM GARAGES  ·  RACE CONTROL', 44, 244);
-  const pitFacadeAlbedo = new THREE.CanvasTexture(pc);
-  pitFacadeAlbedo.colorSpace = THREE.SRGBColorSpace;
-  pitFacadeAlbedo.anisotropy = aniso;
+  const pitFacadeAlbedo = configureTex(new THREE.CanvasTexture(pc), aniso, { srgb: true });
 
-  // 9b. Concrete Architecture Albedo + Bump + Tangent Normal Map
-  const [cc, cx] = makeCanvas(512, 512);
-  cx.fillStyle = '#9ea5ae';
-  cx.fillRect(0, 0, 512, 512);
-  for (let y = 0; y < 512; y += 64) {
-    cx.fillStyle = 'rgba(28,32,38,0.24)';
-    cx.fillRect(0, y, 512, 2);
-  }
-  for (let x = 0; x < 512; x += 128) {
-    cx.fillStyle = 'rgba(28,32,38,0.18)';
-    cx.fillRect(x, 0, 2, 512);
-  }
-  for (let i = 0; i < 18000; i++) {
-    cx.fillStyle = i % 2 === 0 ? 'rgba(55,60,68,0.14)' : 'rgba(225,230,235,0.12)';
-    cx.fillRect(rng() * 512, rng() * 512, 2, 2);
-  }
-  const concreteAlbedo = new THREE.CanvasTexture(cc);
-  concreteAlbedo.wrapS = concreteAlbedo.wrapT = THREE.RepeatWrapping;
-  concreteAlbedo.repeat.set(4, 2);
-  concreteAlbedo.colorSpace = THREE.SRGBColorSpace;
-  concreteAlbedo.anisotropy = aniso;
-
-  const [cbc2, cbx2] = makeCanvas(256, 256);
-  cbx2.fillStyle = '#808080';
-  cbx2.fillRect(0, 0, 256, 256);
-  for (let y = 0; y < 256; y += 32) {
-    cbx2.fillStyle = '#484848';
-    cbx2.fillRect(0, y, 256, 2);
-  }
-  for (let i = 0; i < 9000; i++) {
-    const v = 86 + Math.floor(rng() * 84);
-    cbx2.fillStyle = `rgb(${v},${v},${v})`;
-    cbx2.fillRect(rng() * 256, rng() * 256, 2, 2);
-  }
-  const concreteBump = new THREE.CanvasTexture(cbc2);
-  concreteBump.wrapS = concreteBump.wrapT = THREE.RepeatWrapping;
-  concreteBump.repeat.set(4, 2);
-  concreteBump.anisotropy = aniso;
-  const concreteNormal = heightCanvasToNormalTexture(cbc2, 1.9, aniso, 4, 2);
-
-  // 9c. Realistic Foliage Leaf Canopy & Tree Bark
-  const [flc, flx] = makeCanvas(256, 256);
-  flx.fillStyle = '#31521f';
-  flx.fillRect(0, 0, 256, 256);
-  const leafTones = ['#213c13', '#3c6326', '#4e7a33', '#294819', '#5e883d'];
-  for (let i = 0; i < 2600; i++) {
-    flx.fillStyle = leafTones[i % leafTones.length];
-    flx.globalAlpha = 0.72;
-    flx.beginPath();
-    flx.ellipse(
-      rng() * 256,
-      rng() * 256,
-      3 + rng() * 6,
-      2 + rng() * 4,
-      rng() * Math.PI,
-      0,
-      Math.PI * 2
-    );
-    flx.fill();
-  }
-  flx.globalAlpha = 1;
-  const foliageAlbedo = new THREE.CanvasTexture(flc);
-  foliageAlbedo.wrapS = foliageAlbedo.wrapT = THREE.RepeatWrapping;
-  foliageAlbedo.colorSpace = THREE.SRGBColorSpace;
-  foliageAlbedo.anisotropy = aniso;
-
-  const [bkc, bkx] = makeCanvas(128, 256);
-  bkx.fillStyle = '#4e3927';
-  bkx.fillRect(0, 0, 128, 256);
-  for (let x = 0; x < 128; x += 6) {
-    bkx.fillStyle = x % 12 === 0 ? '#3a281a' : '#634a34';
-    bkx.fillRect(x, 0, 3, 256);
-  }
-  for (let i = 0; i < 1200; i++) {
-    bkx.fillStyle = i % 2 === 0 ? 'rgba(25,18,12,0.28)' : 'rgba(115,92,68,0.2)';
-    bkx.fillRect(rng() * 128, rng() * 256, 2, 12 + rng() * 18);
-  }
-  const barkAlbedo = new THREE.CanvasTexture(bkc);
-  barkAlbedo.wrapS = barkAlbedo.wrapT = THREE.RepeatWrapping;
-  barkAlbedo.colorSpace = THREE.SRGBColorSpace;
-  barkAlbedo.anisotropy = aniso;
-
-  // 10. High-Resolution Grandstand Spectator Crowd
-  const [crc, crx] = makeCanvas(1024, 128);
-  crx.fillStyle = '#181e26';
-  crx.fillRect(0, 0, 1024, 128);
-  const shirts = ['#dc0700', '#f8fafc', '#ff7b00', '#1d4ed8', '#facc15', '#00a19b', '#22c55e', '#e11d48'];
-  for (let row = 0; row < 3; row++) {
-    const baseY = 14 + row * 38;
-    for (let i = 4; i < 1020; i += 9) {
-      const shirtCol = shirts[((i + row * 19) * 7) % shirts.length];
-      crx.fillStyle = shirtCol;
-      crx.fillRect(i, baseY + 10 + (i % 5), 7, 22);
-      crx.fillStyle = (i + row) % 3 === 0 ? '#dc0700' : '#f1c27d';
-      crx.beginPath();
-      crx.arc(i + 3.5, baseY + 6 + (i % 4), 3.2, 0, Math.PI * 2);
-      crx.fill();
+  // ======================================================================
+  // 9b. ARCHITECTURAL CONCRETE: board-formed panels, tie holes, stains + Bump/Normal
+  // ======================================================================
+  const stainField = makeField(64, 64, (u, v) => fbm(u, v, 24, 3, 3, 951));
+  const [cc, cx] = paintCanvas(512, 512, (u, v, x, y, o) => {
+    const tone = sampleField(concreteField, u, v);
+    const stain = sampleField(stainField, u, v);
+    const grain = hash2(x, y, 113);
+    const panel = hash2(Math.floor(x / 128), Math.floor(y / 64), 117);
+    let L = 196 + (tone - 0.5) * 30 + (panel - 0.5) * 14 + (grain - 0.5) * 10;
+    L -= clamp01((stain - 0.55) * 2.2) * 22;
+    if (y % 64 < 2) L *= 0.66;
+    if (x % 128 < 2) L *= 0.74;
+    if (grain > 0.993) L *= 0.72;
+    o[0] = L * 0.99;
+    o[1] = L * 1.0;
+    o[2] = L * 1.02;
+  });
+  for (let py = 0; py < 8; py++) {
+    for (let pxi = 0; pxi < 4; pxi++) {
+      for (const [hx, hy] of [
+        [16, 16],
+        [112, 16],
+        [16, 48],
+        [112, 48],
+      ]) {
+        const cxp = pxi * 128 + hx;
+        const cyp = py * 64 + hy;
+        cx.fillStyle = 'rgba(255,255,255,0.35)';
+        cx.beginPath();
+        cx.arc(cxp + 0.8, cyp + 0.8, 3.2, 0, TAU);
+        cx.fill();
+        cx.fillStyle = 'rgba(52,58,66,0.75)';
+        cx.beginPath();
+        cx.arc(cxp, cyp, 2.4, 0, TAU);
+        cx.fill();
+      }
     }
   }
-  const crowdAlbedo = new THREE.CanvasTexture(crc);
-  crowdAlbedo.colorSpace = THREE.SRGBColorSpace;
-  crowdAlbedo.anisotropy = aniso;
+  const concreteAlbedo = configureTex(new THREE.CanvasTexture(cc), aniso, {
+    srgb: true,
+    wrap: true,
+    repeat: [4, 2],
+  });
 
-  // 11. High-Definition Trackside Advertising Boards
+  const [cbc2] = paintHeight(256, 256, (u, v, x, y) => {
+    const tone = fbm(u, v, 12, 12, 3, 961);
+    const grain = hash2(x, y, 121);
+    let h = 0.55 + (tone - 0.5) * 0.3 + (grain - 0.5) * 0.08;
+    if (grain > 0.99) h -= 0.2;
+    if (y % 32 < 1.6) h = 0.12;
+    if (x % 64 < 1.6) h = Math.min(h, 0.2);
+    const hx = x % 64;
+    const hy = y % 32;
+    for (const [tx, ty] of [
+      [8, 8],
+      [56, 8],
+      [8, 24],
+      [56, 24],
+    ]) {
+      const d = Math.hypot(hx - tx, hy - ty);
+      if (d < 2.4) h = Math.min(h, 0.16 + d * 0.1);
+    }
+    return clamp01(h);
+  });
+  const concreteBump = configureTex(new THREE.CanvasTexture(cbc2), aniso, {
+    wrap: true,
+    repeat: [4, 2],
+  });
+  const concreteNormal = heightCanvasToNormalTexture(cbc2, 1.9, aniso, 4, 2);
+
+  // ======================================================================
+  // 9c. FOLIAGE: layered sunlit leaf canopy (wrapped), dappled light + BARK
+  // ======================================================================
+  const [flc, flx] = makeCanvas(256, 256);
+  flx.fillStyle = '#2f7d24';
+  flx.fillRect(0, 0, 256, 256);
+  const drawLeaf = (
+    lx: number,
+    ly: number,
+    len: number,
+    wid: number,
+    ang: number,
+    fill: string,
+    alpha: number
+  ): void => {
+    drawWrapped(256, 256, lx, ly, len, (ox, oy) => {
+      flx.save();
+      flx.translate(lx + ox, ly + oy);
+      flx.rotate(ang);
+      flx.globalAlpha = alpha;
+      flx.fillStyle = fill;
+      flx.beginPath();
+      flx.moveTo(0, -len / 2);
+      flx.bezierCurveTo(wid, -len / 4, wid, len / 4, 0, len / 2);
+      flx.bezierCurveTo(-wid, len / 4, -wid, -len / 4, 0, -len / 2);
+      flx.fill();
+      flx.globalAlpha = alpha * 0.35;
+      flx.strokeStyle = 'rgba(210,245,150,1)';
+      flx.lineWidth = 0.7;
+      flx.beginPath();
+      flx.moveTo(0, -len / 2);
+      flx.lineTo(0, len / 2);
+      flx.stroke();
+      flx.restore();
+    });
+  };
+  const leafLayers: Array<{ cols: string[]; n: number; size: number; alpha: number }> = [
+    { cols: ['#1f6a1d', '#2a7a24', '#25701f'], n: 900, size: 15, alpha: 0.9 },
+    { cols: ['#3a9a2c', '#48ab33', '#54b538', '#3f9f2e'], n: 1100, size: 12, alpha: 0.88 },
+    { cols: ['#7acb48', '#8ed855', '#a4e268', '#6fc23f'], n: 800, size: 9, alpha: 0.85 },
+  ];
+  for (const layer of leafLayers) {
+    for (let i = 0; i < layer.n; i++) {
+      drawLeaf(
+        rng() * 256,
+        rng() * 256,
+        layer.size * (0.7 + rng() * 0.7),
+        (layer.size * (0.7 + rng() * 0.7)) * 0.32,
+        rng() * Math.PI,
+        layer.cols[i % layer.cols.length],
+        layer.alpha
+      );
+    }
+  }
+  flx.globalAlpha = 1;
+  // Dappled sunlight / shade modulation
+  {
+    const img = flx.getImageData(0, 0, 256, 256);
+    const d = img.data;
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) {
+        const n = fbm((x + 0.5) / 256, (y + 0.5) / 256, 5, 5, 3, 971);
+        const k = 0.8 + n * 0.5;
+        const i = (y * 256 + x) * 4;
+        d[i] = Math.min(255, d[i] * k * 1.02);
+        d[i + 1] = Math.min(255, d[i + 1] * k);
+        d[i + 2] = Math.min(255, d[i + 2] * k * 0.95);
+      }
+    }
+    flx.putImageData(img, 0, 0);
+  }
+  const foliageAlbedo = configureTex(new THREE.CanvasTexture(flc), aniso, { srgb: true, wrap: true });
+
+  const [bkc] = paintCanvas(128, 256, (u, v, x, y, o) => {
+    const warp = fbm(u, v, 5, 3, 4, 981);
+    const f = Math.abs(Math.sin(TAU * (u * 8 + (warp - 0.5) * 1.8)));
+    const ridge = smooth01(f * 1.4);
+    const grain = hash2(x, y, 127);
+    const moss = clamp01((fbm(u, v, 3, 5, 3, 991) - 0.66) * 4);
+    let r = lerp(66, 168, ridge) * (0.94 + grain * 0.12);
+    let g = lerp(44, 120, ridge) * (0.94 + grain * 0.12);
+    let b = lerp(30, 78, ridge) * (0.94 + grain * 0.12);
+    r = lerp(r, 118, moss * 0.55);
+    g = lerp(g, 156, moss * 0.55);
+    b = lerp(b, 70, moss * 0.55);
+    o[0] = r;
+    o[1] = g;
+    o[2] = b;
+  });
+  const barkAlbedo = configureTex(new THREE.CanvasTexture(bkc), aniso, { srgb: true, wrap: true });
+
+  // ======================================================================
+  // 10. GRANDSTAND CROWD: bright bleachers, colourful fans, caps, flags
+  // ======================================================================
+  const [crc, crx] = makeCanvas(1024, 128);
+  const stand = crx.createLinearGradient(0, 0, 0, 128);
+  stand.addColorStop(0, '#9fb2cf');
+  stand.addColorStop(1, '#6c7f9d');
+  crx.fillStyle = stand;
+  crx.fillRect(0, 0, 1024, 128);
+  const shirts = [
+    '#ee1a0c',
+    '#ffffff',
+    '#ff8a00',
+    '#2b5cff',
+    '#ffd400',
+    '#00c2b8',
+    '#22c55e',
+    '#ff3d7f',
+    '#a855f7',
+    '#38bdf8',
+  ];
+  const skins = ['#f6c99a', '#e8b07a', '#cf9158', '#a56b3f', '#7a4a2a', '#ffdcb8'];
+  const hairs = ['#2a1b12', '#4a3020', '#c99a4a', '#111111', '#7a3b1a', '#d8c27a'];
+  for (let row = 0; row < 3; row++) {
+    const baseY = 14 + row * 38;
+    // Concrete riser lip under each row
+    crx.fillStyle = 'rgba(232,240,252,0.55)';
+    crx.fillRect(0, baseY + 33, 1024, 3);
+    crx.fillStyle = 'rgba(40,56,84,0.30)';
+    crx.fillRect(0, baseY + 36, 1024, 2);
+    for (let i = 4; i < 1020; i += 9) {
+      const hv = hash2(i, row, 131);
+      const shirtCol = shirts[Math.floor(hv * shirts.length * 7.3) % shirts.length];
+      const ty = baseY + 10 + (i % 5);
+      const hy = baseY + 6 + (i % 4);
+      const skin = skins[Math.floor(hash2(i, row, 133) * skins.length)];
+      // Raised arm (cheering)
+      if (hash2(i, row, 137) < 0.14) {
+        crx.strokeStyle = skin;
+        crx.lineWidth = 1.8;
+        crx.beginPath();
+        crx.moveTo(i + 6, ty + 3);
+        crx.lineTo(i + 8, ty - 7);
+        crx.stroke();
+      }
+      crx.fillStyle = shirtCol;
+      crx.beginPath();
+      crx.roundRect(i, ty, 7, 22, 2);
+      crx.fill();
+      crx.fillStyle = 'rgba(255,255,255,0.28)';
+      crx.fillRect(i + 1, ty + 1, 2, 18);
+      crx.fillStyle = skin;
+      crx.beginPath();
+      crx.arc(i + 3.5, hy, 3.2, 0, TAU);
+      crx.fill();
+      if (hash2(i, row, 139) < 0.2) {
+        // Team cap
+        crx.fillStyle = shirts[Math.floor(hash2(i, row, 141) * shirts.length)];
+        crx.beginPath();
+        crx.arc(i + 3.5, hy - 0.4, 3.4, Math.PI, TAU);
+        crx.fill();
+        crx.fillRect(i + 3.5, hy - 0.6, 4, 1.2);
+      } else {
+        crx.fillStyle = hairs[Math.floor(hash2(i, row, 143) * hairs.length)];
+        crx.beginPath();
+        crx.arc(i + 3.5, hy - 0.8, 3.3, Math.PI, TAU);
+        crx.fill();
+      }
+      // Occasional flag
+      if (hash2(i, row, 147) < 0.03) {
+        crx.fillStyle = '#e8eef8';
+        crx.fillRect(i - 2, ty - 16, 1, 18);
+        crx.fillStyle = shirts[Math.floor(hash2(i, row, 149) * shirts.length)];
+        crx.fillRect(i - 1, ty - 16, 8, 5);
+      }
+    }
+  }
+  const crowdAlbedo = configureTex(new THREE.CanvasTexture(crc), aniso, { srgb: true });
+
+  // ======================================================================
+  // 11. TRACKSIDE ADVERTISING BOARDS: vivid blue LED board with red caps
+  // ======================================================================
   const [sc, sx] = makeCanvas(1024, 128);
-  sx.fillStyle = '#0b121e';
+  const sGrad = sx.createLinearGradient(0, 0, 1024, 0);
+  sGrad.addColorStop(0, '#0c3aa8');
+  sGrad.addColorStop(0.5, '#2f76ff');
+  sGrad.addColorStop(1, '#0c3aa8');
+  sx.fillStyle = sGrad;
   sx.fillRect(0, 0, 1024, 128);
-  sx.fillStyle = '#dc0700';
+  for (let i = 0; i < 12; i++) {
+    sx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.07)' : 'rgba(255,255,255,0.03)';
+    sx.beginPath();
+    sx.moveTo(30 + i * 90, 128);
+    sx.lineTo(70 + i * 90, 128);
+    sx.lineTo(130 + i * 90, 0);
+    sx.lineTo(90 + i * 90, 0);
+    sx.closePath();
+    sx.fill();
+  }
+  sx.fillStyle = '#ff2a1a';
   sx.fillRect(0, 0, 28, 128);
   sx.fillRect(996, 0, 28, 128);
-  sx.fillStyle = 'rgba(255,255,255,0.22)';
+  sx.fillStyle = 'rgba(255,255,255,0.7)';
   sx.fillRect(28, 8, 968, 3);
   sx.fillRect(28, 117, 968, 3);
   sx.font = 'italic 900 58px sans-serif';
   sx.textAlign = 'center';
   sx.textBaseline = 'middle';
+  sx.shadowColor = 'rgba(0,12,48,0.6)';
+  sx.shadowBlur = 6;
+  sx.shadowOffsetY = 3;
   sx.fillStyle = '#ffffff';
   sx.fillText('WORLD CHAMPIONSHIP  ·  APEX GP', 512, 66);
-  const sponsorAlbedo = new THREE.CanvasTexture(sc);
-  sponsorAlbedo.colorSpace = THREE.SRGBColorSpace;
-  sponsorAlbedo.anisotropy = aniso;
+  sx.shadowColor = 'transparent';
+  sx.shadowBlur = 0;
+  sx.shadowOffsetY = 0;
+  const sponsorAlbedo = configureTex(new THREE.CanvasTexture(sc), aniso, { srgb: true });
 
-  // 12. Soft Radial Contact Shadow
-  const [shc, shx] = makeCanvas(128, 256);
-  const grad = shx.createRadialGradient(64, 128, 12, 64, 128, 64);
-  grad.addColorStop(0, 'rgba(0, 0, 0, 0.82)');
-  grad.addColorStop(0.52, 'rgba(0, 0, 0, 0.46)');
-  grad.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
-  shx.fillStyle = grad;
-  shx.fillRect(0, 0, 128, 256);
+  // ======================================================================
+  // 12. CONTACT SHADOW: smooth gaussian-like falloff
+  // ======================================================================
+  const [shc] = paintCanvas(128, 256, (_u, _v, x, y, o) => {
+    const d = Math.hypot(x + 0.5 - 64, y + 0.5 - 128) / 64;
+    const t = smooth01((d - 0.12) / 0.88);
+    const a = d >= 1 ? 0 : 0.82 * Math.pow(1 - t, 1.15);
+    o[0] = 0;
+    o[1] = 0;
+    o[2] = 0;
+    o[3] = a * 255;
+  });
   const contactShadow = new THREE.CanvasTexture(shc);
 
-  // 13. Soft Volumetric Billowing Smoke / Gravel Dust Puff Sprite
-  const [smc, smx] = makeCanvas(128, 128);
-  const puffOffsets = [
-    [64, 64, 46, 0.42],
-    [48, 56, 32, 0.34],
-    [78, 58, 30, 0.32],
-    [60, 76, 34, 0.30],
-    [72, 46, 26, 0.24],
-  ];
-  for (const [px0, py0, r, alpha] of puffOffsets) {
-    const g = smx.createRadialGradient(px0, py0, 2, px0, py0, r);
-    g.addColorStop(0, `rgba(255,255,255,${alpha})`);
-    g.addColorStop(0.55, `rgba(240,244,248,${alpha * 0.55})`);
-    g.addColorStop(1, 'rgba(255,255,255,0)');
-    smx.fillStyle = g;
-    smx.beginPath();
-    smx.arc(px0, py0, r, 0, Math.PI * 2);
-    smx.fill();
-  }
-  const smokeSprite = new THREE.CanvasTexture(smc);
-  smokeSprite.colorSpace = THREE.SRGBColorSpace;
+  // ======================================================================
+  // 13. SMOKE / DUST PUFF: fbm-billowed soft sprite with top-left light
+  // ======================================================================
+  const [smc] = paintCanvas(128, 128, (u, v, _x, _y, o) => {
+    const dx = (u - 0.5) * 2;
+    const dy = (v - 0.5) * 2;
+    const d = Math.hypot(dx, dy);
+    const n = fbm(u, v, 4, 4, 4, 1001);
+    const fall = clamp01(1 - d * 1.04);
+    const a = smooth01(fall) * (0.3 + 0.95 * n) * 0.62;
+    const lit = 0.84 + 0.16 * clamp01(0.5 - (dx + dy) * 0.5);
+    o[0] = 252 * lit;
+    o[1] = 253 * lit;
+    o[2] = 255 * lit;
+    o[3] = clamp01(a) * 255;
+  });
+  const smokeSprite = configureTex(new THREE.CanvasTexture(smc), 1, { srgb: true });
 
-  // 14. Soft Additive Stadium Floodlight Glow Halo Texture
-  const [hlc, hlx] = makeCanvas(128, 128);
-  const hGrad = hlx.createRadialGradient(64, 64, 2, 64, 64, 62);
-  hGrad.addColorStop(0, 'rgba(255, 252, 238, 1.0)');
-  hGrad.addColorStop(0.22, 'rgba(255, 240, 200, 0.58)');
-  hGrad.addColorStop(0.58, 'rgba(255, 224, 175, 0.14)');
-  hGrad.addColorStop(1, 'rgba(255, 220, 160, 0.0)');
-  hlx.fillStyle = hGrad;
-  hlx.fillRect(0, 0, 128, 128);
-  const lightHalo = new THREE.CanvasTexture(hlc);
-  lightHalo.colorSpace = THREE.SRGBColorSpace;
+  // ======================================================================
+  // 14. LIGHT HALO: hot core, warm bloom and soft six-point flare
+  // ======================================================================
+  const [hlc] = paintCanvas(128, 128, (u, v, _x, _y, o) => {
+    const dx = (u - 0.5) * 2;
+    const dy = (v - 0.5) * 2;
+    const r = Math.hypot(dx, dy);
+    const ang = Math.atan2(dy, dx);
+    const edge = Math.pow(clamp01(1 - r), 1.6);
+    const core = Math.exp(-((r / 0.09) ** 2));
+    const bloom = 0.62 * Math.exp(-r * 5.2);
+    const ray = 0.34 * Math.exp(-r * 3.6) * Math.pow(Math.abs(Math.cos(ang * 3)), 22);
+    const a = clamp01((core + bloom + ray) * edge * 1.15);
+    const heat = clamp01(core * 1.4 + bloom * 0.6);
+    o[0] = 255;
+    o[1] = lerp(226, 252, heat);
+    o[2] = lerp(172, 236, heat);
+    o[3] = a * 255;
+  });
+  const lightHalo = configureTex(new THREE.CanvasTexture(hlc), 1, { srgb: true });
 
   return {
     asphaltAlbedo,

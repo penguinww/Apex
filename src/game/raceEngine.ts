@@ -429,7 +429,7 @@ export class ApexRaceEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.94;
+    this.renderer.toneMappingExposure = 1.06;
     const targetDpr = this.computeTargetDpr();
     const initW = container.clientWidth || window.innerWidth;
     const initH = Math.max(1, container.clientHeight || window.innerHeight);
@@ -447,10 +447,10 @@ export class ApexRaceEngine {
     this.camera = new THREE.PerspectiveCamera(56, aspect, 0.12, 7600);
     this.scene.add(this.camera);
 
-    this.hemiLight = new THREE.HemisphereLight(0xd2e7ff, 0x3b542a, 0.62);
+    this.hemiLight = new THREE.HemisphereLight(0xd2e7ff, 0x3b542a, 0.84);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff1d0, 1.95);
+    this.sunLight = new THREE.DirectionalLight(0xfff1d0, 2.40);
     this.sunLight.position.set(180, 290, 140);
     this.sunLight.castShadow = gfxCfg.shadowsEnabled && !this.isSoftwareGl;
     const shadowRes = this.isSoftwareGl
@@ -472,7 +472,7 @@ export class ApexRaceEngine {
     this.scene.add(this.sunLight.target);
 
     // Sculpted 3-point automotive fill / rim light opposite the sun for crisp sidepod & wing definition
-    this.rimLight = new THREE.DirectionalLight(0xaad2ff, 0.42);
+    this.rimLight = new THREE.DirectionalLight(0xaad2ff, 0.50);
     this.rimLight.position.set(-160, 120, -140);
     this.scene.add(this.rimLight);
     this.scene.add(this.rimLight.target);
@@ -941,12 +941,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0x6688c4);
       this.hemiLight.groundColor.setHex(0x131b29);
-      this.hemiLight.intensity = 0.72;
+      this.hemiLight.intensity = 0.90;
       this.sunLight.color.setHex(0xd4e4ff);
-      this.sunLight.intensity = 1.15;
+      this.sunLight.intensity = 1.35;
       this.rimLight.color.setHex(0x46a4f0);
-      this.rimLight.intensity = 0.55;
-      this.scene.environmentIntensity = 0.74;
+      this.rimLight.intensity = 0.62;
+      this.scene.environmentIntensity = 0.92;
       this.scenery.setFloodlights(3.2);
     } else if (preset === 'golden') {
       const fogColor = 0xe4a26c;
@@ -954,12 +954,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xf6cca2);
       this.hemiLight.groundColor.setHex(0x333620);
-      this.hemiLight.intensity = 0.56;
+      this.hemiLight.intensity = 0.80;
       this.sunLight.color.setHex(0xffb45a);
-      this.sunLight.intensity = 2.15;
+      this.sunLight.intensity = 2.55;
       this.rimLight.color.setHex(0x7e99e0);
-      this.rimLight.intensity = 0.48;
-      this.scene.environmentIntensity = 0.70;
+      this.rimLight.intensity = 0.55;
+      this.scene.environmentIntensity = 0.88;
       this.scenery.setFloodlights(2.0);
     } else if (preset === 'desert') {
       const fogColor = 0xe5cfa8;
@@ -967,12 +967,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xfaecd2);
       this.hemiLight.groundColor.setHex(0x846743);
-      this.hemiLight.intensity = 0.64;
+      this.hemiLight.intensity = 0.86;
       this.sunLight.color.setHex(0xfff1d0);
-      this.sunLight.intensity = 2.05;
+      this.sunLight.intensity = 2.50;
       this.rimLight.color.setHex(0x9ec4e8);
-      this.rimLight.intensity = 0.38;
-      this.scene.environmentIntensity = 0.66;
+      this.rimLight.intensity = 0.46;
+      this.scene.environmentIntensity = 0.86;
       this.scenery.setFloodlights(0.3);
     } else if (preset === 'coastal') {
       const fogColor = 0xc2e2f6;
@@ -980,12 +980,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xcce8fa);
       this.hemiLight.groundColor.setHex(0x33584f);
-      this.hemiLight.intensity = 0.66;
+      this.hemiLight.intensity = 0.88;
       this.sunLight.color.setHex(0xfff2d6);
-      this.sunLight.intensity = 2.00;
+      this.sunLight.intensity = 2.45;
       this.rimLight.color.setHex(0x7abef0);
-      this.rimLight.intensity = 0.44;
-      this.scene.environmentIntensity = 0.70;
+      this.rimLight.intensity = 0.52;
+      this.scene.environmentIntensity = 0.88;
       this.scenery.setFloodlights(0.35);
     } else {
       const fogColor = 0xbad4ea;
@@ -993,12 +993,12 @@ export class ApexRaceEngine {
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xc4dff8);
       this.hemiLight.groundColor.setHex(0x395426);
-      this.hemiLight.intensity = 0.62;
+      this.hemiLight.intensity = 0.84;
       this.sunLight.color.setHex(0xffeecc);
-      this.sunLight.intensity = 1.95;
+      this.sunLight.intensity = 2.40;
       this.rimLight.color.setHex(0x88b4e8);
-      this.rimLight.intensity = 0.42;
-      this.scene.environmentIntensity = 0.68;
+      this.rimLight.intensity = 0.50;
+      this.scene.environmentIntensity = 0.88;
       this.scenery.setFloodlights(0.5);
     }
 
@@ -1048,7 +1048,7 @@ export class ApexRaceEngine {
       this.lighting === 'night' || this.lighting === 'golden'
         ? Math.min(this.dynamicFloodLights.length, gfxCfg.dynamicFloodlightCount)
         : 0;
-    const baseFloodIntensity = this.lighting === 'night' ? 58 : 26;
+    const baseFloodIntensity = this.lighting === 'night' ? 74 : 34;
     const towers = this.scenery.floodlightPositions;
 
     // Skip redundant tower searches until the car moves >3.5m or lighting/quality changes

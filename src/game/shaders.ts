@@ -4,11 +4,15 @@ import type { LightingPreset } from './tracksCatalog';
 export type { LightingPreset };
 
 /**
- * Custom GLSL atmospheric sky dome supporting all track location biomes:
- * temperate daylight, coastal sea breeze, arid desert sun, golden dusk twilight,
- * and starry illuminated night sky (Singapore, Las Vegas, Qatar, Abu Dhabi, Jeddah).
- * Features Rayleigh/Mie horizon scattering, backlit domain-warped volumetric clouds,
- * high-altitude cirrus wisps, dual-tier twinkling stars, and night skyline glow.
+ * Remastered GLSL atmospheric sky dome (bright, saturated "Forza Horizon" daylight).
+ * Supports every biome preset: afternoon, coastal, desert, golden hour and night.
+ *
+ * - Preetham/Rayleigh-inspired gradient: rich cerulean zenith, luminous whitened horizon,
+ *   deeper blue anti-solar side and a Mie forward-scattering glow around the sun.
+ * - Soft cumulus with sun-offset self shadowing, powder-lit bellies and bright sun rim,
+ *   plus desktop-only high cirrus. FBM octave count: 3 on mobile / 5 on desktop.
+ * - Modest HDR sun disc (~2.5) with a wide bloom-friendly corona.
+ * - Night: moon with soft glow, twinkling two-tier stars, milky way and city skyline haze.
  */
 export function createSkyDome(isMobile = false): {
   mesh: THREE.Mesh;
@@ -20,17 +24,17 @@ export function createSkyDome(isMobile = false): {
   const uniforms = {
     uTime: { value: 0 },
     uSunDir: { value: new THREE.Vector3(0.55, 0.44, 0.38).normalize() },
-    uZenithColor: { value: new THREE.Color(0x164a94) },
-    uMidSkyColor: { value: new THREE.Color(0x4f93d4) },
-    uHorizonColor: { value: new THREE.Color(0xd2e7f8) },
-    uSunColor: { value: new THREE.Color(0xfff2cc) },
-    uCloudTint: { value: new THREE.Color(0xf4f8ff) },
-    uCloudShadow: { value: new THREE.Color(0x708aa8) },
+    uZenithColor: { value: new THREE.Color(0x3084e0) },
+    uMidSkyColor: { value: new THREE.Color(0x6cbcf4) },
+    uHorizonColor: { value: new THREE.Color(0xcfeaff) },
+    uSunColor: { value: new THREE.Color(0xfff1cf) },
+    uCloudTint: { value: new THREE.Color(0xffffff) },
+    uCloudShadow: { value: new THREE.Color(0x9db8d8) },
     uNightFactor: { value: 0.0 },
     uGoldenFactor: { value: 0.0 },
   };
 
-  // Mobile GPUs use fast 3-octave FBM (>50% less sky fragment cost with virtually identical visual richness)
+  // Mobile GPUs use fast 3-octave FBM; desktop gets 5 octaves + domain warp + cirrus.
   const cloudOctaves = isMobile ? 3 : 5;
 
   const material = new THREE.ShaderMaterial({
@@ -81,7 +85,7 @@ export function createSkyDome(isMobile = false): {
         mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
         for (int i = 0; i < ${cloudOctaves}; i++) {
           v += amp * noise2D(p);
-          p = rot * p * 2.03 + vec2(1.7, 9.2);
+          p = rot * p * 2.02 + vec2(1.7, 9.2);
           amp *= 0.5;
         }
         return v;
@@ -91,86 +95,115 @@ export function createSkyDome(isMobile = false): {
         vec3 dir = normalize(vWorldDir);
         float h = clamp(dir.y, 0.0, 1.0);
         vec3 sunD = normalize(uSunDir);
-
-        // Multi-band Rayleigh atmospheric sky gradient (Forza Horizon 5 cerulean -> luminous horizon)
-        vec3 sky = mix(uHorizonColor, uMidSkyColor, smoothstep(0.0, 0.22, h));
-        sky = mix(sky, uZenithColor, smoothstep(0.16, 0.84, h));
-
-        // Atmospheric horizon aerial mist & warm Mie forward-scattering halo
         float sunDot = max(dot(dir, sunD), 0.0);
-        float horizonBand = exp(-h * 10.5);
-        float dayWeight = mix(1.0, 0.22, uNightFactor);
-        sky += uSunColor * horizonBand * (0.18 + pow(sunDot, 2.8) * 0.44) * dayWeight;
+        float dayWeight = 1.0 - uNightFactor;
 
-        // Golden-hour fiery twilight horizon glow
+        // ---- Rayleigh-style gradient: luminous horizon -> cerulean mid -> rich zenith ----
+        float hz = pow(h, 0.52);
+        vec3 sky = mix(uHorizonColor, uMidSkyColor, smoothstep(0.0, 0.30, hz));
+        sky = mix(sky, uZenithColor, smoothstep(0.22, 0.95, hz));
+
+        // Anti-solar side is a touch deeper/bluer, sun side whitens toward the horizon (Preetham feel)
+        float sunSide = dot(normalize(vec2(dir.x, dir.z) + 1e-4), normalize(vec2(sunD.x, sunD.z) + 1e-4)) * 0.5 + 0.5;
+        sky = mix(sky * vec3(0.93, 0.97, 1.06), sky, sunSide);
+
+        // Horizon aerial haze + warm Mie forward-scattering glow
+        float horizonBand = exp(-h * 7.5);
+        sky = mix(sky, uHorizonColor * 1.04, horizonBand * 0.34 * dayWeight);
+        sky += uSunColor * horizonBand * (0.04 + pow(sunDot, 3.0) * 0.30) * dayWeight;
+
+        // Golden hour: fiery band hugging the horizon below the sun, lilac belt opposite
         if (uGoldenFactor > 0.01) {
-          float antiSun = pow(sunDot, 2.0);
-          sky += vec3(0.58, 0.20, 0.05) * horizonBand * antiSun * uGoldenFactor;
+          float sunAz = pow(sunDot, 1.6);
+          sky += vec3(0.95, 0.38, 0.10) * exp(-h * 9.0) * sunAz * 0.55 * uGoldenFactor;
+          sky += vec3(0.30, 0.10, 0.20) * exp(-h * 5.0) * (1.0 - sunSide) * 0.35 * uGoldenFactor;
+          sky = mix(sky, sky * vec3(1.06, 0.98, 0.9), smoothstep(0.2, 0.9, h) * sunAz * uGoldenFactor);
         }
 
-        // Sun glow, Mie scattering corona & intense HDR solar disc (subtle moon in night mode)
-        float halo = pow(sunDot, 7.0) * 0.38 * dayWeight;
-        float corona = pow(sunDot, 95.0) * 0.92 * dayWeight;
-        float disc = smoothstep(0.9989, 0.99965, sunDot) * mix(3.2, 1.05, uNightFactor);
-        sky += uSunColor * (halo + corona + disc);
+        // ---- Sun: modest HDR disc (~2.5) + wide bloom-friendly corona ----
+        float halo = pow(sunDot, 8.0) * 0.26 + pow(sunDot, 2.0) * 0.05;
+        float corona = pow(sunDot, 90.0) * 0.55 + pow(sunDot, 700.0) * 0.55;
+        float disc = smoothstep(0.99935, 0.99975, sunDot) * 2.5;
+        sky += uSunColor * (halo + corona + disc) * dayWeight;
 
-        // Night sky: dual-tier twinkling starfield, Milky Way dust band & distant stadium skyline haze
-        if (uNightFactor > 0.05) {
-          float cityGlow = exp(-max(dir.y, 0.0) * 8.5);
+        // ---- Night: skyline haze, moon, milky way, twinkling stars ----
+        if (uNightFactor > 0.02) {
+          float cityGlow = exp(-h * 6.0);
           float skylinePulse = 0.75 + 0.25 * sin(atan(dir.z, dir.x) * 6.0);
-          sky += mix(vec3(0.08, 0.18, 0.34), vec3(0.28, 0.18, 0.10), skylinePulse) * cityGlow * uNightFactor * 0.78;
+          sky += mix(vec3(0.07, 0.16, 0.32), vec3(0.32, 0.20, 0.10), skylinePulse) * cityGlow * uNightFactor * 0.85;
 
-          if (dir.y > 0.04) {
+          // Moon with soft halo and subtle maria
+          float moonDot = sunDot;
+          float moonDisc = smoothstep(0.9993, 0.99965, moonDot);
+          vec2 mUv = (dir.xz - sunD.xz) * 90.0;
+          float maria = 0.82 + 0.18 * noise2D(mUv * 1.7);
+          sky += vec3(0.88, 0.94, 1.0) * moonDisc * maria * 1.6 * uNightFactor;
+          sky += vec3(0.38, 0.52, 0.80) * (pow(moonDot, 40.0) * 0.22 + pow(moonDot, 6.0) * 0.07) * uNightFactor;
+
+          if (dir.y > 0.03) {
             float mwPlane = exp(-pow(dot(dir, normalize(vec3(0.42, 0.25, -0.87))), 2.0) * 14.0);
             float mwNoise = fbmCloud(dir.xz * 3.2 + vec2(2.1, -1.4));
-            sky += vec3(0.06, 0.09, 0.16) * mwPlane * smoothstep(0.32, 0.72, mwNoise) * smoothstep(0.06, 0.4, dir.y) * uNightFactor;
+            sky += vec3(0.08, 0.12, 0.22) * mwPlane * smoothstep(0.30, 0.72, mwNoise) * smoothstep(0.06, 0.4, dir.y) * uNightFactor;
 
             vec2 starGrid = dir.xz / (dir.y + 0.34) * 150.0;
             vec2 id = floor(starGrid);
             vec2 gv = fract(starGrid) - 0.5;
             float rnd = hash21(id);
-            if (rnd > 0.958) {
+            if (rnd > 0.955) {
               float d = length(gv);
               float twinkle = 0.62 + 0.38 * sin(uTime * (1.8 + rnd * 3.0) + rnd * 52.0);
               float star = smoothstep(0.26, 0.015, d) * twinkle * smoothstep(0.04, 0.28, dir.y);
               vec3 starTint = mix(vec3(0.76, 0.88, 1.0), vec3(1.0, 0.92, 0.76), fract(rnd * 37.3));
-              sky += starTint * star * uNightFactor * 1.3;
+              sky += starTint * star * uNightFactor * 1.4;
             }
-
+            ${
+              isMobile
+                ? ''
+                : `
             vec2 fineGrid = dir.xz / (dir.y + 0.34) * 290.0;
             vec2 fid = floor(fineGrid);
             vec2 fgv = fract(fineGrid) - 0.5;
             float frnd = hash21(fid + 71.4);
-            if (frnd > 0.968) {
-              float fd = length(fgv);
-              float fstar = smoothstep(0.22, 0.02, fd) * smoothstep(0.08, 0.35, dir.y);
-              sky += vec3(0.75, 0.84, 0.98) * fstar * uNightFactor * 0.48;
+            if (frnd > 0.966) {
+              float fstar = smoothstep(0.22, 0.02, length(fgv)) * smoothstep(0.08, 0.35, dir.y);
+              sky += vec3(0.75, 0.84, 0.98) * fstar * uNightFactor * 0.5;
+            }`
             }
           }
         }
 
-        // Multi-layered volumetric-feel drifting clouds + backlit silver lining + cirrus wisps
-        if (dir.y > 0.015) {
-          vec2 cloudUv = dir.xz / (dir.y + 0.20) * 1.24 + vec2(uTime * 0.007, uTime * 0.0025);
-          float warp = fbmCloud(cloudUv * 0.75 + vec2(4.2, -2.7));
-          vec2 warpedUv = cloudUv + vec2(warp * 0.36, -warp * 0.22);
+        // ---- Cumulus: soft, bright, sun-offset self shadowing with powder belly + silver rim ----
+        if (dir.y > 0.012) {
+          vec2 cloudUv = dir.xz / (dir.y + 0.20) * 1.20 + vec2(uTime * 0.007, uTime * 0.0025);
+          ${
+            isMobile
+              ? 'vec2 warpedUv = cloudUv;'
+              : `
+          float warp = fbmCloud(cloudUv * 0.70 + vec2(4.2, -2.7));
+          vec2 warpedUv = cloudUv + vec2(warp * 0.38, -warp * 0.22);`
+          }
           float c = fbmCloud(warpedUv);
+          float cSun = fbmCloud(warpedUv + sunD.xz * 0.16);
 
-          // Offset sample toward the sun for volumetric self-shadowing & bright silver rim
-          vec2 sunOff = sunD.xz * 0.14;
-          float cSun = fbmCloud(warpedUv + sunOff);
-          float litDepth = clamp((c - cSun) * 2.6 + 0.54, 0.0, 1.0);
+          float horizonFade = smoothstep(0.012, 0.20, dir.y);
+          float cover = smoothstep(0.47, 0.74, c) * horizonFade;
+          float thick = smoothstep(0.47, 0.90, c);
 
-          float horizonFade = smoothstep(0.015, 0.20, dir.y);
-          float cloudMask = smoothstep(0.46, 0.78, c) * horizonFade;
+          // Light penetration: thinner toward sun => lit; thick cores keep soft blue-grey bellies
+          float lit = clamp(0.62 + (c - cSun) * 3.2, 0.0, 1.0);
+          lit = mix(lit, 1.0, 0.25 * (1.0 - thick));
+          vec3 cloudCol = mix(uCloudShadow, uCloudTint, lit);
+          // Powder / ambient fill: keep undersides luminous, never muddy
+          cloudCol = mix(cloudCol, uCloudTint * 0.94 + uHorizonColor * 0.06, 0.20);
+          // Bright sun-facing rim (thin cloud edges glow with forward scattering)
+          float edge = (1.0 - smoothstep(0.50, 0.80, c)) * smoothstep(0.46, 0.55, c);
+          cloudCol += uSunColor * (pow(sunDot, 4.0) * 0.30 + pow(sunDot, 14.0) * 0.30) * (0.35 + edge * 0.9) * dayWeight;
+          // Haze toward horizon so distant clouds melt into the sky
+          cloudCol = mix(cloudCol, uHorizonColor, (1.0 - smoothstep(0.02, 0.32, dir.y)) * 0.55);
+          // Golden hour: clouds catch the warm light
+          cloudCol = mix(cloudCol, cloudCol * vec3(1.12, 0.92, 0.74) + uSunColor * 0.12 * pow(sunDot, 2.0), uGoldenFactor * 0.6);
 
-          vec3 baseCloud = mix(uCloudShadow, uCloudTint, litDepth);
-          float silverLining = pow(sunDot, 5.0) * smoothstep(0.42, 0.62, c) * (1.0 - smoothstep(0.65, 0.86, c));
-          vec3 cloudCol = mix(baseCloud, uSunColor * 1.24, pow(sunDot, 3.8) * 0.46 * dayWeight);
-          cloudCol += uSunColor * silverLining * 0.85 * dayWeight;
-
-          sky = mix(sky, cloudCol, cloudMask * mix(0.72, 0.28, uNightFactor));
-
+          sky = mix(sky, cloudCol, cover * mix(0.88, 0.30, uNightFactor));
           ${
             isMobile
               ? ''
@@ -178,13 +211,15 @@ export function createSkyDome(isMobile = false): {
           // High-altitude sunlit cirrus wisps (desktop tier)
           vec2 cirrusUv = dir.xz / (dir.y + 0.35) * vec2(2.6, 0.85) + vec2(uTime * 0.011, -uTime * 0.003);
           float cirrus = fbmCloud(cirrusUv);
-          float cirrusMask = smoothstep(0.62, 0.84, cirrus) * smoothstep(0.06, 0.34, dir.y);
-          sky = mix(sky, mix(uCloudTint, uSunColor, 0.35 * dayWeight), cirrusMask * mix(0.24, 0.06, uNightFactor));
-          `
+          float cirrusMask = smoothstep(0.58, 0.82, cirrus) * smoothstep(0.06, 0.34, dir.y);
+          sky = mix(sky, mix(uCloudTint, uSunColor, 0.30 * dayWeight), cirrusMask * mix(0.28, 0.06, uNightFactor));`
           }
         }
 
-        gl_FragColor = vec4(sky, 1.0);
+        // Cheap screen-space dither removes gradient banding in the big smooth sky
+        sky += (hash21(gl_FragCoord.xy + fract(uTime)) - 0.5) / 255.0;
+
+        gl_FragColor = vec4(max(sky, vec3(0.0)), 1.0);
       }
     `,
   });
@@ -204,53 +239,53 @@ export function createSkyDome(isMobile = false): {
     setLightingPreset: (preset: LightingPreset) => {
       if (preset === 'night') {
         uniforms.uSunDir.value.set(-0.45, 0.58, -0.45).normalize();
-        uniforms.uZenithColor.value.setHex(0x030612);
-        uniforms.uMidSkyColor.value.setHex(0x0b162e);
-        uniforms.uHorizonColor.value.setHex(0x1c2e4e);
-        uniforms.uSunColor.value.setHex(0xc8dffa);
-        uniforms.uCloudTint.value.setHex(0x233452);
-        uniforms.uCloudShadow.value.setHex(0x0b1222);
+        uniforms.uZenithColor.value.setHex(0x0b1838);
+        uniforms.uMidSkyColor.value.setHex(0x1b3770);
+        uniforms.uHorizonColor.value.setHex(0x3b629c);
+        uniforms.uSunColor.value.setHex(0xd4e6ff);
+        uniforms.uCloudTint.value.setHex(0x3a5384);
+        uniforms.uCloudShadow.value.setHex(0x16264a);
         uniforms.uNightFactor.value = 1.0;
         uniforms.uGoldenFactor.value = 0.0;
       } else if (preset === 'golden') {
         uniforms.uSunDir.value.set(0.75, 0.19, -0.58).normalize();
-        uniforms.uZenithColor.value.setHex(0x143162);
-        uniforms.uMidSkyColor.value.setHex(0x82729c);
-        uniforms.uHorizonColor.value.setHex(0xf8a768);
-        uniforms.uSunColor.value.setHex(0xffc360);
-        uniforms.uCloudTint.value.setHex(0xffdbb5);
-        uniforms.uCloudShadow.value.setHex(0x635476);
+        uniforms.uZenithColor.value.setHex(0x2a5cb4);
+        uniforms.uMidSkyColor.value.setHex(0x9a86c4);
+        uniforms.uHorizonColor.value.setHex(0xffb878);
+        uniforms.uSunColor.value.setHex(0xffc868);
+        uniforms.uCloudTint.value.setHex(0xffe6c8);
+        uniforms.uCloudShadow.value.setHex(0x9a80a8);
         uniforms.uNightFactor.value = 0.0;
         uniforms.uGoldenFactor.value = 1.0;
       } else if (preset === 'desert') {
         uniforms.uSunDir.value.set(0.45, 0.68, 0.38).normalize();
-        uniforms.uZenithColor.value.setHex(0x2060ab);
-        uniforms.uMidSkyColor.value.setHex(0x8db2d0);
-        uniforms.uHorizonColor.value.setHex(0xf2dec0);
-        uniforms.uSunColor.value.setHex(0xfff5d4);
-        uniforms.uCloudTint.value.setHex(0xfaf2e4);
-        uniforms.uCloudShadow.value.setHex(0xb0a18c);
+        uniforms.uZenithColor.value.setHex(0x3688dc);
+        uniforms.uMidSkyColor.value.setHex(0x82bce8);
+        uniforms.uHorizonColor.value.setHex(0xf8e8cc);
+        uniforms.uSunColor.value.setHex(0xfff4d2);
+        uniforms.uCloudTint.value.setHex(0xfffaf0);
+        uniforms.uCloudShadow.value.setHex(0xc8b8a2);
         uniforms.uNightFactor.value = 0.0;
         uniforms.uGoldenFactor.value = 0.0;
       } else if (preset === 'coastal') {
         uniforms.uSunDir.value.set(0.48, 0.58, 0.44).normalize();
-        uniforms.uZenithColor.value.setHex(0x0c54ac);
-        uniforms.uMidSkyColor.value.setHex(0x49a2e4);
-        uniforms.uHorizonColor.value.setHex(0xd4f0ff);
-        uniforms.uSunColor.value.setHex(0xfff6d8);
-        uniforms.uCloudTint.value.setHex(0xf7fcff);
-        uniforms.uCloudShadow.value.setHex(0x749cc0);
+        uniforms.uZenithColor.value.setHex(0x2088ee);
+        uniforms.uMidSkyColor.value.setHex(0x5ccaf8);
+        uniforms.uHorizonColor.value.setHex(0xdaf5ff);
+        uniforms.uSunColor.value.setHex(0xfff4d6);
+        uniforms.uCloudTint.value.setHex(0xffffff);
+        uniforms.uCloudShadow.value.setHex(0x92c2e6);
         uniforms.uNightFactor.value = 0.0;
         uniforms.uGoldenFactor.value = 0.0;
       } else {
-        // 'afternoon' (Forza Horizon 5 sunlit azure sky)
+        // 'afternoon' — clean, saturated sunlit azure sky
         uniforms.uSunDir.value.set(0.55, 0.44, 0.38).normalize();
-        uniforms.uZenithColor.value.setHex(0x164a94);
-        uniforms.uMidSkyColor.value.setHex(0x4f93d4);
-        uniforms.uHorizonColor.value.setHex(0xd2e7f8);
-        uniforms.uSunColor.value.setHex(0xfff2cc);
-        uniforms.uCloudTint.value.setHex(0xf4f8ff);
-        uniforms.uCloudShadow.value.setHex(0x708aa8);
+        uniforms.uZenithColor.value.setHex(0x3084e0);
+        uniforms.uMidSkyColor.value.setHex(0x6cbcf4);
+        uniforms.uHorizonColor.value.setHex(0xcfeaff);
+        uniforms.uSunColor.value.setHex(0xfff1cf);
+        uniforms.uCloudTint.value.setHex(0xffffff);
+        uniforms.uCloudShadow.value.setHex(0x9db8d8);
         uniforms.uNightFactor.value = 0.0;
         uniforms.uGoldenFactor.value = 0.0;
       }
@@ -263,12 +298,12 @@ export function createSkyDome(isMobile = false): {
 }
 
 /**
- * Extends PBR asphalt MeshStandardMaterial via onBeforeCompile to deliver signature
- * Monoposto / Forza Horizon 5 tarmac realism at near-zero mobile GPU cost:
- * - Twin rubbered-in racing groove darkening & longitudinal bitumen seam variation
- * - Grazing-angle Fresnel satin reflection boost (looking down the straight reflects sky/sun/floodlights!)
- * - Micro-aggregate granite sun sparkle + dynamic roughness contrast against dusty marble margins
- * - Grounded edge ambient occlusion along white FIA track limits
+ * Extends PBR asphalt MeshStandardMaterial via onBeforeCompile for a clean, lighter
+ * charcoal tarmac that never crushes the base albedo:
+ * - Gentle racing-line polish (slightly smoother, barely darker) + longitudinal seam variation
+ * - Grazing-angle Fresnel sheen that reflects the sky/ambient light (scales with scene lighting)
+ * - Sparse aggregate sparkle, wet-look tolerant roughness range
+ * - Soft edge AO along track limits plus a touch of lifted dusty margins
  */
 export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
   mat.onBeforeCompile = (shader) => {
@@ -276,28 +311,30 @@ export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
       '#include <color_fragment>',
       /* glsl */ `
       #include <color_fragment>
-      float apexGrooveFactor = 0.0;
+      float apexLine = 0.0;
       float apexEdgeDust = 0.0;
-      float apexGraniteGlint = 0.0;
+      float apexGlint = 0.0;
       #ifdef USE_MAP
         float trackLat = abs(vMapUv.x - 0.5) * 2.0;
-        // Twin rubbered-in racing grooves + center dark bitumen tone
-        float grooveL = exp(-pow((trackLat - 0.25) * 3.1, 2.0));
-        float grooveC = exp(-pow(trackLat * 2.0, 2.0)) * 0.56;
-        apexGrooveFactor = max(grooveL, grooveC);
-        diffuseColor.rgb *= mix(1.0, 0.65, apexGrooveFactor * 0.84);
-        // Subtle longitudinal bitumen seam, braking rubber & asphalt micro-grain
+        // Twin racing lines + centre rubbered strip (very mild tonal change)
+        float lineL = exp(-pow((trackLat - 0.26) * 3.4, 2.0));
+        float lineC = exp(-pow(trackLat * 2.2, 2.0)) * 0.5;
+        apexLine = max(lineL, lineC);
+        // Lift overall tone slightly so the tarmac reads as mid-dark charcoal, not black
+        diffuseColor.rgb = diffuseColor.rgb * 1.10 + vec3(0.006);
+        diffuseColor.rgb *= mix(1.0, 0.95, apexLine * 0.6);
+        // Longitudinal bitumen seam / micro-grain variation
         float longWave = sin(vMapUv.y * 0.55) * 0.5 + 0.5;
         float fineStreak = sin(vMapUv.x * 46.0 + sin(vMapUv.y * 0.28) * 1.4) * 0.5 + 0.5;
-        diffuseColor.rgb *= mix(0.92, 1.05, longWave * 0.42 + fineStreak * 0.16);
-        // High-frequency crushed granite mineral glint seed for grazing sunlight sparkle
-        apexGraniteGlint = fract(sin(dot(floor(vMapUv * vec2(180.0, 240.0)), vec2(12.9898, 78.233))) * 43758.5453);
-        apexGraniteGlint = step(0.86, apexGraniteGlint);
-        // Tyre marbles & weathered dust near outer white lines + crisp track-edge AO grounding
-        apexEdgeDust = smoothstep(0.72, 0.94, trackLat);
-        float edgeAo = smoothstep(0.92, 0.995, trackLat);
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.14 + vec3(0.028), apexEdgeDust * 0.38);
-        diffuseColor.rgb *= mix(1.0, 0.86, edgeAo * 0.6);
+        diffuseColor.rgb *= mix(0.97, 1.04, longWave * 0.45 + fineStreak * 0.15);
+        // Crushed-aggregate glint seed
+        apexGlint = fract(sin(dot(floor(vMapUv * vec2(180.0, 240.0)), vec2(12.9898, 78.233))) * 43758.5453);
+        apexGlint = step(0.90, apexGlint);
+        // Dusty lighter margins + very soft edge AO
+        apexEdgeDust = smoothstep(0.70, 0.94, trackLat);
+        float edgeAo = smoothstep(0.93, 0.998, trackLat);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.10 + vec3(0.012), apexEdgeDust * 0.35);
+        diffuseColor.rgb *= mix(1.0, 0.92, edgeAo * 0.5);
       #endif
       `
     );
@@ -306,8 +343,8 @@ export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
       '#include <roughnessmap_fragment>',
       /* glsl */ `
       #include <roughnessmap_fragment>
-      // Polished rubber racing groove catches crisp specular sheen while outer marble lanes stay matte
-      roughnessFactor = clamp(roughnessFactor - apexGrooveFactor * 0.28 + apexEdgeDust * 0.15, 0.22, 0.98);
+      // Polished racing line is smoother; dusty margins stay matte. Wide clamp tolerates wet looks.
+      roughnessFactor = clamp(roughnessFactor - apexLine * 0.18 + apexEdgeDust * 0.10, 0.12, 0.98);
       `
     );
 
@@ -315,25 +352,36 @@ export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
       '#include <normal_fragment_begin>',
       /* glsl */ `
       #include <normal_fragment_begin>
-      // Monoposto / FH5 grazing-angle Fresnel tarmac sheen (reflects bright horizon sky, sun & floodlights)
       float apexNdotV = clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0);
-      float apexGrazing = pow(1.0 - apexNdotV, 2.6);
+      float apexGrazing = pow(1.0 - apexNdotV, 3.0);
       roughnessFactor = clamp(
-        roughnessFactor - apexGrazing * (0.19 + apexGrooveFactor * 0.25) - apexGraniteGlint * apexGrazing * 0.18,
-        0.15,
+        roughnessFactor - apexGrazing * (0.14 + apexLine * 0.16) - apexGlint * apexGrazing * 0.12,
+        0.10,
         0.98
       );
       `
     );
+
+    // Fresnel sky sheen scaled by actual ambient/hemisphere irradiance so it fades correctly at night
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <lights_fragment_end>',
+      /* glsl */ `
+      #include <lights_fragment_end>
+      #if defined( RE_IndirectDiffuse )
+        vec3 apexSheenTint = mix(vec3(0.62, 0.78, 1.0), vec3(1.0, 0.94, 0.84), 0.25);
+        reflectedLight.indirectSpecular += irradiance * apexSheenTint * apexGrazing * (0.16 + apexLine * 0.10 + apexGlint * 0.10);
+      #endif
+      `
+    );
   };
-  mat.customProgramCacheKey = () => 'apex_asphalt_fh5_monoposto_v4';
+  mat.customProgramCacheKey = () => 'apex_asphalt_remaster_v5';
 }
 
 /**
- * Animated GLSL waterfront/harbor ocean shader for coastal circuits
- * (Monaco, Miami, Melbourne, Baku, Singapore, Jeddah, Montreal, Yas Marina, Zandvoort).
- * Renders dual-scrolling capillary ripples, Fresnel sky reflection, animated solar/lunar
- * glitter path, and subtle night harbor skyline reflections.
+ * Remastered animated harbor ocean shader for coastal circuits.
+ * Analytic multi-wave normals (single evaluation), turquoise-to-deep gradient,
+ * Schlick Fresnel sky reflection, sparkling sun glitter, soft crest foam, subsurface glow
+ * and a moonlit night variant with shimmering waterfront lights.
  */
 export function createHarborWaterMaterial(isNight: boolean): {
   material: THREE.ShaderMaterial;
@@ -342,11 +390,11 @@ export function createHarborWaterMaterial(isNight: boolean): {
   const uniforms = {
     uTime: { value: 0 },
     uSunDir: { value: new THREE.Vector3(0.48, 0.62, 0.42).normalize() },
-    uDeepColor: { value: new THREE.Color(isNight ? 0x040d1a : 0x0a3959) },
-    uShallowColor: { value: new THREE.Color(isNight ? 0x0b223d : 0x16688f) },
-    uSkyReflect: { value: new THREE.Color(isNight ? 0x192a48 : 0xaad4f0) },
-    uSunColor: { value: new THREE.Color(isNight ? 0x9ec5f8 : 0xfff3d4) },
-    uFogColor: { value: new THREE.Color(isNight ? 0x111a2c : 0xcbe6f6) },
+    uDeepColor: { value: new THREE.Color(isNight ? 0x07162c : 0x0a73b8) },
+    uShallowColor: { value: new THREE.Color(isNight ? 0x123a63 : 0x22cbd0) },
+    uSkyReflect: { value: new THREE.Color(isNight ? 0x2a4476 : 0xc4e8ff) },
+    uSunColor: { value: new THREE.Color(isNight ? 0xb8d4ff : 0xfff3d6) },
+    uFogColor: { value: new THREE.Color(isNight ? 0x1a2a46 : 0xd2edff) },
     uFogNear: { value: 560.0 },
     uFogFar: { value: 3550.0 },
     uNightFactor: { value: isNight ? 1.0 : 0.0 },
@@ -375,47 +423,80 @@ export function createHarborWaterMaterial(isNight: boolean): {
       uniform float uNightFactor;
       varying vec3 vWorldPos;
 
-      float waveHeight(vec2 p, float t) {
-        float w = 0.0;
-        w += sin(p.x * 0.11 + p.y * 0.07 + t * 1.15) * 0.42;
-        w += sin(p.x * -0.08 + p.y * 0.14 + t * 1.48) * 0.30;
-        w += sin(p.x * 0.24 - p.y * 0.19 + t * 2.10) * 0.16;
-        w += cos(p.x * 0.43 + p.y * 0.37 - t * 2.65) * 0.08;
-        return w;
+      float hash12(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+
+      // Sum of directional waves: returns (height, dh/dx, dh/dz) analytically
+      void addWave(inout vec3 w, vec2 p, vec2 k, float amp, float speed, float t) {
+        float ph = dot(p, k) + t * speed;
+        w.x += sin(ph) * amp;
+        float d = cos(ph) * amp;
+        w.y += d * k.x;
+        w.z += d * k.y;
       }
 
       void main() {
         vec2 p = vWorldPos.xz;
-        float eps = 0.45;
-        float h0 = waveHeight(p, uTime);
-        float hx = waveHeight(p + vec2(eps, 0.0), uTime);
-        float hz = waveHeight(p + vec2(0.0, eps), uTime);
-        vec3 N = normalize(vec3((h0 - hx) * 0.32, 1.0, (h0 - hz) * 0.32));
+        float t = uTime;
+        vec3 w = vec3(0.0);
+        addWave(w, p, vec2(0.11, 0.07), 0.42, 1.15, t);
+        addWave(w, p, vec2(-0.08, 0.14), 0.30, 1.48, t);
+        addWave(w, p, vec2(0.24, -0.19), 0.16, 2.10, t);
+        addWave(w, p, vec2(0.43, 0.37), 0.09, 2.65, t);
+        addWave(w, p, vec2(-0.71, 0.58), 0.045, 3.30, t);
 
-        vec3 V = normalize(cameraPosition - vWorldPos);
+        vec3 N = normalize(vec3(-w.y * 0.85, 1.0, -w.z * 0.85));
+        vec3 toCam = cameraPosition - vWorldPos;
+        float dist = length(toCam);
+        vec3 V = toCam / max(dist, 0.001);
+        // Flatten ripples with distance to avoid shimmer aliasing
+        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(250.0, 1800.0, dist) * 0.7));
         vec3 L = normalize(uSunDir);
+        vec3 R = reflect(-V, N);
+
+        float ndv = clamp(dot(N, V), 0.0, 1.0);
+        float fresnel = 0.03 + 0.97 * pow(1.0 - ndv, 5.0);
+        fresnel = clamp(fresnel * 1.15 + 0.04, 0.0, 1.0);
+
+        // Turquoise shallows -> deep blue, modulated by wave height and view angle
+        float depthMix = clamp(0.50 + w.x * 0.35 + (1.0 - ndv) * 0.25, 0.0, 1.0);
+        vec3 waterBase = mix(uDeepColor, uShallowColor, depthMix);
+
+        // Subsurface glow through wave crests that face the sun
+        float sss = pow(clamp(dot(V, -L) * 0.5 + 0.5, 0.0, 1.0), 3.0) * clamp(w.x * 0.8 + 0.4, 0.0, 1.0);
+        waterBase += uShallowColor * sss * 0.22 * (1.0 - uNightFactor);
+
+        // Sky reflection: vertical gradient from luminous horizon to deeper zenith
+        float ry = clamp(R.y, 0.0, 1.0);
+        vec3 zenithRefl = uSkyReflect * vec3(0.42, 0.68, 1.05);
+        vec3 skyRefl = mix(uSkyReflect, zenithRefl, pow(ry, 0.45));
+        vec3 col = mix(waterBase, skyRefl, clamp(fresnel, 0.0, 0.92));
+
+        // Sun / moon glitter: broad sheen + crisp sparkles that twinkle per cell
         vec3 H = normalize(L + V);
-
-        float ndv = max(dot(N, V), 0.0);
-        float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 4.2);
-
-        vec3 waterBase = mix(uDeepColor, uShallowColor, clamp(0.45 + h0 * 0.32, 0.0, 1.0));
-        vec3 col = mix(waterBase, uSkyReflect, clamp(fresnel * 0.85, 0.0, 0.88));
-
-        // Crisp sun/moon sparkle glitter path across animated ripples
-        float specBroad = pow(max(dot(N, H), 0.0), 48.0) * 0.42;
-        float specSharp = pow(max(dot(N, H), 0.0), 320.0) * mix(2.2, 1.1, uNightFactor);
+        float nh = max(dot(N, H), 0.0);
+        float sparkle = 0.55 + 0.45 * hash12(floor(p * 2.2) + floor(t * 3.0));
+        float specBroad = pow(nh, 55.0) * 0.38;
+        float specSharp = pow(nh, 380.0) * mix(2.4, 1.4, uNightFactor) * sparkle;
         col += uSunColor * (specBroad + specSharp);
 
-        // Shimmering waterfront city lights reflection on night circuits
+        // Soft crest foam
+        float foamN = hash12(floor(p * 0.9)) * 0.5 + hash12(floor(p * 2.3 + 7.0)) * 0.5;
+        float crest = smoothstep(0.62, 1.0, w.x * 0.9 + foamN * 0.28);
+        float foam = crest * (0.30 + 0.45 * foamN) * (1.0 - smoothstep(300.0, 1400.0, dist));
+        col = mix(col, mix(vec3(0.92, 0.97, 1.0), uSkyReflect, uNightFactor * 0.75), clamp(foam, 0.0, 0.55));
+
+        // Night: shimmering waterfront city-light reflections
         if (uNightFactor > 0.5) {
-          float shimmer = pow(max(0.0, sin(p.x * 0.19 + uTime * 1.9) * cos(p.y * 0.23 - uTime * 1.5)), 4.0);
-          col += mix(vec3(0.08, 0.45, 0.72), vec3(0.85, 0.58, 0.22), fract(sin(dot(floor(p * 0.03), vec2(12.9, 78.2))) * 43758.5))
-            * shimmer * fresnel * 0.38;
+          float shimmer = pow(max(0.0, sin(p.x * 0.19 + t * 1.9) * cos(p.y * 0.23 - t * 1.5)), 4.0);
+          vec3 lightCol = mix(vec3(0.10, 0.50, 0.80), vec3(0.95, 0.62, 0.24), hash12(floor(p * 0.03)));
+          col += lightCol * shimmer * (fresnel * 0.5 + 0.12) * 0.55;
         }
 
         // Seamless distance fog matching scene.fog
-        float dist = length(cameraPosition - vWorldPos);
         float fogFactor = smoothstep(uFogNear, uFogFar, dist);
         col = mix(col, uFogColor, fogFactor);
 
@@ -435,8 +516,10 @@ export function createHarborWaterMaterial(isNight: boolean): {
 }
 
 /**
- * Camera-attached GLSL speed-line & aerodynamic boost vignette overlay mesh.
- * Renders subtle peripheral wind streaks and intensifies when DRS/ERS aero flow is active.
+ * Camera-attached speed-feel overlay mesh.
+ * Draws fine radial wind streaks along the screen periphery, a faint luminous edge haze
+ * (radial-blur impression) and a cool cyan rim when DRS/ERS boost is engaged.
+ * Single pass, no loops/texture reads — cheap enough for mobile.
  */
 export function createSpeedShaderOverlay(camera: THREE.Camera): {
   mesh: THREE.Mesh;
@@ -476,24 +559,36 @@ export function createSpeedShaderOverlay(camera: THREE.Camera): {
         if (uIntensity <= 0.01) discard;
         vec2 p = vUv * 2.0 - 1.0;
         float r = length(p);
-        float radialMask = smoothstep(0.66, 1.22, r);
+        float radialMask = smoothstep(0.62, 1.25, r);
         if (radialMask <= 0.001) discard;
 
         float angle = atan(p.y, p.x);
         float normA = (angle + 3.14159265) / 6.2831853;
-        float rays = normA * 124.0;
-        float rayId = floor(rays);
-        float raySub = abs(fract(rays) - 0.5) * 2.0;
-        float rayLine = 1.0 - smoothstep(0.06, 0.30, raySub);
 
-        float rnd = hash(rayId);
-        float pulse = fract(r * 1.45 - uTime * (2.1 + rnd * 1.8) + rnd * 5.0);
-        float streak = smoothstep(0.55, 0.92, pulse) * (1.0 - smoothstep(0.92, 1.0, pulse));
+        // Two layers of angular streaks (fine + broad) that rush outward
+        float raysA = normA * 140.0;
+        float idA = floor(raysA);
+        float lineA = 1.0 - smoothstep(0.05, 0.28, abs(fract(raysA) - 0.5) * 2.0);
+        float rndA = hash(idA);
+        float pulseA = fract(r * 1.35 - uTime * (2.2 + rndA * 1.9) + rndA * 5.0);
+        float streakA = smoothstep(0.50, 0.90, pulseA) * (1.0 - smoothstep(0.90, 1.0, pulseA));
 
-        float alpha = radialMask * rayLine * streak * uIntensity * (0.28 + uDrs * 0.24);
-        // Subtle glowing cyan rim pulse when DRS/ERS boost is engaged
-        float boostRim = smoothstep(0.84, 1.32, r) * uDrs * uIntensity * 0.14;
-        vec3 col = mix(vec3(0.86, 0.93, 1.0), vec3(0.24, 0.84, 1.0), uDrs);
+        float raysB = normA * 52.0;
+        float idB = floor(raysB);
+        float lineB = 1.0 - smoothstep(0.10, 0.45, abs(fract(raysB) - 0.5) * 2.0);
+        float rndB = hash(idB + 91.7);
+        float pulseB = fract(r * 0.9 - uTime * (1.4 + rndB * 1.2) + rndB * 3.0);
+        float streakB = smoothstep(0.35, 0.85, pulseB) * (1.0 - smoothstep(0.85, 1.0, pulseB));
+
+        float streaks = lineA * streakA * (step(0.35, rndA)) + lineB * streakB * 0.45 * step(0.55, rndB);
+
+        // Faint luminous edge haze = cheap radial-blur impression (additive, never darkens the image)
+        float haze = smoothstep(0.85, 1.45, r) * 0.05;
+
+        float k = uIntensity * (0.30 + uDrs * 0.22);
+        float alpha = radialMask * streaks * k + haze * uIntensity;
+        float boostRim = smoothstep(0.84, 1.32, r) * uDrs * uIntensity * 0.12;
+        vec3 col = mix(vec3(0.90, 0.96, 1.0), vec3(0.30, 0.86, 1.0), uDrs);
         gl_FragColor = vec4(col, alpha + boostRim);
       }
     `,
