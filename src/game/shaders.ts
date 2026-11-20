@@ -298,83 +298,71 @@ export function createSkyDome(isMobile = false): {
 }
 
 /**
- * Extends PBR asphalt MeshStandardMaterial via onBeforeCompile for a clean, lighter
- * charcoal tarmac that never crushes the base albedo:
- * - Gentle racing-line polish (slightly smoother, barely darker) + longitudinal seam variation
- * - Grazing-angle Fresnel sheen that reflects the sky/ambient light (scales with scene lighting)
- * - Sparse aggregate sparkle, wet-look tolerant roughness range
- * - Soft edge AO along track limits plus a touch of lifted dusty margins
+ * Extends PBR asphalt MeshStandardMaterial via onBeforeCompile for realistic dry matte
+ * F1 tarmac with subtle rubberized racing lines and braking-zone tire marks.
+ * Uses unrepeated vertex UV (vTrackUv.x in [0..1]) so racing lines stay aligned to the
+ * track width even when the fine-grained asphalt texture tiles at high frequency.
  */
 export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
   mat.onBeforeCompile = (shader) => {
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <color_fragment>',
-      /* glsl */ `
-      #include <color_fragment>
-      float apexLine = 0.0;
-      float apexEdgeDust = 0.0;
-      float apexGlint = 0.0;
-      #ifdef USE_MAP
-        float trackLat = abs(vMapUv.x - 0.5) * 2.0;
-        // Twin racing lines + centre rubbered strip (very mild tonal change)
-        float lineL = exp(-pow((trackLat - 0.26) * 3.4, 2.0));
-        float lineC = exp(-pow(trackLat * 2.2, 2.0)) * 0.5;
-        apexLine = max(lineL, lineC);
-        // Lift overall tone slightly so the tarmac reads as mid-dark charcoal, not black
-        diffuseColor.rgb = diffuseColor.rgb * 1.10 + vec3(0.006);
-        diffuseColor.rgb *= mix(1.0, 0.95, apexLine * 0.6);
-        // Longitudinal bitumen seam / micro-grain variation
-        float longWave = sin(vMapUv.y * 0.55) * 0.5 + 0.5;
-        float fineStreak = sin(vMapUv.x * 46.0 + sin(vMapUv.y * 0.28) * 1.4) * 0.5 + 0.5;
-        diffuseColor.rgb *= mix(0.97, 1.04, longWave * 0.45 + fineStreak * 0.15);
-        // Crushed-aggregate glint seed
-        apexGlint = fract(sin(dot(floor(vMapUv * vec2(180.0, 240.0)), vec2(12.9898, 78.233))) * 43758.5453);
-        apexGlint = step(0.90, apexGlint);
-        // Dusty lighter margins + very soft edge AO
-        apexEdgeDust = smoothstep(0.70, 0.94, trackLat);
-        float edgeAo = smoothstep(0.93, 0.998, trackLat);
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.10 + vec3(0.012), apexEdgeDust * 0.35);
-        diffuseColor.rgb *= mix(1.0, 0.92, edgeAo * 0.5);
-      #endif
-      `
-    );
-
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <roughnessmap_fragment>',
-      /* glsl */ `
-      #include <roughnessmap_fragment>
-      // Polished racing line is smoother; dusty margins stay matte. Wide clamp tolerates wet looks.
-      roughnessFactor = clamp(roughnessFactor - apexLine * 0.18 + apexEdgeDust * 0.10, 0.12, 0.98);
-      `
-    );
-
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <normal_fragment_begin>',
-      /* glsl */ `
-      #include <normal_fragment_begin>
-      float apexNdotV = clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0);
-      float apexGrazing = pow(1.0 - apexNdotV, 3.0);
-      roughnessFactor = clamp(
-        roughnessFactor - apexGrazing * (0.14 + apexLine * 0.16) - apexGlint * apexGrazing * 0.12,
-        0.10,
-        0.98
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec2 vTrackUv;
+        `
+      )
+      .replace(
+        '#include <uv_vertex>',
+        /* glsl */ `
+        #include <uv_vertex>
+        vTrackUv = uv;
+        `
       );
-      `
-    );
 
-    // Fresnel sky sheen scaled by actual ambient/hemisphere irradiance so it fades correctly at night
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <lights_fragment_end>',
-      /* glsl */ `
-      #include <lights_fragment_end>
-      #if defined( RE_IndirectDiffuse )
-        vec3 apexSheenTint = mix(vec3(0.62, 0.78, 1.0), vec3(1.0, 0.94, 0.84), 0.25);
-        reflectedLight.indirectSpecular += irradiance * apexSheenTint * apexGrazing * (0.16 + apexLine * 0.10 + apexGlint * 0.10);
-      #endif
-      `
-    );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec2 vTrackUv;
+        `
+      )
+      .replace(
+        '#include <color_fragment>',
+        /* glsl */ `
+        #include <color_fragment>
+        float apexLine = 0.0;
+        float apexEdgeDust = 0.0;
+        {
+          float trackLat = abs(vTrackUv.x - 0.5) * 2.0;
+          // Subtle darker tire-rubber racing lines along twin wheel tracks & track center
+          float lineL = exp(-pow((trackLat - 0.28) * 4.2, 2.0));
+          float lineC = exp(-pow(trackLat * 2.6, 2.0)) * 0.55;
+          float brakeMod = 0.65 + 0.35 * sin(vTrackUv.y * 0.42 + sin(vTrackUv.y * 0.13) * 2.0);
+          float skidStreak = sin(vTrackUv.x * 54.0 + sin(vTrackUv.y * 0.35) * 1.6) * 0.5 + 0.5;
+          apexLine = max(lineL, lineC) * brakeMod;
+
+          // Darken rubbered racing line & subtle skid streaks without washing out tarmac
+          diffuseColor.rgb *= mix(1.0, 0.80, apexLine * (0.68 + 0.32 * skidStreak));
+
+          // Subtle lighter dusty marbles near outer track limits
+          apexEdgeDust = smoothstep(0.74, 0.96, trackLat);
+          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.12 + vec3(0.008), apexEdgeDust * 0.28);
+        }
+        `
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        /* glsl */ `
+        #include <roughnessmap_fragment>
+        // Strictly matte dry asphalt: rubbered racing line is only subtly smoother (0.80..0.95), never wet/icy
+        roughnessFactor = clamp(roughnessFactor - apexLine * 0.06 + apexEdgeDust * 0.05, 0.78, 0.96);
+        `
+      );
   };
-  mat.customProgramCacheKey = () => 'apex_asphalt_remaster_v5';
+  mat.customProgramCacheKey = () => 'apex_asphalt_matte_v6';
 }
 
 /**
@@ -394,9 +382,9 @@ export function createHarborWaterMaterial(isNight: boolean): {
     uShallowColor: { value: new THREE.Color(isNight ? 0x123a63 : 0x22cbd0) },
     uSkyReflect: { value: new THREE.Color(isNight ? 0x2a4476 : 0xc4e8ff) },
     uSunColor: { value: new THREE.Color(isNight ? 0xb8d4ff : 0xfff3d6) },
-    uFogColor: { value: new THREE.Color(isNight ? 0x1a2a46 : 0xd2edff) },
-    uFogNear: { value: 560.0 },
-    uFogFar: { value: 3550.0 },
+    uFogColor: { value: new THREE.Color(isNight ? 0x0b1424 : 0xb8d8f8) },
+    uFogNear: { value: 70.0 },
+    uFogFar: { value: 280.0 },
     uNightFactor: { value: isNight ? 1.0 : 0.0 },
   };
 

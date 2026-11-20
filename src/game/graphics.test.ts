@@ -93,10 +93,12 @@ test('Verified f1_car.glb, Radiance .hdr IBL maps, PBR textures, and Box3 auto-n
   const { normalizeAndGroundCarTemplate } = await import('./carFactory');
   const { DEFAULT_GRAPHICS_TUNING } = await import('./graphics');
 
-  // Verify live tuning defaults match specification
-  assert.equal(DEFAULT_GRAPHICS_TUNING.envMapIntensity, 1.4);
-  assert.equal(DEFAULT_GRAPHICS_TUNING.exposure, 1.0);
-  assert.equal(DEFAULT_GRAPHICS_TUNING.clearcoatRoughness, 0.06);
+  // Verify live tuning defaults match calibrated ACESFilmic & automotive PBR values
+  assert.equal(DEFAULT_GRAPHICS_TUNING.envMapIntensity, 1.0);
+  assert.equal(DEFAULT_GRAPHICS_TUNING.exposure, 0.88);
+  assert.equal(DEFAULT_GRAPHICS_TUNING.clearcoatRoughness, 0.2);
+  assert.ok(GRAPHICS_PRESETS.high.mobileMaxDpr <= 1.5);
+  assert.ok(GRAPHICS_PRESETS.ultra.mobileMaxDpr <= 1.5);
 
   // Verify local binary GLB model header (glTF 2.0)
   const glbPath = path.join(process.cwd(), 'public', 'models', 'f1_car.glb');

@@ -454,148 +454,94 @@ export function createProceduralTextures(
   maxAnisotropy: number,
   isMobile = false
 ): ProceduralTextureSet {
-  const aniso = Math.min(16, Math.max(1, maxAnisotropy));
+  const aniso = isMobile ? Math.min(4, Math.max(1, maxAnisotropy)) : Math.min(16, Math.max(1, maxAnisotropy));
   const rng = createSeededRng(90210);
   const hit = newHit();
   const hit2 = newHit();
 
   // ======================================================================
-  // 1. ASPHALT: cellular aggregate + fbm tone + rubbered racing line + seams
-  //    UV: u across the track (white limit lines at x~14-30 / 994-1010), v along it.
+  // 1. ASPHALT: fine-grained seamless tileable aggregate (multiplied by #2a2d32
+  //    dark-grey matte PBR material; edge lines are separate crisp track meshes)
   // ======================================================================
   const AS = isMobile ? 512 : 1024;
   const ak = AS / 1024;
-  const aggGrid = new CellGrid(Math.round(150 * ak), 21, 0.85);
-  const macroField = makeField(256, 256, (u, v) => fbm(u, v, 3, 3, 4, 11));
-  const streakField = makeField(128, 512, (u, v) => fbm(u, v, 24, 2, 3, 31));
-  const lineA0 = 14 * ak;
-  const lineA1 = 30 * ak;
-  const lineB0 = 994 * ak;
-  const lineB1 = 1010 * ak;
+  const aggGrid = new CellGrid(Math.round(210 * ak), 21, 0.88);
+  const macroField = makeField(256, 256, (u, v) => fbm(u, v, 4, 4, 4, 11));
+  const streakField = makeField(128, 256, (u, v) => fbm(u, v, 16, 4, 3, 31));
 
   const [ac, ax] = paintCanvas(AS, AS, (u, v, x, y, o) => {
-    const lat = Math.abs(u - 0.5) * 2;
     const macro = sampleField(macroField, u, v);
     aggGrid.query(u, v, hit);
-    const edge = clamp01((hit.d2 - hit.d1) * 3.4);
+    const edge = clamp01((hit.d2 - hit.d1) * 3.8);
 
-    // Mid-charcoal bitumen with large-scale weathering
-    let L = 88 + (macro - 0.5) * 34;
-    // Crushed granite chips: per-stone tone, dome shading, dark bitumen in the gaps
-    L += (hit.id - 0.5) * 38 * (0.45 + 0.55 * edge);
-    L -= (1 - edge) * 13;
-    L += (-hit.dx - hit.dy) * 8;
+    // Bright neutral aggregate base (~206) so multiplying by #2a2d32 yields crisp dark-grey matte asphalt
+    let L = 206 + (macro - 0.5) * 28;
+    // Fine crushed basalt/granite chips with micro-crevice darkening
+    L += (hit.id - 0.5) * 44 * (0.45 + 0.55 * edge);
+    L -= (1 - edge) * 18;
+    L += (-hit.dx - hit.dy) * 10;
     const grain = hash2(x, y, 5);
-    L += (grain - 0.5) * 16;
-    if (grain > 0.987) L += 26;
-    else if (grain < 0.012) L -= 14;
+    L += (grain - 0.5) * 22;
+    if (grain > 0.985) L += 24;
+    else if (grain < 0.015) L -= 18;
 
-    // Tyre-rubbered racing line: two wheel lanes + a faint centre line
-    const lane = Math.exp(-(((lat - 0.3) / 0.14) ** 2)) + 0.55 * Math.exp(-((lat / 0.1) ** 2));
+    // Subtle longitudinal micro-scuffing
     const streak = sampleField(streakField, u, v);
-    L -= lane * (5 + 14 * streak);
-    // Dusty marbles drifting toward the track edges
-    const dust = smooth01((lat - 0.62) / 0.3);
-    L += dust * (7 + (macro - 0.5) * 16);
-    if (grain > 0.972) L += dust * 20;
-    // Longitudinal paver joints
-    if (Math.abs(x + 0.5 - 340 * ak) < 1.3 * ak || Math.abs(x + 0.5 - 682 * ak) < 1.3 * ak) {
-      L -= 24;
-    }
+    L -= (streak - 0.5) * 12;
 
-    let r = L * 0.98;
-    let g = L * 1.0;
-    let b = L * 1.045;
-
-    // Crisp FIA white limit lines with tyre wear
-    const px = x + 0.5;
-    const inA = Math.min(px - lineA0, lineA1 - px);
-    const inB = Math.min(px - lineB0, lineB1 - px);
-    const inside = Math.max(inA, inB);
-    if (inside > -0.5) {
-      let cov = clamp01(inside + 0.5);
-      const wear = sampleField(streakField, u * 3, v);
-      cov *= (0.94 - 0.2 * wear) * (0.86 + 0.14 * edge);
-      if (grain < 0.03) cov *= 0.7;
-      r = lerp(r, 246, cov);
-      g = lerp(g, 248, cov);
-      b = lerp(b, 252, cov);
-    }
-    o[0] = r;
-    o[1] = g;
-    o[2] = b;
+    const c = clamp01(L / 255) * 255;
+    o[0] = c * 0.99;
+    o[1] = c * 1.0;
+    o[2] = c * 1.02;
   });
 
-  // Repair strips with sealed seams (kept inside the limit lines)
-  const seamYs = [0.17, 0.46, 0.73, 0.9];
-  for (let i = 0; i < seamYs.length; i++) {
-    const y0 = seamYs[i] * AS;
-    const hgt = (0.035 + (i % 2) * 0.05) * AS;
-    ax.fillStyle = i % 2 === 0 ? 'rgba(18,20,24,0.10)' : 'rgba(150,156,166,0.07)';
-    ax.fillRect(34 * ak, y0, 956 * ak, hgt);
-    ax.fillStyle = 'rgba(12,13,15,0.46)';
-    for (let x = 34 * ak; x < 990 * ak; x += 6 * ak) {
-      ax.fillRect(x, y0 + Math.sin(x * 0.05 + i) * 1.4 * ak, 6 * ak, 1.6 * ak);
-      ax.fillRect(x, y0 + hgt + Math.sin(x * 0.04 + i * 2) * 1.4 * ak, 6 * ak, 1.6 * ak);
-    }
-  }
-  // Meandering tar-sealed cracks
+  // Subtle fine tar-sealed micro-cracks (seamless tileable look)
   ax.lineJoin = 'round';
   ax.lineCap = 'round';
-  for (let i = 0; i < 22; i++) {
-    let cx = (60 + rng() * 904) * ak;
-    let cy = (40 + rng() * 900) * ak;
+  for (let i = 0; i < 12; i++) {
+    let cx = rng() * AS;
+    let cy = rng() * AS;
     let ang = rng() * TAU;
-    const segs = 8 + Math.floor(rng() * 14);
-    ax.strokeStyle = 'rgba(10,11,13,0.55)';
-    ax.lineWidth = (0.8 + rng() * 1.1) * ak;
+    const segs = 6 + Math.floor(rng() * 10);
+    ax.strokeStyle = 'rgba(35,38,44,0.28)';
+    ax.lineWidth = (0.7 + rng() * 0.9) * ak;
     ax.beginPath();
     ax.moveTo(cx, cy);
     for (let s = 0; s < segs; s++) {
-      ang += (rng() - 0.5) * 1.1;
-      cx += Math.cos(ang) * 6 * ak;
-      cy += Math.sin(ang) * 6 * ak;
-      cx = Math.max(40 * ak, Math.min(984 * ak, cx));
+      ang += (rng() - 0.5) * 1.0;
+      cx += Math.cos(ang) * 5 * ak;
+      cy += Math.sin(ang) * 5 * ak;
       ax.lineTo(cx, cy);
     }
     ax.stroke();
-  }
-  // Fresh black tyre-skid streaks along the wheel lanes
-  for (let i = 0; i < 90; i++) {
-    const lat = (rng() < 0.5 ? 0.3 : -0.3) + (rng() - 0.5) * 0.18;
-    const sx = (0.5 + lat * 0.5) * AS;
-    ax.fillStyle = `rgba(8,9,12,${0.05 + rng() * 0.08})`;
-    ax.fillRect(sx, rng() * AS, (1.5 + rng() * 3) * ak, (60 + rng() * 220) * ak);
   }
   const asphaltAlbedo = configureTex(new THREE.CanvasTexture(ac), aniso, { srgb: true, wrap: true });
 
   // Asphalt height field -> Bump + Tangent Normal
   const BS = 512;
-  const bumpGridBig = new CellGrid(96, 61, 0.85);
-  const bumpGridFine = new CellGrid(230, 71, 0.9);
+  const bumpGridBig = new CellGrid(128, 61, 0.85);
+  const bumpGridFine = new CellGrid(256, 71, 0.9);
   const [abc] = paintHeight(BS, BS, (u, v, x, y) => {
     bumpGridBig.query(u, v, hit);
     bumpGridFine.query(u, v, hit2);
     const dome = 1 - smooth01(hit.d1 / 0.72);
     const chip = 0.3 + 0.55 * (0.35 + hit.id * 0.65) * dome;
-    const sand = 0.22 * (1 - smooth01(hit2.d1 / 0.7)) * (0.5 + hit2.id * 0.5);
+    const sand = 0.24 * (1 - smooth01(hit2.d1 / 0.7)) * (0.5 + hit2.id * 0.5);
     const macro = sampleField(macroField, u, v);
     const grain = hash2(x, y, 9);
-    return clamp01(0.12 + chip + sand + (macro - 0.5) * 0.12 + (grain - 0.5) * 0.05);
+    return clamp01(0.12 + chip + sand + (macro - 0.5) * 0.10 + (grain - 0.5) * 0.06);
   });
   const asphaltBump = configureTex(new THREE.CanvasTexture(abc), aniso, { wrap: true });
-  const asphaltNormal = heightCanvasToNormalTexture(abc, 1.5, aniso);
+  const asphaltNormal = heightCanvasToNormalTexture(abc, 1.35, aniso);
 
-  // Roughness (G channel): rubbered lanes are smoother/glossier, edges are dusty & rough
+  // Roughness (G channel): high-roughness dry matte tarmac (0.90..1.00) so roughness: 0.88 never looks wet/icy
   const [arc] = paintCanvas(BS, BS, (u, v, x, y, o) => {
-    const lat = Math.abs(u - 0.5) * 2;
     aggGrid.query(u, v, hit);
-    const lane = Math.exp(-(((lat - 0.3) / 0.14) ** 2)) + 0.55 * Math.exp(-((lat / 0.1) ** 2));
     const streak = sampleField(streakField, u, v);
-    let r = 226 - lane * (52 + 30 * streak);
-    r += (hit.id - 0.5) * 34;
-    r += (hash2(x, y, 13) - 0.5) * 22;
-    r += smooth01((lat - 0.62) / 0.3) * 14;
+    let r = 242 - streak * 10;
+    r += (hit.id - 0.5) * 14;
+    r += (hash2(x, y, 13) - 0.5) * 10;
+    r = clamp01(r / 255) * 255;
     o[0] = r;
     o[1] = r;
     o[2] = r;

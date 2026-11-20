@@ -339,28 +339,39 @@ export function buildTrackScenery(
   const rightVerge = buildVergeEmbankment(1);
   disposables.push(leftVerge.geometry, rightVerge.geometry);
 
-  // 2. Track Surface (Asphalt + FH5/Monoposto Grazing Specular GLSL Shader + Tangent Normal Map + Kerbs)
+  // 2. Track Surface (Fine-grained Dark-Grey Matte Asphalt + High-Frequency UV Tiling + Matte Kerbs)
+  const asphaltURepeat = Math.max(4, Math.round((halfW * 2) / 3.0));
+  const asphaltVRepeat = Math.max(350, Math.round(trackLen / 6));
+  textures.asphaltAlbedo.wrapS = textures.asphaltAlbedo.wrapT = THREE.RepeatWrapping;
+  textures.asphaltAlbedo.repeat.set(asphaltURepeat, 1);
+  textures.asphaltNormal.wrapS = textures.asphaltNormal.wrapT = THREE.RepeatWrapping;
+  textures.asphaltNormal.repeat.set(asphaltURepeat, 1);
+  textures.asphaltBump.wrapS = textures.asphaltBump.wrapT = THREE.RepeatWrapping;
+  textures.asphaltBump.repeat.set(asphaltURepeat, 1);
+  textures.asphaltRoughness.wrapS = textures.asphaltRoughness.wrapT = THREE.RepeatWrapping;
+  textures.asphaltRoughness.repeat.set(asphaltURepeat, 1);
+
   const asphaltMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: 0x2a2d32,
     map: textures.asphaltAlbedo,
     normalMap: isSoftwareGl ? null : textures.asphaltNormal,
-    normalScale: new THREE.Vector2(0.80, 0.80),
+    normalScale: new THREE.Vector2(0.75, 0.75),
     bumpMap: isSoftwareGl ? textures.asphaltBump : null,
-    bumpScale: 0.024,
+    bumpScale: 0.02,
     roughnessMap: textures.asphaltRoughness,
-    roughness: 0.78,
-    metalness: 0.06,
-    envMapIntensity: 1.2,
+    roughness: 0.88,
+    metalness: 0.05,
+    envMapIntensity: 0.30,
   });
   enhanceAsphaltMaterial(asphaltMat);
-  const vTiles = Math.max(120, Math.round(trackLen / 18));
-  const asphaltMesh = buildTrackStrip(group, track, -halfW, halfW, 0, asphaltMat, vTiles, true);
+  const asphaltMesh = buildTrackStrip(group, track, -halfW, halfW, 0, asphaltMat, asphaltVRepeat, true);
   disposables.push(asphaltMesh.geometry, asphaltMat);
 
   const lineMat = new THREE.MeshStandardMaterial({
-    color: 0xe6ecf2,
-    roughness: 0.74,
-    envMapIntensity: 0.9,
+    color: 0xdbe2ea,
+    roughness: 0.78,
+    metalness: 0.02,
+    envMapIntensity: 0.45,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -370,15 +381,15 @@ export function buildTrackScenery(
   disposables.push(leftLine.geometry, rightLine.geometry, lineMat);
 
   const kerbMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: 0xeaecef,
     map: textures.kerbAlbedo,
     normalMap: isSoftwareGl ? null : textures.kerbNormal,
-    normalScale: new THREE.Vector2(0.92, 0.92),
+    normalScale: new THREE.Vector2(0.85, 0.85),
     bumpMap: isSoftwareGl ? textures.kerbBump : null,
-    bumpScale: 0.045,
-    roughness: 0.66,
-    metalness: 0.03,
-    envMapIntensity: 0.95,
+    bumpScale: 0.04,
+    roughness: 0.75,
+    metalness: 0.02,
+    envMapIntensity: 0.40,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,

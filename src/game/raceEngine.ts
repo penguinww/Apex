@@ -434,7 +434,7 @@ export class ApexRaceEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.toneMappingExposure = 0.88;
     const targetDpr = this.computeTargetDpr();
     const initW = container.clientWidth || window.innerWidth;
     const initH = Math.max(1, container.clientHeight || window.innerHeight);
@@ -445,8 +445,8 @@ export class ApexRaceEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xc5def2);
-    this.scene.fog = new THREE.Fog(0xc5def2, 540, 3450);
+    this.scene.background = new THREE.Color(0xb8d8f8);
+    this.scene.fog = new THREE.Fog(0xb8d8f8, 70, 280);
 
     const aspect = initW / initH;
     this.camera = new THREE.PerspectiveCamera(60, aspect, 0.12, 7600);
@@ -592,20 +592,22 @@ export class ApexRaceEngine {
     if (!tex) {
       tex = createDynamicSkyEnvMap(this.renderer, preset);
       this.envMapCache.set(preset, tex);
-      loadHdrEnvMapAsync(this.renderer, preset, (hdrPmrem) => {
-        if (this.disposed) {
-          hdrPmrem.dispose();
-          return;
-        }
-        const prev = this.envMapCache.get(preset);
-        this.envMapCache.set(preset, hdrPmrem);
-        if (this.lighting === preset) {
-          this.scene.environment = hdrPmrem;
-        }
-        if (prev && prev !== hdrPmrem) {
-          prev.dispose();
-        }
-      });
+      if (!this.isMobileGpu) {
+        loadHdrEnvMapAsync(this.renderer, preset, (hdrPmrem) => {
+          if (this.disposed) {
+            hdrPmrem.dispose();
+            return;
+          }
+          const prev = this.envMapCache.get(preset);
+          this.envMapCache.set(preset, hdrPmrem);
+          if (this.lighting === preset) {
+            this.scene.environment = hdrPmrem;
+          }
+          if (prev && prev !== hdrPmrem) {
+            prev.dispose();
+          }
+        });
+      }
     }
     return tex;
   }
@@ -1011,7 +1013,7 @@ export class ApexRaceEngine {
       this.scene.environmentIntensity = 0.82;
       this.scenery.setFloodlights(0.3);
     } else if (preset === 'coastal') {
-      const fogColor = 0xc2e2f6;
+      const fogColor = 0xb8d8f8;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xcce8fa);
@@ -1024,7 +1026,7 @@ export class ApexRaceEngine {
       this.scene.environmentIntensity = 0.86;
       this.scenery.setFloodlights(0.35);
     } else {
-      const fogColor = 0xbad4ea;
+      const fogColor = 0xb8d8f8;
       (this.scene.background as THREE.Color).setHex(fogColor);
       if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
       this.hemiLight.color.setHex(0xc4dff8);
@@ -1659,10 +1661,10 @@ export class ApexRaceEngine {
   public resetGraphicsTuning(): void {
     this.customTuningActive = false;
     this.graphicsTuning = { ...DEFAULT_GRAPHICS_TUNING };
-    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.toneMappingExposure = 0.88;
     if (this.scene.fog instanceof THREE.Fog) {
-      this.scene.fog.near = 540;
-      this.scene.fog.far = 3450;
+      this.scene.fog.near = 70;
+      this.scene.fog.far = 280;
     }
     this.postFx.setTuningOverrides({
       exposure: undefined,
@@ -1695,12 +1697,12 @@ export class ApexRaceEngine {
   private applyGraphicsTuningToScene(): void {
     const t = this.graphicsTuning;
     this.renderer.toneMappingExposure = t.exposure;
-    this.scene.environmentIntensity = t.envMapIntensity * 0.65;
+    this.scene.environmentIntensity = t.envMapIntensity * 0.85;
     this.updateCarClearcoatAndEnv(t.envMapIntensity, t.clearcoatRoughness);
     if (this.scene.fog instanceof THREE.Fog) {
       const fogScale = Math.max(0.15, t.fogDensity);
-      this.scene.fog.near = 540 / fogScale;
-      this.scene.fog.far = 3450 / fogScale;
+      this.scene.fog.near = 70 / fogScale;
+      this.scene.fog.far = 280 / fogScale;
     }
     this.postFx.setTuningOverrides({
       exposure: t.exposure,

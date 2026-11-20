@@ -24,10 +24,10 @@ export interface GraphicsTuningOverrides {
 }
 
 export const DEFAULT_GRAPHICS_TUNING: GraphicsTuningOverrides = {
-  envMapIntensity: 1.4,
-  exposure: 1.0,
-  clearcoatRoughness: 0.06,
-  bloomIntensity: 0.16,
+  envMapIntensity: 1.0,
+  exposure: 0.88,
+  clearcoatRoughness: 0.2,
+  bloomIntensity: 0.14,
   fogDensity: 1.0,
   sunElevation: 48,
 };
@@ -132,17 +132,17 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
     shortLabel: 'HIGH',
     maxDpr: 2.0,
     minDpr: 1.25,
-    mobileMaxDpr: 1.55,
-    mobileMinDpr: 1.05,
+    mobileMaxDpr: 1.5,
+    mobileMinDpr: 1.0,
     shadowsEnabled: true,
     shadowMapSize: 2048,
-    mobileShadowMapSize: 1536,
+    mobileShadowMapSize: 1024,
     shadowFrustumHalf: 56,
     rivalShadows: true,
     sceneryShadows: true,
     postProcessing: true,
     msaaSamples: 4,
-    mobileMsaaSamples: 2,
+    mobileMsaaSamples: 0,
     bloomScale: 0.9,
     bloomResolutionScale: 0.5,
     radialMotionBlur: true,
@@ -160,17 +160,17 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
     shortLabel: 'ULTRA',
     maxDpr: 2.5,
     minDpr: 1.5,
-    mobileMaxDpr: 1.85,
-    mobileMinDpr: 1.2,
+    mobileMaxDpr: 1.5,
+    mobileMinDpr: 1.0,
     shadowsEnabled: true,
     shadowMapSize: 4096,
-    mobileShadowMapSize: 2048,
+    mobileShadowMapSize: 1536,
     shadowFrustumHalf: 52,
     rivalShadows: true,
     sceneryShadows: true,
     postProcessing: true,
     msaaSamples: 4,
-    mobileMsaaSamples: 2,
+    mobileMsaaSamples: 0,
     bloomScale: 1.05,
     bloomResolutionScale: 0.5,
     radialMotionBlur: true,
@@ -730,28 +730,28 @@ export function createPostProcessingPipeline(
       bloomPass.strength = customBloomOverride ?? 0.14 * scale;
       bloomPass.radius = 0.36;
       bloomPass.threshold = 1.12;
-      u.uExposure.value = (customExposureOverride ?? 1.03) * hdrPaperWhiteScale;
+      u.uExposure.value = (customExposureOverride ?? 0.88) * hdrPaperWhiteScale;
       u.uContrast.value = 1.05;
       u.uVignette.value = 0.10;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.96);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.95, 0.98, 1.04);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.92, 0.76);
     } else if (activePreset === 'coastal') {
-      bloomPass.strength = customBloomOverride ?? 0.17 * scale;
+      bloomPass.strength = customBloomOverride ?? 0.15 * scale;
       bloomPass.radius = 0.38;
       bloomPass.threshold = 1.10;
-      u.uExposure.value = (customExposureOverride ?? 1.06) * hdrPaperWhiteScale;
+      u.uExposure.value = (customExposureOverride ?? 0.88) * hdrPaperWhiteScale;
       u.uContrast.value = 1.05;
       u.uVignette.value = 0.10;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.97);
       (u.uCoolShadows.value as THREE.Color).setRGB(0.94, 0.98, 1.05);
       (u.uSunColor.value as THREE.Color).setRGB(1.0, 0.93, 0.78);
     } else {
-      // Afternoon: FH5 optimal 50 SDR / 150-nit HDR / 118 Saturation / 0.35 CAS / 1.10 Bloom threshold
-      bloomPass.strength = customBloomOverride ?? 0.16 * scale;
+      // Afternoon: balanced 0.88 ACES Filmic exposure preventing blown-out white cars & barriers
+      bloomPass.strength = customBloomOverride ?? 0.14 * scale;
       bloomPass.radius = 0.38;
       bloomPass.threshold = 1.10;
-      u.uExposure.value = (customExposureOverride ?? 1.06) * hdrPaperWhiteScale;
+      u.uExposure.value = (customExposureOverride ?? 0.88) * hdrPaperWhiteScale;
       u.uContrast.value = 1.05;
       u.uVignette.value = 0.10;
       (u.uWarmHighlights.value as THREE.Color).setRGB(1.03, 1.01, 0.97);
@@ -790,7 +790,8 @@ export function createPostProcessingPipeline(
   const rebuild = () => {
     teardown();
     const cfg = GRAPHICS_PRESETS[quality];
-    if (!cfg.postProcessing) return;
+    // Mobile guardrail: bypass heavy multi-pass EffectComposer / bloom so mid-range mobile GPUs stay locked at 60 FPS
+    if (!cfg.postProcessing || isMobile) return;
 
     const rtW = Math.max(1, Math.floor(width * dpr));
     const rtH = Math.max(1, Math.floor(height * dpr));
