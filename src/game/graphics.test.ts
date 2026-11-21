@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type * as THREE from 'three';
 import {
   FH5_OPTIMAL_VISUAL_SETTINGS,
   GRAPHICS_PRESETS,
@@ -129,4 +130,91 @@ test('Verified f1_car.glb, Radiance .hdr IBL maps, PBR textures, and Box3 auto-n
   assert.ok(Math.abs(normSize.z - 5.2) < 0.05, `Expected ~5.2m normalized length, got ${normSize.z}`);
   assert.ok(Math.abs(normBox.min.y) < 0.01, `Expected grounded min.y ~ 0, got ${normBox.min.y}`);
 });
+
+test('Custom GLSL shaders and onBeforeCompile PBR patches transform Three.js shader chunks cleanly', async () => {
+  const THREE = await import('three');
+  const {
+    createExhaustFlameMaterial,
+    createHarborWaterMaterial,
+    createSkyDome,
+    createVolumetricFloodConeMaterial,
+    enhanceAsphaltMaterial,
+    enhanceAutomotivePaintMaterial,
+    enhanceCarbonWeaveMaterial,
+    enhanceKerbMaterial,
+    enhanceTerrainMaterial,
+  } = await import('./shaders');
+
+  assert.equal(GRAPHICS_PRESETS.ultra.msaaSamples, 8);
+
+  const runOnBeforeCompile = (mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial) => {
+    const mockShader = {
+      vertexShader: THREE.ShaderLib.physical.vertexShader,
+      fragmentShader: THREE.ShaderLib.physical.fragmentShader,
+      uniforms: {},
+    };
+    mat.onBeforeCompile(mockShader as never, {} as never);
+    return mockShader;
+  };
+
+  // 1. Automotive metallic clearcoat flake shader
+  const paintMat = new THREE.MeshPhysicalMaterial({ color: 0xdc0000, clearcoat: 0.92 });
+  enhanceAutomotivePaintMaterial(paintMat);
+  const paintShader = runOnBeforeCompile(paintMat);
+  assert.ok(paintShader.vertexShader.includes('vPaintLocalPos'), 'Paint vertex shader must declare vPaintLocalPos');
+  assert.ok(paintShader.fragmentShader.includes('apexFlakeHash'), 'Paint fragment shader must include metallic flake sparkle');
+
+  // 2. Aerospace 2x2 twill carbon-fiber shader
+  const carbonMat = new THREE.MeshPhysicalMaterial({ color: 0x121418 });
+  enhanceCarbonWeaveMaterial(carbonMat);
+  const carbonShader = runOnBeforeCompile(carbonMat);
+  assert.ok(carbonShader.fragmentShader.includes('vCarbonLocalPos'), 'Carbon shader must include weave shimmer');
+
+  // 3. Multi-layer dry matte asphalt with macro weathering & silica micro-glint
+  const asphaltMat = new THREE.MeshStandardMaterial({ color: 0x2a2d32 });
+  enhanceAsphaltMaterial(asphaltMat);
+  const asphaltShader = runOnBeforeCompile(asphaltMat);
+  assert.ok(asphaltShader.fragmentShader.includes('vAsphaltWorldPos'), 'Asphalt shader must include world-space weathering & silica glint');
+  assert.ok(asphaltShader.fragmentShader.includes('clamp(roughnessFactor'), 'Asphalt must clamp dry matte roughness');
+
+  // 4. World-space anti-tiling terrain shader (grass, sand, urban)
+  for (const biome of ['grass', 'sand', 'urban'] as const) {
+    const tMat = new THREE.MeshStandardMaterial();
+    enhanceTerrainMaterial(tMat, biome);
+    const tShader = runOnBeforeCompile(tMat);
+    assert.ok(tShader.fragmentShader.includes('vTerrainWorldPos'), `Terrain shader (${biome}) must inject world-space coordinates`);
+  }
+
+  // 5. Rubber-scuffed 3D FIA kerb shader
+  const kerbMat = new THREE.MeshStandardMaterial();
+  enhanceKerbMaterial(kerbMat);
+  const kerbShader = runOnBeforeCompile(kerbMat);
+  assert.ok(kerbShader.fragmentShader.includes('rubberScuff'), 'Kerb shader must include apex rubber scuffing');
+
+  // 6. Supersonic exhaust flame GLSL shader
+  const flameMat = createExhaustFlameMaterial();
+  assert.ok(flameMat instanceof THREE.ShaderMaterial);
+  assert.ok('uTime' in flameMat.uniforms && 'uIntensity' in flameMat.uniforms && 'uErsMode' in flameMat.uniforms);
+  flameMat.dispose();
+
+  // 7. Fresnel volumetric stadium floodlight shaft shader
+  const floodCtrl = createVolumetricFloodConeMaterial(true);
+  floodCtrl.setOpacity(0.1);
+  floodCtrl.update(2.5);
+  assert.equal(floodCtrl.material.uniforms.uOpacity.value, 0.1);
+  assert.equal(floodCtrl.material.uniforms.uTime.value, 2.5);
+  floodCtrl.material.dispose();
+
+  // 8. Upgraded atmospheric sky dome (Henyey-Greenstein Mie + Beer-Lambert clouds + crepuscular rays) & water caustics
+  const sky = createSkyDome(false);
+  const skyMat = sky.mesh.material as THREE.ShaderMaterial;
+  assert.ok(skyMat.fragmentShader.includes('hgPhase'), 'Sky dome must include Henyey-Greenstein Mie phase function');
+  assert.ok(skyMat.fragmentShader.includes('shaftPattern'), 'Desktop sky dome must include crepuscular sunbeams');
+  sky.dispose();
+
+  const water = createHarborWaterMaterial(false);
+  assert.ok(water.material.fragmentShader.includes('caustic'), 'Harbor water shader must include shallow caustics');
+  water.material.dispose();
+});
+
 

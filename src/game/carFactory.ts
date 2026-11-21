@@ -4,6 +4,11 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { CarLivery } from './liveries';
 import type { TireCompound } from './physics';
+import {
+  createExhaustFlameMaterial,
+  enhanceAutomotivePaintMaterial,
+  enhanceCarbonWeaveMaterial,
+} from './shaders';
 import type { ProceduralTextureSet } from './textures';
 
 export type CarSeries = 'f4' | 'f3' | 'f2' | 'f1';
@@ -106,7 +111,7 @@ export interface CarRig {
   brakeGlowMat: THREE.MeshStandardMaterial | null;
   exhaustGlowMat: THREE.MeshStandardMaterial | null;
   exhaustFlameMesh: THREE.Mesh | null;
-  exhaustFlameMat: THREE.MeshBasicMaterial | null;
+  exhaustFlameMat: THREE.MeshBasicMaterial | THREE.ShaderMaterial | null;
   vortexGroup: THREE.Group | null;
   vortexMat: THREE.MeshBasicMaterial | null;
   tireStripeMat: THREE.MeshStandardMaterial | null;
@@ -204,44 +209,57 @@ function getSharedCarResources(
     sharedResourcesCache = null;
   }
 
-  const carbonMat = new THREE.MeshStandardMaterial({
-    name: 'carbon',
-    color: 0x121316,
-    normalMap: isSoftwareGl ? null : textures.carbonNormal,
-    normalScale: new THREE.Vector2(0.55, 0.55),
-    bumpMap: isSoftwareGl ? textures.carbonBump : null,
-    bumpScale: 0.008,
-    roughness: 0.55,
-    metalness: 0.20,
-    envMapIntensity: 0.65,
-  });
+  const carbonMat = isSoftwareGl
+    ? new THREE.MeshStandardMaterial({
+        name: 'carbon',
+        color: 0x121316,
+        bumpMap: textures.carbonBump,
+        bumpScale: 0.008,
+        roughness: 0.52,
+        metalness: 0.22,
+        envMapIntensity: 0.65,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        name: 'carbon',
+        color: 0x121418,
+        normalMap: textures.carbonNormal,
+        normalScale: new THREE.Vector2(0.95, 0.95),
+        roughness: 0.42,
+        metalness: 0.26,
+        clearcoat: 0.38,
+        clearcoatRoughness: 0.26,
+        envMapIntensity: 0.92,
+      });
+  if (!isSoftwareGl) {
+    enhanceCarbonWeaveMaterial(carbonMat);
+  }
 
   const tireMat = new THREE.MeshStandardMaterial({
     name: 'tire',
-    color: 0x161618,
+    color: 0x151618,
     roughness: 0.92,
     metalness: 0.02,
     normalMap: isSoftwareGl ? null : textures.tireNormal,
-    normalScale: new THREE.Vector2(0.45, 0.45),
+    normalScale: new THREE.Vector2(0.72, 0.72),
     bumpMap: isSoftwareGl ? textures.tireBump : null,
-    bumpScale: 0.012,
-    envMapIntensity: 0.35,
+    bumpScale: 0.015,
+    envMapIntensity: 0.32,
   });
 
   const rimMat = new THREE.MeshStandardMaterial({
     name: 'rim',
-    color: 0x2a303a,
-    roughness: 0.24,
-    metalness: 0.88,
-    envMapIntensity: 1.25,
+    color: 0x2c3340,
+    roughness: 0.20,
+    metalness: 0.92,
+    envMapIntensity: 1.42,
   });
 
   const metalMat = new THREE.MeshStandardMaterial({
     name: 'metal',
-    color: 0xb8c2d0,
-    roughness: 0.20,
-    metalness: 0.92,
-    envMapIntensity: 1.35,
+    color: 0xc2ccd8,
+    roughness: 0.16,
+    metalness: 0.95,
+    envMapIntensity: 1.52,
   });
 
   const glassMat = isSoftwareGl
@@ -596,20 +614,21 @@ function resolveCarMaterial(
       ? new THREE.MeshStandardMaterial({
           name: 'body',
           color: livery.bodyColor,
-          roughness: 0.25,
-          metalness: 0.15,
-          envMapIntensity: 1.0,
+          roughness: 0.24,
+          metalness: 0.20,
+          envMapIntensity: 1.12,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'body',
           color: livery.bodyColor,
-          roughness: 0.25,
-          metalness: 0.15,
-          clearcoat: 0.6,
-          clearcoatRoughness: 0.2,
+          roughness: 0.22,
+          metalness: 0.22,
+          clearcoat: 0.92,
+          clearcoatRoughness: 0.12,
           ior: 1.5,
-          envMapIntensity: 1.0,
+          envMapIntensity: 1.25,
         });
+    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat);
     return { mat, owned: true };
   }
 
@@ -618,20 +637,21 @@ function resolveCarMaterial(
       ? new THREE.MeshStandardMaterial({
           name: 'secondary',
           color: livery.secondaryColor,
-          roughness: 0.28,
-          metalness: 0.15,
-          envMapIntensity: 0.95,
+          roughness: 0.26,
+          metalness: 0.18,
+          envMapIntensity: 1.05,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'secondary',
           color: livery.secondaryColor,
-          roughness: 0.28,
-          metalness: 0.15,
-          clearcoat: 0.6,
-          clearcoatRoughness: 0.2,
+          roughness: 0.25,
+          metalness: 0.20,
+          clearcoat: 0.85,
+          clearcoatRoughness: 0.15,
           ior: 1.5,
-          envMapIntensity: 0.95,
+          envMapIntensity: 1.15,
         });
+    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat);
     return { mat, owned: true };
   }
 
@@ -640,20 +660,21 @@ function resolveCarMaterial(
       ? new THREE.MeshStandardMaterial({
           name: 'accent',
           color: livery.accentColor,
-          roughness: 0.25,
-          metalness: 0.15,
-          envMapIntensity: 1.0,
+          roughness: 0.23,
+          metalness: 0.20,
+          envMapIntensity: 1.15,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'accent',
           color: livery.accentColor,
-          roughness: 0.25,
-          metalness: 0.15,
-          clearcoat: 0.6,
-          clearcoatRoughness: 0.2,
+          roughness: 0.21,
+          metalness: 0.22,
+          clearcoat: 0.92,
+          clearcoatRoughness: 0.11,
           ior: 1.5,
-          envMapIntensity: 1.0,
+          envMapIntensity: 1.28,
         });
+    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat);
     return { mat, owned: true };
   }
 
@@ -1130,14 +1151,16 @@ export function buildRealCarRig(
   bodyGroup.add(exhaustMesh);
   ownedDisposables.push(exhaustGlowMat);
 
-  const exhaustFlameMat = new THREE.MeshBasicMaterial({
-    color: 0xff9233,
-    transparent: true,
-    opacity: 0,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-  });
+  const exhaustFlameMat = isSoftwareGl
+    ? new THREE.MeshBasicMaterial({
+        color: 0xff9233,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      })
+    : createExhaustFlameMaterial();
   const exhaustFlameMesh = new THREE.Mesh(shared.flameGeo, exhaustFlameMat);
   exhaustFlameMesh.position.set(0, 0.52 * spec.bodyScale[1], -2.31 * spec.bodyScale[2]);
   exhaustFlameMesh.visible = false;
@@ -1543,18 +1566,26 @@ export function updateCarRigAnimation(
   }
 
   if (rig.brakeGlowMat) {
-    rig.brakeGlowMat.emissiveIntensity = brakeGlow * 5.2;
+    // Physically accurate carbon-carbon rotor blackbody thermal ramp: crimson -> cherry red -> blazing orange-gold
+    const g = Math.max(0, Math.min(1, brakeGlow));
+    rig.brakeGlowMat.emissive.setRGB(
+      1.0,
+      0.06 + g * g * 0.44,
+      0.01 + Math.max(0, g - 0.55) * 0.28
+    );
+    rig.brakeGlowMat.emissiveIntensity = g * 6.8;
   }
 
   if (rig.exhaustGlowMat) {
     const overrunPulse =
       braking && absSpeed > 32
-        ? 2.2 + Math.max(0, Math.sin(elapsed * 44)) * 2.8
+        ? 2.4 + Math.max(0, Math.sin(elapsed * 44)) * 3.1
         : ersActive && absSpeed > 25
-        ? 2.6 + Math.sin(elapsed * 52) * 0.7
+        ? 2.8 + Math.sin(elapsed * 52) * 0.8
         : absSpeed > 55
-        ? 0.85
+        ? 0.9
         : 0.12;
+    rig.exhaustGlowMat.emissive.setHex(ersActive && !braking ? 0x38bdf8 : 0xff6a1a);
     rig.exhaustGlowMat.emissiveIntensity = overrunPulse;
   }
 
@@ -1564,10 +1595,17 @@ export function updateCarRigAnimation(
     const flameIntensity = Math.max(overrunBurst, ersFlame * 0.85);
     if (flameIntensity > 0.08) {
       rig.exhaustFlameMesh.visible = true;
-      rig.exhaustFlameMat.opacity = Math.min(0.92, flameIntensity * 0.85);
-      rig.exhaustFlameMat.color.setHex(ersActive && !braking ? 0x66ccff : 0xff8c2b);
-      const lenScale = 0.65 + flameIntensity * 1.15;
-      rig.exhaustFlameMesh.scale.set(0.85 + flameIntensity * 0.3, 0.85 + flameIntensity * 0.3, lenScale);
+      const isErsPlume = ersActive && !braking;
+      if (rig.exhaustFlameMat instanceof THREE.ShaderMaterial) {
+        rig.exhaustFlameMat.uniforms.uTime.value = elapsed;
+        rig.exhaustFlameMat.uniforms.uIntensity.value = Math.min(1.0, flameIntensity);
+        rig.exhaustFlameMat.uniforms.uErsMode.value = isErsPlume ? 1.0 : 0.0;
+      } else {
+        rig.exhaustFlameMat.opacity = Math.min(0.92, flameIntensity * 0.85);
+        rig.exhaustFlameMat.color.setHex(isErsPlume ? 0x66ccff : 0xff8c2b);
+      }
+      const lenScale = 0.72 + flameIntensity * 1.25;
+      rig.exhaustFlameMesh.scale.set(0.88 + flameIntensity * 0.32, 0.88 + flameIntensity * 0.32, lenScale);
     } else {
       rig.exhaustFlameMesh.visible = false;
     }

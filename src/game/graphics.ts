@@ -147,12 +147,12 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
     bloomResolutionScale: 0.5,
     radialMotionBlur: true,
     sunLensGlare: true,
-    dynamicFloodlightCount: 2,
+    dynamicFloodlightCount: 3,
     carActionLight: true,
     skidMarks: true,
     volumetricFloodCones: true,
     wingtipVortices: true,
-    particleScale: 1.0,
+    particleScale: 1.1,
   },
   ultra: {
     id: 'ultra',
@@ -169,9 +169,9 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
     rivalShadows: true,
     sceneryShadows: true,
     postProcessing: true,
-    msaaSamples: 4,
+    msaaSamples: 8,
     mobileMsaaSamples: 0,
-    bloomScale: 1.05,
+    bloomScale: 1.08,
     bloomResolutionScale: 0.5,
     radialMotionBlur: true,
     sunLensGlare: true,
@@ -180,7 +180,7 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
     skidMarks: true,
     volumetricFloodCones: true,
     wingtipVortices: true,
-    particleScale: 1.5,
+    particleScale: 1.65,
   },
 };
 
@@ -318,7 +318,7 @@ export function createDynamicSkyEnvMap(
     sunPower = 12.0;
   }
 
-  const domeGeo = new THREE.SphereGeometry(60, 28, 18);
+  const domeGeo = new THREE.SphereGeometry(60, 48, 32);
   const domeMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     uniforms: {
@@ -351,15 +351,16 @@ export function createDynamicSkyEnvMap(
         vec3 col;
         if (d.y >= 0.0) {
           col = mix(uHorizon, uZenith, smoothstep(0.0, 0.68, d.y));
-          // Controlled automotive horizon reflection band for crisp clearcoat sheen without blow-out
-          float ribbon = exp(-pow((d.y - 0.045) * 14.0, 2.0));
-          col += uHorizonRibbon * ribbon * 0.5;
+          // Dual-band automotive horizon reflection ribbon for crisp clearcoat sweep along sidepods
+          float ribbon = exp(-pow((d.y - 0.048) * 15.0, 2.0));
+          float upperBand = exp(-pow((d.y - 0.22) * 8.0, 2.0));
+          col += uHorizonRibbon * (ribbon * 0.58 + upperBand * 0.16);
         } else {
-          // Ground bounce for balanced light/dark reflection contrast on curved sidepods
-          col = mix(uGround * 0.58, uGround, smoothstep(0.0, 0.42, -d.y));
+          // Ground bounce with dark tarmac horizon contrast for sculpted sidepod curves
+          col = mix(uGround * 0.52, uGround, smoothstep(0.0, 0.42, -d.y));
         }
         float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
-        col += uSunColor * (pow(sunDot, 12.0) * 0.50 + pow(sunDot, 150.0) * uSunPower);
+        col += uSunColor * (pow(sunDot, 10.0) * 0.54 + pow(sunDot, 160.0) * uSunPower);
         gl_FragColor = vec4(col, 1.0);
       }
     `,
@@ -369,72 +370,71 @@ export function createDynamicSkyEnvMap(
   disposables.push(domeGeo, domeMat);
 
   // Overhead stadium / sky light strips for crisp clearcoat paint reflections
-  const stripGeo = new THREE.PlaneGeometry(16, 2.4);
+  const stripGeo = new THREE.PlaneGeometry(18, 2.6);
   disposables.push(stripGeo);
   if (hasFloodBanks) {
     const floodCol =
       preset === 'night'
-        ? new THREE.Color(2.9, 3.2, 3.8)
-        : new THREE.Color(2.1, 1.7, 1.25);
+        ? new THREE.Color(3.2, 3.5, 4.1)
+        : new THREE.Color(2.25, 1.75, 1.28);
     const floodMat = new THREE.MeshBasicMaterial({ color: floodCol, side: THREE.DoubleSide });
     disposables.push(floodMat);
-    for (let i = 0; i < 6; i++) {
-      const ang = (i / 6) * Math.PI * 2;
+    for (let i = 0; i < 8; i++) {
+      const ang = (i / 8) * Math.PI * 2;
       const strip = new THREE.Mesh(stripGeo, floodMat);
-      strip.position.set(Math.cos(ang) * 26, 16, Math.sin(ang) * 26);
+      strip.position.set(Math.cos(ang) * 26, 15.5, Math.sin(ang) * 26);
       strip.lookAt(0, 0, 0);
       envScene.add(strip);
     }
     if (preset === 'night') {
-      const accentGeo = new THREE.PlaneGeometry(20, 4.5);
+      const accentGeo = new THREE.PlaneGeometry(22, 4.8);
       const cyanMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(0.28, 1.25, 1.85),
+        color: new THREE.Color(0.32, 1.35, 2.0),
         side: THREE.DoubleSide,
       });
       const warmMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(1.65, 0.85, 0.28),
+        color: new THREE.Color(1.75, 0.90, 0.30),
         side: THREE.DoubleSide,
       });
       disposables.push(accentGeo, cyanMat, warmMat);
       const a1 = new THREE.Mesh(accentGeo, cyanMat);
-      a1.position.set(34, 4.5, 0);
+      a1.position.set(34, 4.8, 0);
       a1.lookAt(0, 4, 0);
       const a2 = new THREE.Mesh(accentGeo, warmMat);
-      a2.position.set(-34, 4.5, 12);
+      a2.position.set(-34, 4.8, 12);
       a2.lookAt(0, 4, 0);
       envScene.add(a1, a2);
     }
   } else {
-    // Balanced sky softboxes for glossy car paint specular sweeps without over-brightening
+    // Balanced sky softboxes + horizon cloud strips for glossy clearcoat sweeps without over-brightening
     const skySoftboxMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.7, 1.76, 1.85),
+      color: new THREE.Color(1.85, 1.92, 2.02),
       side: THREE.DoubleSide,
     });
     disposables.push(skySoftboxMat);
-    for (let i = 0; i < 4; i++) {
-      const ang = (i / 4) * Math.PI * 2 + 0.35;
+    for (let i = 0; i < 6; i++) {
+      const ang = (i / 6) * Math.PI * 2 + 0.35;
       const strip = new THREE.Mesh(stripGeo, skySoftboxMat);
-      strip.position.set(Math.cos(ang) * 30, 21, Math.sin(ang) * 30);
+      strip.position.set(Math.cos(ang) * 30, 20, Math.sin(ang) * 30);
       strip.lookAt(0, 0, 0);
       envScene.add(strip);
     }
   }
 
-  const rt = pmrem.fromScene(envScene, 0.022);
+  const rt = pmrem.fromScene(envScene, 0.020);
   disposables.forEach((d) => d.dispose());
   pmrem.dispose();
   return rt.texture;
 }
 
 /**
- * Fused Single-Pass Forza Horizon 5 Optimal Visual Post-Processing Shader.
- * Calibrated to FH5 optimal reference values:
- * 1. SDR Brightness 50 / HDR Paper White 150 nits (rich skies, readable night/tunnels)
- * 2. HDR Saturation 118 (deep greens, dirt & metallic clearcoats without neon clipping)
- * 3. Zero-halo Contrast-Adaptive Sharpening (0.35 CAS) for crisp asphalt, lines & aero edges
- * 4. High SSAO local cavity/contact contrast (reuses the 4 CAS neighbor taps at zero extra bandwidth)
- * 5. Medium Lens Effects (controlled bloom & sun glare so sunsets never wash out road contrast)
- * 6. Motion Blur Off (or optional Short peripheral-only) + ACES Filmic + accurate sRGB output
+ * Fused Single-Pass Next-Gen Cinema Post-Processing Shader (FH5 / F1 25 calibrated):
+ * 1. Subtle distant tarmac heat-haze shimmer on warm/desert circuits (`uHeatHaze` + `uTime`)
+ * 2. AgX-inspired highlight desaturation roll-off blended with ACES Filmic tone mapping
+ * 3. Zero-halo Contrast-Adaptive Sharpening (0.35 CAS) for crisp asphalt, kerbs & aero wings
+ * 4. 8-Tap Dual-Ring Local SSAO / Micro-Cavity Grounding (4 cardinal + 4 diagonal taps on desktop)
+ * 5. Broadcast F1 anamorphic sun lens streak + dual optical aperture ghosts
+ * 6. Split-tone warm-sun/cool-shadow grading, smart vibrance & anti-banding filmic micro-dither
  */
 function createForzaFilmicShader(isMobile: boolean) {
   const blurSamples = isMobile ? 3 : 4;
@@ -442,6 +442,8 @@ function createForzaFilmicShader(isMobile: boolean) {
     uniforms: {
       tDiffuse: { value: null as THREE.Texture | null },
       uTexelSize: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
+      uTime: { value: 0.0 },
+      uHeatHaze: { value: 0.0 },
       uExposure: { value: 1.06 },
       uVignette: { value: 0.10 },
       uChromatic: { value: 0.0 },
@@ -451,7 +453,7 @@ function createForzaFilmicShader(isMobile: boolean) {
       uShadowLift: { value: 0.012 },
       uSaturation: { value: FH5_OPTIMAL_VISUAL_SETTINGS.hdrSaturation / 100 },
       uSharpness: { value: FH5_OPTIMAL_VISUAL_SETTINGS.sharpness },
-      uLocalAoStrength: { value: FH5_OPTIMAL_VISUAL_SETTINGS.ssaoQuality === 'high' ? 0.28 : 0.14 },
+      uLocalAoStrength: { value: FH5_OPTIMAL_VISUAL_SETTINGS.ssaoQuality === 'high' ? 0.34 : 0.16 },
       uWarmHighlights: { value: new THREE.Color(1.03, 1.01, 0.97) },
       uCoolShadows: { value: new THREE.Color(0.95, 0.98, 1.04) },
       uSunScreenPos: { value: new THREE.Vector2(0.5, 0.78) },
@@ -469,6 +471,8 @@ function createForzaFilmicShader(isMobile: boolean) {
     fragmentShader: /* glsl */ `
       uniform sampler2D tDiffuse;
       uniform vec2 uTexelSize;
+      uniform float uTime;
+      uniform float uHeatHaze;
       uniform float uExposure;
       uniform float uVignette;
       uniform float uChromatic;
@@ -487,8 +491,20 @@ function createForzaFilmicShader(isMobile: boolean) {
       uniform float uAspect;
       varying vec2 vUv;
 
-      // Narkowicz ACES Filmic tone mapping curve (vibrant sunlit highlights, rich non-muddy shadows)
+      float hashScreen(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+
+      // Hybrid AgX highlight desaturation roll-off + Narkowicz ACES Filmic curve
+      // Preserves crisp saturated midtone liveries while rolling bright solar/spark/floodlight
+      // peaks smoothly toward creamy filmic white without yellow/magenta channel clipping.
       vec3 acesFilmic(vec3 x) {
+        float peak = max(x.r, max(x.g, x.b));
+        float roll = smoothstep(1.35, 5.2, peak);
+        float avg = dot(x, vec3(0.2126, 0.7152, 0.0722));
+        x = mix(x, vec3(avg), roll * 0.42);
         const float a = 2.51;
         const float b = 0.03;
         const float c = 2.43;
@@ -504,7 +520,17 @@ function createForzaFilmicShader(isMobile: boolean) {
       }
 
       void main() {
-        vec2 centered = vUv - vec2(0.5, 0.48);
+        // 0. Delicate rising atmospheric tarmac heat-haze shimmer along the distant horizon band
+        vec2 sampleUv = vUv;
+        if (uHeatHaze > 0.001) {
+          float horizonBand = exp(-pow((vUv.y - 0.50) * 8.5, 2.0)) * (1.0 - smoothstep(0.32, 0.72, abs(vUv.x - 0.5) * 2.0));
+          float waveA = sin(vUv.x * 46.0 + uTime * 8.5) * cos(vUv.y * 62.0 - uTime * 11.2);
+          float waveB = sin(vUv.x * 84.0 - uTime * 13.4 + vUv.y * 28.0);
+          vec2 hazeOff = vec2((waveA * 0.65 + waveB * 0.35), waveA * 0.45) * uHeatHaze * horizonBand * 0.0014;
+          sampleUv = clamp(vUv + hazeOff, vec2(0.001), vec2(0.999));
+        }
+
+        vec2 centered = sampleUv - vec2(0.5, 0.48);
         float dist = length(centered);
 
         // 1. Optional Short peripheral motion blur (0.0 when Motion Blur = Off) + impact chromatic split
@@ -514,57 +540,62 @@ function createForzaFilmicShader(isMobile: boolean) {
 
         if (blurAmt > 0.0005) {
           vec2 dir = centered * blurAmt;
-          vec3 acc = texture2D(tDiffuse, vUv).rgb * 0.46;
+          vec3 acc = texture2D(tDiffuse, sampleUv).rgb * 0.46;
           ${
             blurSamples === 4
               ? `
-          acc += texture2D(tDiffuse, vUv - dir * 0.35).rgb * 0.22;
-          acc += texture2D(tDiffuse, vUv - dir * 0.72).rgb * 0.18;
-          acc += texture2D(tDiffuse, vUv - dir * 1.12).rgb * 0.14;
+          acc += texture2D(tDiffuse, sampleUv - dir * 0.35).rgb * 0.22;
+          acc += texture2D(tDiffuse, sampleUv - dir * 0.72).rgb * 0.18;
+          acc += texture2D(tDiffuse, sampleUv - dir * 1.12).rgb * 0.14;
           `
               : `
-          acc += texture2D(tDiffuse, vUv - dir * 0.45).rgb * 0.31;
-          acc += texture2D(tDiffuse, vUv - dir * 0.95).rgb * 0.23;
+          acc += texture2D(tDiffuse, sampleUv - dir * 0.45).rgb * 0.31;
+          acc += texture2D(tDiffuse, sampleUv - dir * 0.95).rgb * 0.23;
           `
           }
           rawCol = acc;
           if (uChromatic > 0.0002) {
             vec2 cOff = centered * dist * uChromatic;
-            rawCol.r = mix(rawCol.r, texture2D(tDiffuse, vUv + cOff).r, 0.65);
-            rawCol.b = mix(rawCol.b, texture2D(tDiffuse, vUv - cOff).b, 0.65);
+            rawCol.r = mix(rawCol.r, texture2D(tDiffuse, sampleUv + cOff).r, 0.65);
+            rawCol.b = mix(rawCol.b, texture2D(tDiffuse, sampleUv - cOff).b, 0.65);
           }
         } else if (uChromatic > 0.0002) {
           vec2 cOff = centered * dist * uChromatic;
-          rawCol.r = texture2D(tDiffuse, vUv + cOff).r;
-          rawCol.g = texture2D(tDiffuse, vUv).g;
-          rawCol.b = texture2D(tDiffuse, vUv - cOff).b;
+          rawCol.r = texture2D(tDiffuse, sampleUv + cOff).r;
+          rawCol.g = texture2D(tDiffuse, sampleUv).g;
+          rawCol.b = texture2D(tDiffuse, sampleUv - cOff).b;
         } else {
-          rawCol = texture2D(tDiffuse, vUv).rgb;
+          rawCol = texture2D(tDiffuse, sampleUv).rgb;
         }
 
-        // 2. Medium Lens Effects: subtle sun lens bloom & horizontal streak (zero hazy road washout)
+        // 2. Broadcast F1 Lens Effects: controlled solar halo, crisp anamorphic streak & dual aperture ghosts
         if (uSunGlare > 0.005) {
           vec2 dSun = vUv - uSunScreenPos;
           vec2 dSunAspect = vec2(dSun.x * uAspect, dSun.y);
           float sunDist = length(dSunAspect);
-          float softHalo = exp(-sunDist * 4.2) * 0.18;
-          float hotCore = exp(-sunDist * 16.0) * 0.32;
-          float streak = exp(-abs(dSun.y) * 52.0) * exp(-abs(dSun.x) * 3.2) * 0.18;
-          vec2 ghostPos = vec2(1.0) - uSunScreenPos;
-          float ghostDist = length(vec2((vUv.x - ghostPos.x) * uAspect, vUv.y - ghostPos.y));
-          float ghostOrb = smoothstep(0.16, 0.03, ghostDist) * 0.05;
-          rawCol += uSunColor * (softHalo + hotCore + streak + ghostOrb) * uSunGlare;
+          float softHalo = exp(-sunDist * 4.0) * 0.18;
+          float hotCore = exp(-sunDist * 16.5) * 0.34;
+          float streakMain = exp(-abs(dSun.y) * 58.0) * exp(-abs(dSun.x) * 2.8) * 0.22;
+          float streakBlue = exp(-abs(dSun.y) * 82.0) * exp(-abs(dSun.x) * 1.9) * 0.10;
+          vec2 ghostPos1 = vec2(1.0) - uSunScreenPos;
+          float ghostDist1 = length(vec2((vUv.x - ghostPos1.x) * uAspect, vUv.y - ghostPos1.y));
+          float ghostOrb1 = smoothstep(0.15, 0.03, ghostDist1) * 0.055;
+          vec2 ghostPos2 = mix(vec2(0.5), ghostPos1, 0.45);
+          float ghostDist2 = length(vec2((vUv.x - ghostPos2.x) * uAspect, vUv.y - ghostPos2.y));
+          float ghostRing = smoothstep(0.085, 0.06, ghostDist2) * smoothstep(0.03, 0.06, ghostDist2) * 0.04;
+          rawCol += uSunColor * (softHalo + hotCore + streakMain + ghostOrb1) * uSunGlare;
+          rawCol += vec3(0.48, 0.76, 1.0) * (streakBlue + ghostRing) * uSunGlare;
         }
 
-        // 3. 150-nit Paper White HDR Exposure & ACES Filmic Tone Mapping
+        // 3. 150-nit Paper White HDR Exposure & Hybrid AgX-ACES Filmic Tone Mapping
         vec3 col = acesFilmic(max(rawCol, vec3(0.0)) * uExposure);
 
-        // 4. Zero-Halo Contrast-Adaptive Sharpening (0.35 CAS) + High SSAO Local Cavity Contrast
+        // 4. Zero-Halo Contrast-Adaptive Sharpening (0.35 CAS) + 8-Tap Dual-Ring Local SSAO Grounding
         if (uSharpness > 0.001 || uLocalAoStrength > 0.001) {
-          vec3 n = acesFilmic(max(texture2D(tDiffuse, vUv + vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure);
-          vec3 s = acesFilmic(max(texture2D(tDiffuse, vUv - vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure);
-          vec3 e = acesFilmic(max(texture2D(tDiffuse, vUv + vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0)) * uExposure);
-          vec3 w = acesFilmic(max(texture2D(tDiffuse, vUv - vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0)) * uExposure);
+          vec3 n = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure);
+          vec3 s = acesFilmic(max(texture2D(tDiffuse, sampleUv - vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure);
+          vec3 e = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0)) * uExposure);
+          vec3 w = acesFilmic(max(texture2D(tDiffuse, sampleUv - vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0)) * uExposure);
 
           if (uSharpness > 0.001) {
             vec3 minRGB = min(col, min(min(n, s), min(e, w)));
@@ -580,9 +611,22 @@ function createForzaFilmicShader(isMobile: boolean) {
 
           if (uLocalAoStrength > 0.001) {
             float cLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-            float avgLuma = dot((n + s + e + w) * 0.25, vec3(0.2126, 0.7152, 0.0722));
-            float cavity = clamp((avgLuma - cLuma) * 2.2, 0.0, 0.35);
-            col *= 1.0 - cavity * uLocalAoStrength * (1.0 - smoothstep(0.42, 0.82, cLuma));
+            float fineAvg = dot((n + s + e + w) * 0.25, vec3(0.2126, 0.7152, 0.0722));
+            ${
+              isMobile
+                ? 'float avgLuma = fineAvg;'
+                : `
+            // Second wider 2.4px diagonal SSAO ring deepens tire-to-asphalt contact shadows & aero crevices
+            vec2 diag = uTexelSize * 2.4;
+            vec3 ne = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(diag.x, diag.y)).rgb, vec3(0.0)) * uExposure);
+            vec3 nw = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(-diag.x, diag.y)).rgb, vec3(0.0)) * uExposure);
+            vec3 se = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(diag.x, -diag.y)).rgb, vec3(0.0)) * uExposure);
+            vec3 sw = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(-diag.x, -diag.y)).rgb, vec3(0.0)) * uExposure);
+            float wideAvg = dot((ne + nw + se + sw) * 0.25, vec3(0.2126, 0.7152, 0.0722));
+            float avgLuma = fineAvg * 0.58 + wideAvg * 0.42;`
+            }
+            float cavity = clamp((avgLuma - cLuma) * 2.35, 0.0, 0.38);
+            col *= 1.0 - cavity * uLocalAoStrength * (1.0 - smoothstep(0.42, 0.84, cLuma));
           }
         }
 
@@ -606,8 +650,10 @@ function createForzaFilmicShader(isMobile: boolean) {
         float vig = 1.0 - smoothstep(0.50, 1.16, dist * 1.36) * uVignette;
         col *= vig;
 
-        // 7. Accurate linear -> sRGB output encoding
-        gl_FragColor = vec4(linearToSrgb(col), 1.0);
+        // 7. Accurate linear -> sRGB output encoding + subtle anti-banding filmic micro-dither
+        vec3 srgb = linearToSrgb(col);
+        float dither = (hashScreen(gl_FragCoord.xy + fract(uTime * 17.3)) - 0.5) * (1.35 / 255.0);
+        gl_FragColor = vec4(clamp(srgb + dither, 0.0, 1.0), 1.0);
       }
     `,
   };
@@ -654,7 +700,8 @@ export interface PostProcessingPipeline {
     trauma: number,
     sunScreenX?: number,
     sunScreenY?: number,
-    sunGlareStrength?: number
+    sunGlareStrength?: number,
+    elapsedSec?: number
   ) => void;
   dispose: () => void;
 }
@@ -698,7 +745,7 @@ export function createPostProcessingPipeline(
     const u = filmicPass.uniforms;
 
     u.uSharpness.value = visual.sharpness;
-    u.uLocalAoStrength.value = visual.ssaoQuality === 'high' ? 0.28 : 0.14;
+    u.uLocalAoStrength.value = visual.ssaoQuality === 'high' ? 0.34 : 0.16;
     u.uMidLift.value = Math.max(0.84, Math.min(1.12, 0.96 + sdrGammaOffset));
     u.uShadowLift.value = 0.012;
     u.uSaturation.value = visual.hdrSaturation / 100;
@@ -874,11 +921,24 @@ export function createPostProcessingPipeline(
       trauma: number,
       sunScreenX = 0.5,
       sunScreenY = 0.78,
-      sunGlareStrength = 0
+      sunGlareStrength = 0,
+      elapsedSec = 0
     ) => {
       if (!filmicPass) return;
       const cfg = GRAPHICS_PRESETS[quality];
       const u = filmicPass.uniforms;
+
+      u.uTime.value = elapsedSec;
+      const targetHaze =
+        activePreset === 'desert'
+          ? 0.85
+          : activePreset === 'golden'
+          ? 0.45
+          : activePreset === 'night'
+          ? 0.0
+          : 0.24;
+      const curHaze = u.uHeatHaze.value as number;
+      u.uHeatHaze.value = curHaze + (targetHaze - curHaze) * 0.1;
 
       // Subtle optical chromatic split only on hard impacts or ERS boost (zero blur during normal driving)
       const boostChrom = boostActive ? 0.0018 : 0;
@@ -902,7 +962,7 @@ export function createPostProcessingPipeline(
       const glareTarget =
         cfg.sunLensGlare && activePreset !== 'night'
           ? Math.max(0, Math.min(1, sunGlareStrength)) *
-            (activePreset === 'golden' ? 0.26 : 0.16) *
+            (activePreset === 'golden' ? 0.28 : 0.18) *
             lensGlareMult
           : 0;
       const curGlare = u.uSunGlare.value as number;

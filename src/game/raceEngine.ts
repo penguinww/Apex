@@ -2798,7 +2798,8 @@ export class ApexRaceEngine {
         this.cameraTrauma,
         sunScreenX,
         sunScreenY,
-        sunGlareStrength
+        sunGlareStrength,
+        this.elapsed
       );
       this.postFx.render();
 

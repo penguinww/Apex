@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { createHarborWaterMaterial, enhanceAsphaltMaterial } from './shaders';
+import {
+  createHarborWaterMaterial,
+  createVolumetricFloodConeMaterial,
+  enhanceAsphaltMaterial,
+  enhanceKerbMaterial,
+  enhanceTerrainMaterial,
+} from './shaders';
 import { createDynamicGantryBanner, type ProceduralTextureSet } from './textures';
 import {
   getTrackBounds,
@@ -259,10 +265,13 @@ export function buildTrackScenery(
   const groundMat = new THREE.MeshStandardMaterial({
     map: groundTex,
     bumpMap: !isStreet && !isDesert ? textures.grassBump : null,
-    bumpScale: !isStreet && !isDesert ? 0.04 : 0,
+    bumpScale: !isStreet && !isDesert ? 0.045 : 0,
     roughness: isStreet ? 0.88 : 0.96,
     metalness: isStreet ? 0.06 : 0,
   });
+  if (!isSoftwareGl) {
+    enhanceTerrainMaterial(groundMat, isStreet ? 'urban' : isDesert ? 'sand' : 'grass');
+  }
   const groundRadius = catalog.hasHarborWater ? waterInner + 4 : 4400;
   const groundGeo = new THREE.CircleGeometry(groundRadius, 56);
   groundGeo.rotateX(-Math.PI / 2);
@@ -355,7 +364,7 @@ export function buildTrackScenery(
     color: 0x2a2d32,
     map: textures.asphaltAlbedo,
     normalMap: isSoftwareGl ? null : textures.asphaltNormal,
-    normalScale: new THREE.Vector2(0.75, 0.75),
+    normalScale: new THREE.Vector2(0.90, 0.90),
     bumpMap: isSoftwareGl ? textures.asphaltBump : null,
     bumpScale: 0.02,
     roughnessMap: textures.asphaltRoughness,
@@ -384,7 +393,7 @@ export function buildTrackScenery(
     color: 0xeaecef,
     map: textures.kerbAlbedo,
     normalMap: isSoftwareGl ? null : textures.kerbNormal,
-    normalScale: new THREE.Vector2(0.85, 0.85),
+    normalScale: new THREE.Vector2(0.95, 0.95),
     bumpMap: isSoftwareGl ? textures.kerbBump : null,
     bumpScale: 0.04,
     roughness: 0.75,
@@ -394,6 +403,9 @@ export function buildTrackScenery(
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
+  if (!isSoftwareGl) {
+    enhanceKerbMaterial(kerbMat);
+  }
   const kerbTiles = Math.max(180, Math.round(trackLen / 14));
   const leftKerb = buildBeveledKerbStrip(group, track, -(halfW + 0.28), -kerbOuter, kerbMat, kerbTiles, true);
   const rightKerb = buildBeveledKerbStrip(group, track, halfW + 0.28, kerbOuter, kerbMat, kerbTiles, true);
@@ -628,13 +640,24 @@ export function buildTrackScenery(
   pitGroup.add(pitRoof);
 
   // Paddock Club Rooftop Glass Hospitality Pavilion & Cantilevered Tension Canopy Bays
-  const paddockClubGlassMat = new THREE.MeshStandardMaterial({
-    color: isNight ? 0x1e3b5c : 0x2a4a6a,
-    emissive: isNight ? new THREE.Color(0x60a5fa) : new THREE.Color(0x0d1b2a),
-    emissiveIntensity: isNight ? 0.95 : 0.14,
-    roughness: 0.14,
-    metalness: 0.68,
-  });
+  const paddockClubGlassMat = isSoftwareGl
+    ? new THREE.MeshStandardMaterial({
+        color: isNight ? 0x1e3b5c : 0x2a4a6a,
+        emissive: isNight ? new THREE.Color(0x60a5fa) : new THREE.Color(0x0d1b2a),
+        emissiveIntensity: isNight ? 0.95 : 0.14,
+        roughness: 0.14,
+        metalness: 0.68,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        color: isNight ? 0x1a3658 : 0x204264,
+        emissive: isNight ? new THREE.Color(0x74b4ff) : new THREE.Color(0x0b1a2a),
+        emissiveIntensity: isNight ? 1.15 : 0.16,
+        roughness: 0.08,
+        metalness: 0.48,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.06,
+        envMapIntensity: 1.68,
+      });
   const canopyWhiteMat = new THREE.MeshStandardMaterial({
     color: 0xe6ebf0,
     roughness: 0.55,
@@ -892,13 +915,24 @@ export function buildTrackScenery(
     transparent: true,
     opacity: 0.65,
   });
-  const vipGlassMat = new THREE.MeshStandardMaterial({
-    color: isNight ? 0x203b5c : 0x2b4b6b,
-    emissive: isNight ? new THREE.Color(0x60a5fa) : new THREE.Color(0x0b1622),
-    emissiveIntensity: isNight ? 1.15 : 0.14,
-    roughness: 0.12,
-    metalness: 0.68,
-  });
+  const vipGlassMat = isSoftwareGl
+    ? new THREE.MeshStandardMaterial({
+        color: isNight ? 0x203b5c : 0x2b4b6b,
+        emissive: isNight ? new THREE.Color(0x60a5fa) : new THREE.Color(0x0b1622),
+        emissiveIntensity: isNight ? 1.15 : 0.14,
+        roughness: 0.12,
+        metalness: 0.68,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        color: isNight ? 0x1c385a : 0x224668,
+        emissive: isNight ? new THREE.Color(0x74b4ff) : new THREE.Color(0x0a1624),
+        emissiveIntensity: isNight ? 1.25 : 0.16,
+        roughness: 0.08,
+        metalness: 0.48,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.06,
+        envMapIntensity: 1.65,
+      });
 
   const gsLat = isStreet ? 18.5 : 21.5;
   const candidateStands: Array<{ uPos: number; lateralDist: number; lengthZ: number; facingSign: number }> = [
@@ -1107,13 +1141,24 @@ export function buildTrackScenery(
     const skyDeckGeo = new THREE.BoxGeometry(skySpanW, 0.85, 4.6);
     const skyGlassGeo = new THREE.BoxGeometry(skySpanW - 3.6, 2.85, 4.1);
     const skyRoofGeo = new THREE.BoxGeometry(skySpanW + 1.8, 0.52, 5.4);
-    const skyGlassMat = new THREE.MeshStandardMaterial({
-      color: isNight ? 0x264b75 : 0x385e82,
-      emissive: isNight ? new THREE.Color(0x93c5fd) : new THREE.Color(0x0b1622),
-      emissiveIntensity: isNight ? 0.92 : 0.12,
-      roughness: 0.14,
-      metalness: 0.65,
-    });
+    const skyGlassMat = isSoftwareGl
+      ? new THREE.MeshStandardMaterial({
+          color: isNight ? 0x264b75 : 0x385e82,
+          emissive: isNight ? new THREE.Color(0x93c5fd) : new THREE.Color(0x0b1622),
+          emissiveIntensity: isNight ? 0.92 : 0.12,
+          roughness: 0.14,
+          metalness: 0.65,
+        })
+      : new THREE.MeshPhysicalMaterial({
+          color: isNight ? 0x224a78 : 0x2d5a82,
+          emissive: isNight ? new THREE.Color(0x93c5fd) : new THREE.Color(0x0b1622),
+          emissiveIntensity: isNight ? 1.05 : 0.14,
+          roughness: 0.08,
+          metalness: 0.45,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.05,
+          envMapIntensity: 1.72,
+        });
     const skyTowerMat = new THREE.MeshStandardMaterial({
       map: textures.concreteAlbedo,
       color: 0xd4dae2,
@@ -1306,25 +1351,19 @@ export function buildTrackScenery(
   const floodHeads = new THREE.InstancedMesh(floodHeadGeo, floodHeadMat, floodMax);
   floodPoles.castShadow = castSceneryShadows;
 
-  // Soft additive volumetric floodlight beams & glow halos for dramatic night/dusk stadium atmosphere
+  // Soft additive Fresnel-faded GLSL volumetric floodlight beams & glow halos for dramatic night/dusk stadium atmosphere
   let floodCones: THREE.InstancedMesh | null = null;
-  let floodConeMat: THREE.MeshBasicMaterial | null = null;
+  let floodConeCtrl: ReturnType<typeof createVolumetricFloodConeMaterial> | null = null;
   let floodHalos: THREE.InstancedMesh | null = null;
   let floodHaloMat: THREE.MeshBasicMaterial | null = null;
   if (enableVolumetricFloods) {
-    const coneGeo = new THREE.ConeGeometry(6.8, 15.5, 12, 1, true);
+    const coneGeo = new THREE.ConeGeometry(6.8, 16.0, 16, 1, true);
     // Align cone so tip is at origin and opens along +Z (matches dummy.lookAt toward track!)
     coneGeo.rotateX(-Math.PI / 2);
-    coneGeo.translate(0, 0, 7.75);
-    floodConeMat = new THREE.MeshBasicMaterial({
-      color: 0xfff0cc,
-      transparent: true,
-      opacity: isNight ? 0.085 : 0.0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    floodCones = new THREE.InstancedMesh(coneGeo, floodConeMat, floodMax);
+    coneGeo.translate(0, 0, 8.0);
+    floodConeCtrl = createVolumetricFloodConeMaterial(isNight);
+    floodConeCtrl.setOpacity(isNight ? 0.095 : 0.0);
+    floodCones = new THREE.InstancedMesh(coneGeo, floodConeCtrl.material, floodMax);
     floodCones.renderOrder = 4;
 
     const haloGeo = new THREE.PlaneGeometry(5.6, 5.6);
@@ -1339,7 +1378,7 @@ export function buildTrackScenery(
     });
     floodHalos = new THREE.InstancedMesh(haloGeo, floodHaloMat, floodMax);
     floodHalos.renderOrder = 5;
-    disposables.push(coneGeo, floodConeMat, haloGeo, floodHaloMat);
+    disposables.push(coneGeo, floodConeCtrl.material, haloGeo, floodHaloMat);
   }
 
   const floodLat = isStreet ? kerbOuter + 2.2 : track.barrierOffset + 2.5;
@@ -2382,9 +2421,9 @@ export function buildTrackScenery(
     },
     setFloodlights: (intensity: number) => {
       floodHeadMat.emissiveIntensity = intensity;
-      if (floodConeMat && floodCones) {
-        const coneAlpha = intensity > 1.5 ? Math.min(0.095, (intensity - 1.5) * 0.036) : 0;
-        floodConeMat.opacity = coneAlpha;
+      if (floodConeCtrl && floodCones) {
+        const coneAlpha = intensity > 1.5 ? Math.min(0.11, (intensity - 1.5) * 0.042) : 0;
+        floodConeCtrl.setOpacity(coneAlpha);
         floodCones.visible = coneAlpha > 0.005;
       }
       if (floodHaloMat && floodHalos) {
@@ -2396,6 +2435,9 @@ export function buildTrackScenery(
     update: (elapsed: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => {
       if (updateWater) {
         updateWater(elapsed, sunDir, fogColor);
+      }
+      if (floodConeCtrl) {
+        floodConeCtrl.update(elapsed);
       }
       updateLandmarks(elapsed);
     },
