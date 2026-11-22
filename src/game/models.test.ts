@@ -3,14 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import * as THREE from 'three';
+import { buildCircuitLandmarks } from './landmarks';
 import {
   WORLD_MODEL_MANIFEST,
   composeModelMatrix,
   fitModelScale,
   preloadWorldModels,
   type WorldModelKey,
+  type WorldModelLibrary,
   type WorldModelTemplate,
 } from './modelRegistry';
+import type { ProceduralTextureSet } from './textures';
+import { normalizeTrackData, type TrackData } from './track';
+import { TRACK_CATALOG } from './tracksCatalog';
+import { buildPreMadeGlbWorldProps } from './worldSceneryBuilder';
 
 const PUBLIC_DIR = path.resolve(process.cwd(), 'public');
 
@@ -116,4 +122,142 @@ test('preloadWorldModels resolves cleanly in headless Node test environment', as
   assert.equal(lib.totalCount, Object.keys(WORLD_MODEL_MANIFEST).length);
   assert.equal(typeof lib.get, 'function');
   assert.equal(typeof lib.has, 'function');
+});
+
+test('buildPreMadeGlbWorldProps and buildCircuitLandmarks construct full instanced GLB worlds across permanent, street, harbor, and night circuits', () => {
+  const unitGeo = new THREE.BoxGeometry(1, 1, 1);
+  const unitMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 });
+  const keys = Object.keys(WORLD_MODEL_MANIFEST) as WorldModelKey[];
+  const map = new Map<WorldModelKey, WorldModelTemplate>();
+  for (const key of keys) {
+    map.set(key, {
+      key,
+      category: 'structure',
+      parts: [
+        {
+          geometry: unitGeo,
+          material: unitMat,
+          localMatrix: new THREE.Matrix4(),
+          isLightEmissive: key.includes('lamp') || key.includes('light'),
+          isWindowEmissive: key.includes('skyscraper') || key.includes('building'),
+          isFoliage:
+            key.includes('tree') ||
+            key.includes('palm') ||
+            key.includes('pine') ||
+            key.includes('bush') ||
+            key.includes('shrub'),
+        },
+      ],
+      size: new THREE.Vector3(1.5, 2.0, 1.5),
+      radius: 1.5,
+    });
+  }
+  const mockLibrary: WorldModelLibrary = {
+    get: (k) => map.get(k) ?? null,
+    has: (k) => map.has(k),
+    keys: () => keys,
+    loadedCount: keys.length,
+    totalCount: keys.length,
+  };
+
+  const tex = new THREE.Texture();
+  const mockTextures = {
+    concreteAlbedo: tex,
+    concreteNormal: tex,
+    buildingDayAlbedo: tex,
+    buildingNightAlbedo: tex,
+    sponsorAlbedo: tex,
+    lightHalo: tex,
+  } as unknown as ProceduralTextureSet;
+
+  try {
+    for (const slug of ['silverstone', 'monaco', 'singapore']) {
+      const catalog = TRACK_CATALOG.find((c) => c.slug === slug);
+      assert.ok(catalog, `Missing catalog entry for ${slug}`);
+      const filePath = path.join(PUBLIC_DIR, 'assets', 'tracks', `${slug}.json`);
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Partial<TrackData>;
+      const track = normalizeTrackData(raw, slug);
+
+      const group = new THREE.Group();
+      const disposables: Array<{ dispose: () => void }> = [];
+      const floodlightPositions: Array<{ x: number; y: number; z: number }> = [];
+      const isStreet = catalog.kit === 'street' || catalog.hasStreetWalls;
+      const isNight = catalog.kit === 'night';
+
+      const glbRes = buildPreMadeGlbWorldProps({
+        group,
+        track,
+        catalog,
+        textures: mockTextures,
+        models: mockLibrary,
+        samples: track.samples,
+        groundY: -0.38,
+        startU: track.startLineU ?? 0,
+        kerbOuter: track.kerbOuter,
+        vergeOuter: track.barrierOffset + 6,
+        isStreet,
+        isNight,
+        isDesert: false,
+        isLowDetail: false,
+        isSoftwareGl: true,
+        quality: 'high',
+        castSceneryShadows: false,
+        enableVolumetricFloods: false,
+        disposables,
+        floodlightPositions,
+      });
+
+      const animateLandmarks = buildCircuitLandmarks(
+        group,
+        track,
+        catalog,
+        mockTextures,
+        -0.38,
+        disposables,
+        false,
+        mockLibrary
+      );
+
+      assert.ok(
+        group.getObjectByName('GLB_StartFinishGantry'),
+        `${slug}: missing GLB_StartFinishGantry`
+      );
+      assert.equal(glbRes.lightPodMats.length, 5, `${slug}: expected 5 FIA start light pods`);
+      assert.ok(
+        group.getObjectByName('Landmark_FIATimingTower'),
+        `${slug}: missing Landmark_FIATimingTower`
+      );
+      assert.ok(
+        group.getObjectByName('Landmark_FIAMedicalHelipad'),
+        `${slug}: missing Landmark_FIAMedicalHelipad`
+      );
+      assert.ok(
+        group.getObjectByName('Landmark_BroadcastCompound'),
+        `${slug}: missing Landmark_BroadcastCompound`
+      );
+      assert.ok(
+        group.getObjectByName(`HeroLandmark_${slug}`),
+        `${slug}: missing HeroLandmark_${slug}`
+      );
+      assert.ok(floodlightPositions.length >= 20, `${slug}: expected >= 20 floodlight anchors`);
+
+      let instancedCount = 0;
+      group.traverse((o) => {
+        if ((o as THREE.InstancedMesh).isInstancedMesh) instancedCount++;
+      });
+      assert.ok(
+        instancedCount >= 18,
+        `${slug}: expected >= 18 instanced GLB batches, got ${instancedCount}`
+      );
+
+      glbRes.setFloodlights(3.5);
+      glbRes.updateFloods(1.2);
+      animateLandmarks(1.2);
+      disposables.forEach((d) => d.dispose());
+    }
+  } finally {
+    tex.dispose();
+    unitGeo.dispose();
+    unitMat.dispose();
+  }
 });

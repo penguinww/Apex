@@ -23,13 +23,17 @@ import {
   type TrackSample,
 } from './track';
 import { buildCircuitLandmarks } from './landmarks';
+import type { WorldModelLibrary } from './modelRegistry';
 import type { TrackCatalogEntry } from './tracksCatalog';
+import { buildPreMadeGlbWorldProps } from './worldSceneryBuilder';
 
 export interface SceneryBuildOptions {
   sceneryShadows?: boolean;
   volumetricFloodCones?: boolean;
   quality?: 'medium' | 'high' | 'ultra';
   isMobile?: boolean;
+  /** Preloaded CC0 pre-made 3D GLB model library. When supplied, all discrete world objects use real .glb models. */
+  models?: WorldModelLibrary | null;
 }
 
 export interface SceneryRig {
@@ -983,7 +987,78 @@ export function buildTrackScenery(
   group.add(gridFrontBars, gridSideBars);
   disposables.push(gridStripGeo, gridSideGeo, gridMat);
 
-  // 4. FIA Start / Finish Gantry with Dynamic Track Banner & 5 Light Pods
+  // Universal Braking Distance Boards (150m, 100m, 50m) — always visible for cockpit/FOV braking references
+  if (track.brakingBoards.length > 0) {
+    const boardGeo = new THREE.BoxGeometry(1.5, 1.4, 0.16);
+    const boardPostGeo = new THREE.CylinderGeometry(0.06, 0.06, 1.8, 6);
+    const boardPostMat = new THREE.MeshStandardMaterial({
+      color: 0x262c34,
+      roughness: 0.42,
+      metalness: 0.72,
+    });
+    const boardMats: Record<string, THREE.MeshStandardMaterial> = {
+      '150': new THREE.MeshStandardMaterial({
+        map: createBoardTexture('150', '#f4f6f8', '#111418'),
+        roughness: 0.5,
+      }),
+      '100': new THREE.MeshStandardMaterial({
+        map: createBoardTexture('100', '#f4f6f8', '#111418'),
+        roughness: 0.5,
+      }),
+      '50': new THREE.MeshStandardMaterial({
+        map: createBoardTexture('50', '#dc0700', '#ffffff'),
+        roughness: 0.5,
+      }),
+    };
+    track.brakingBoards.forEach((bb) => {
+      const bs = sampleAt(bb.u, track);
+      const latBoard = isStreet ? kerbOuter + 0.55 : kerbOuter + 1.1;
+      const grp = new THREE.Group();
+      grp.position.set(bs.x + bs.rx * (bb.side * latBoard), bs.y, bs.z + bs.rz * (bb.side * latBoard));
+      grp.rotation.y = Math.atan2(bs.tx, bs.tz);
+      const post = new THREE.Mesh(boardPostGeo, boardPostMat);
+      post.position.y = 0.9;
+      const sign = new THREE.Mesh(boardGeo, boardMats[bb.label] ?? boardMats['100']);
+      sign.position.y = 1.65;
+      grp.add(post, sign);
+      group.add(grp);
+    });
+    disposables.push(boardGeo, boardPostGeo, boardPostMat, ...Object.values(boardMats));
+  }
+
+  let lightPodMats: THREE.MeshStandardMaterial[] = [];
+  let setFloodlightsImpl: (intensity: number) => void = () => {};
+  let updateFloodsImpl: (elapsed: number) => void = () => {};
+  let updateCrowdImpl: (elapsed: number) => void = () => {};
+
+  if (options.models && options.models.loadedCount > 0) {
+    const glbWorld = buildPreMadeGlbWorldProps({
+      group,
+      track,
+      catalog,
+      textures,
+      models: options.models,
+      samples,
+      groundY: GROUND_Y,
+      startU,
+      kerbOuter,
+      vergeOuter,
+      isStreet,
+      isNight,
+      isDesert,
+      isLowDetail,
+      isSoftwareGl,
+      quality,
+      castSceneryShadows,
+      enableVolumetricFloods,
+      disposables,
+      floodlightPositions,
+    });
+    lightPodMats = glbWorld.lightPodMats;
+    setFloodlightsImpl = glbWorld.setFloodlights;
+    updateFloodsImpl = glbWorld.updateFloods;
+  } else {
+  // 4. FIA Start / Finish Gantry with Dynamic Track Banner & 5 Light Pods (Headless/Preload Fallback)
   const gantryGroup = new THREE.Group();
   gantryGroup.position.set(s0.x, s0.y, s0.z);
   gantryGroup.rotation.y = startHeading;
@@ -1019,7 +1094,6 @@ export function buildTrackScenery(
   const podHousingGeo = new THREE.BoxGeometry(0.7, 1.35, 0.55);
   const lensGeo = new THREE.CylinderGeometry(0.2, 0.2, 0.12, 16);
   lensGeo.rotateX(Math.PI / 2);
-  const lightPodMats: THREE.MeshStandardMaterial[] = [];
 
   for (let i = 0; i < 5; i++) {
     const px = -2.8 + i * 1.4;
@@ -1961,40 +2035,6 @@ export function buildTrackScenery(
   group.add(walls, fencePanels, fencePosts);
   disposables.push(wallGeo, wallMat, fencePostGeo, fencePanelGeo, fencePanelMat);
 
-  // 9. Braking Distance Boards (150m, 100m, 50m)
-  if (track.brakingBoards.length > 0) {
-    const boardGeo = new THREE.BoxGeometry(1.5, 1.4, 0.16);
-    const boardPostGeo = new THREE.CylinderGeometry(0.06, 0.06, 1.8, 6);
-    const boardMats: Record<string, THREE.MeshStandardMaterial> = {
-      '150': new THREE.MeshStandardMaterial({
-        map: createBoardTexture('150', '#f4f6f8', '#111418'),
-        roughness: 0.5,
-      }),
-      '100': new THREE.MeshStandardMaterial({
-        map: createBoardTexture('100', '#f4f6f8', '#111418'),
-        roughness: 0.5,
-      }),
-      '50': new THREE.MeshStandardMaterial({
-        map: createBoardTexture('50', '#dc0700', '#ffffff'),
-        roughness: 0.5,
-      }),
-    };
-    track.brakingBoards.forEach((bb) => {
-      const bs = sampleAt(bb.u, track);
-      const latBoard = isStreet ? kerbOuter + 0.55 : kerbOuter + 1.1;
-      const grp = new THREE.Group();
-      grp.position.set(bs.x + bs.rx * (bb.side * latBoard), bs.y, bs.z + bs.rz * (bb.side * latBoard));
-      grp.rotation.y = Math.atan2(bs.tx, bs.tz);
-      const post = new THREE.Mesh(boardPostGeo, steelMat);
-      post.position.y = 0.9;
-      const sign = new THREE.Mesh(boardGeo, boardMats[bb.label] ?? boardMats['100']);
-      sign.position.y = 1.65;
-      grp.add(post, sign);
-      group.add(grp);
-    });
-    disposables.push(boardGeo, boardPostGeo, ...Object.values(boardMats));
-  }
-
   // 10. FIA Tecpro Barrier Blocks, Tyre Stacks, 96 Trackside Sponsor Hoardings, 20 Marshal Posts & Recovery Cranes
   if (!isStreet) {
     const tyreGeo = new THREE.TorusGeometry(0.52, 0.23, 8, 16);
@@ -2825,6 +2865,36 @@ export function buildTrackScenery(
     }
   }
 
+  // Fallback path floodlights & crowd shimmer bindings
+  setFloodlightsImpl = (intensity: number) => {
+    floodHeadMat.emissiveIntensity = intensity;
+    if (floodConeCtrl && floodCones) {
+      const coneAlpha = intensity > 1.5 ? Math.min(0.11, (intensity - 1.5) * 0.042) : 0;
+      floodConeCtrl.setOpacity(coneAlpha);
+      floodCones.visible = coneAlpha > 0.005;
+    }
+    if (floodHaloMat && floodHalos) {
+      const haloAlpha = intensity > 1.2 ? Math.min(0.76, (intensity - 1.2) * 0.3) : 0;
+      floodHaloMat.opacity = haloAlpha;
+      floodHalos.visible = haloAlpha > 0.01;
+    }
+  };
+  updateFloodsImpl = (elapsed: number) => {
+    if (floodConeCtrl) {
+      floodConeCtrl.update(elapsed);
+    }
+  };
+  const animateCrowd = !isLowDetail;
+  if (animateCrowd) {
+    crowdMat.emissive.setHex(isNight ? 0x26344a : 0x10141a);
+    crowdMat.emissiveIntensity = isNight ? 0.35 : 0.04;
+    updateCrowdImpl = (elapsed: number) => {
+      const flashPulse = Math.pow(0.5 + 0.5 * Math.sin(elapsed * 5.7) * Math.cos(elapsed * 9.1), 3);
+      crowdMat.emissiveIntensity = (isNight ? 0.3 : 0.04) + flashPulse * (isNight ? 0.28 : 0.06);
+    };
+  }
+  } // end else (fallback discrete scenery)
+
   // 12. Continuous Sculpted Horizon Terrain Ridge Ring (replaces flat low-poly spheres)
   const ridgeSegs = 96;
   const ridgeInner = Math.max(1150, bounds.span * 0.92);
@@ -2883,7 +2953,8 @@ export function buildTrackScenery(
     textures,
     GROUND_Y,
     disposables,
-    castSceneryShadows
+    castSceneryShadows,
+    options.models ?? null
   );
 
   // Freeze transform matrices on all static scenery & landmark nodes to avoid per-frame CPU matrix recomputation
@@ -2897,13 +2968,6 @@ export function buildTrackScenery(
     }
     obj.matrixAutoUpdate = false;
   });
-
-  // Subtle stadium crowd camera-flash & excitement shimmer on desktop High/Ultra
-  const animateCrowd = !isLowDetail;
-  if (animateCrowd) {
-    crowdMat.emissive.setHex(isNight ? 0x26344a : 0x10141a);
-    crowdMat.emissiveIntensity = isNight ? 0.35 : 0.04;
-  }
 
   return {
     group,
@@ -2924,17 +2988,7 @@ export function buildTrackScenery(
       }
     },
     setFloodlights: (intensity: number) => {
-      floodHeadMat.emissiveIntensity = intensity;
-      if (floodConeCtrl && floodCones) {
-        const coneAlpha = intensity > 1.5 ? Math.min(0.11, (intensity - 1.5) * 0.042) : 0;
-        floodConeCtrl.setOpacity(coneAlpha);
-        floodCones.visible = coneAlpha > 0.005;
-      }
-      if (floodHaloMat && floodHalos) {
-        const haloAlpha = intensity > 1.2 ? Math.min(0.76, (intensity - 1.2) * 0.3) : 0;
-        floodHaloMat.opacity = haloAlpha;
-        floodHalos.visible = haloAlpha > 0.01;
-      }
+      setFloodlightsImpl(intensity);
     },
     setTrackWetness: (wetness: number) => {
       const clamped = Math.max(0, Math.min(1, wetness));
@@ -2948,17 +3002,11 @@ export function buildTrackScenery(
       if (asphaltUniforms) {
         asphaltUniforms.uTime.value = elapsed;
       }
-      if (animateCrowd) {
-        // Subtle periodic stadium camera-flash & crowd shimmer pulse
-        const flashPulse = Math.pow(0.5 + 0.5 * Math.sin(elapsed * 5.7) * Math.cos(elapsed * 9.1), 3);
-        crowdMat.emissiveIntensity = (isNight ? 0.3 : 0.04) + flashPulse * (isNight ? 0.28 : 0.06);
-      }
+      updateCrowdImpl(elapsed);
       if (updateWater) {
         updateWater(elapsed, sunDir, fogColor);
       }
-      if (floodConeCtrl) {
-        floodConeCtrl.update(elapsed);
-      }
+      updateFloodsImpl(elapsed);
       updateLandmarks(elapsed);
     },
     dispose: () => {

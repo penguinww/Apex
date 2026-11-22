@@ -1,4 +1,12 @@
 import * as THREE from 'three';
+import {
+  buildInstancedModelBatch,
+  cloneModelInstance,
+  composeModelMatrix,
+  fitModelScale,
+  type WorldModelKey,
+  type WorldModelLibrary,
+} from './modelRegistry';
 import type { ProceduralTextureSet } from './textures';
 import { getTrackBounds, sampleAt, wrapU, type TrackData } from './track';
 import type { TrackCatalogEntry } from './tracksCatalog';
@@ -180,7 +188,8 @@ export function buildCircuitLandmarks(
   textures: ProceduralTextureSet,
   groundY: number,
   disposables: Array<{ dispose: () => void }>,
-  castShadows = false
+  castShadows = false,
+  models: WorldModelLibrary | null = null
 ): (elapsed: number) => void {
   const landmarkGroup = new THREE.Group();
   landmarkGroup.name = `Landmarks_${catalog.slug}`;
@@ -190,6 +199,7 @@ export function buildCircuitLandmarks(
   const bounds = getTrackBounds(track);
   const isNight = catalog.kit === 'night';
   const slug = catalog.slug;
+  const hasGlbModels = Boolean(models && models.loadedCount > 0);
 
   // Shared high-contrast PBR materials (reused across all landmarks for minimal shader binds)
   const steelMat = new THREE.MeshStandardMaterial({
@@ -300,42 +310,68 @@ export function buildCircuitLandmarks(
     tower.position.set(towerAnchor.x, groundY, towerAnchor.z);
     tower.rotation.y = towerAnchor.heading;
 
-    const coreGeo = new THREE.BoxGeometry(5.6, 23, 5.6);
-    const core = new THREE.Mesh(coreGeo, concreteMat);
-    core.position.y = 11.5;
-    tower.add(core);
+    const btTpl = hasGlbModels ? models!.get('banner_tower') : null;
+    const radTpl = hasGlbModels ? models!.get('radar_tower') : null;
+    const offTpl = hasGlbModels ? models!.get('pit_office_roof') : null;
 
-    const podGeo = new THREE.BoxGeometry(8.4, 4.6, 7.8);
-    const pod = new THREE.Mesh(podGeo, glassMat);
-    pod.position.y = 21.2;
-    tower.add(pod);
+    if (btTpl && offTpl) {
+      const baseClone = cloneModelInstance(btTpl, { castShadow: castShadows, isNight, disposables });
+      if (baseClone) {
+        baseClone.scale.copy(fitModelScale(btTpl, { width: 6.2, height: 19.5, depth: 6.2 }));
+        tower.add(baseClone);
+      }
+      const podClone = cloneModelInstance(offTpl, { castShadow: castShadows, isNight, disposables });
+      if (podClone) {
+        podClone.scale.copy(fitModelScale(offTpl, { width: 8.8, height: 5.2, depth: 8.2 }));
+        podClone.position.y = 19.2;
+        tower.add(podClone);
+      }
+      if (radTpl) {
+        const radClone = cloneModelInstance(radTpl, { castShadow: false, isNight, disposables });
+        if (radClone) {
+          radClone.scale.copy(fitModelScale(radTpl, { uniformHeight: 6.2 }));
+          radClone.position.y = 24.3;
+          tower.add(radClone);
+        }
+      }
+    } else {
+      const coreGeo = new THREE.BoxGeometry(5.6, 23, 5.6);
+      const core = new THREE.Mesh(coreGeo, concreteMat);
+      core.position.y = 11.5;
+      tower.add(core);
 
-    const roofGeo = new THREE.BoxGeometry(9.6, 0.75, 8.8);
-    const roof = new THREE.Mesh(roofGeo, darkSteelMat);
-    roof.position.y = 23.8;
-    tower.add(roof);
+      const podGeo = new THREE.BoxGeometry(8.4, 4.6, 7.8);
+      const pod = new THREE.Mesh(podGeo, glassMat);
+      pod.position.y = 21.2;
+      tower.add(pod);
 
-    const ledGeo = new THREE.BoxGeometry(2.6, 15.2, 0.35);
-    const ledMat = new THREE.MeshStandardMaterial({
-      color: 0x0c1118,
-      emissive: new THREE.Color(isNight ? 0x00e5ff : 0xff3024),
-      emissiveIntensity: isNight ? 1.9 : 0.9,
-      roughness: 0.2,
-    });
-    const ledPanel = new THREE.Mesh(ledGeo, ledMat);
-    ledPanel.position.set(0, 11.0, 2.95);
-    tower.add(ledPanel);
+      const roofGeo = new THREE.BoxGeometry(9.6, 0.75, 8.8);
+      const roof = new THREE.Mesh(roofGeo, darkSteelMat);
+      roof.position.y = 23.8;
+      tower.add(roof);
 
-    const mastGeo = new THREE.CylinderGeometry(0.12, 0.22, 7.2, 8);
-    const mast = new THREE.Mesh(mastGeo, steelMat);
-    mast.position.y = 27.6;
-    tower.add(mast);
+      const ledGeo = new THREE.BoxGeometry(2.6, 15.2, 0.35);
+      const ledMat = new THREE.MeshStandardMaterial({
+        color: 0x0c1118,
+        emissive: new THREE.Color(isNight ? 0x00e5ff : 0xff3024),
+        emissiveIntensity: isNight ? 1.9 : 0.9,
+        roughness: 0.2,
+      });
+      const ledPanel = new THREE.Mesh(ledGeo, ledMat);
+      ledPanel.position.set(0, 11.0, 2.95);
+      tower.add(ledPanel);
+
+      const mastGeo = new THREE.CylinderGeometry(0.12, 0.22, 7.2, 8);
+      const mast = new THREE.Mesh(mastGeo, steelMat);
+      mast.position.y = 27.6;
+      tower.add(mast);
+      disposables.push(coreGeo, podGeo, roofGeo, ledGeo, ledMat, mastGeo);
+    }
 
     landmarkGroup.add(tower);
-    disposables.push(coreGeo, podGeo, roofGeo, ledGeo, ledMat, mastGeo);
   }
 
-  // 1B. FIA Medical Center, Red-Cross Helipad & Parked Rescue Helicopter
+  // 1B. FIA Medical Center, Red-Cross Helipad & Intervention Fleet
   {
     const medAnchor = findClearLandmarkAnchor(track, startU - 0.04, 1, 52, 34);
     const medGroup = new THREE.Group();
@@ -343,18 +379,9 @@ export function buildCircuitLandmarks(
     medGroup.position.set(medAnchor.x, groundY, medAnchor.z);
     medGroup.rotation.y = medAnchor.heading;
 
-    const medHallGeo = new THREE.BoxGeometry(16, 6.2, 12);
-    const medHall = new THREE.Mesh(medHallGeo, whiteStuccoMat);
-    medHall.position.set(0, 3.1, -6);
-    medGroup.add(medHall);
-
-    const crossHGeo = new THREE.BoxGeometry(3.4, 1.0, 0.25);
-    const crossVGeo = new THREE.BoxGeometry(1.0, 3.4, 0.25);
-    const crossH = new THREE.Mesh(crossHGeo, accentRedMat);
-    crossH.position.set(0, 4.1, 0.15);
-    const crossV = new THREE.Mesh(crossVGeo, accentRedMat);
-    crossV.position.set(0, 4.1, 0.15);
-    medGroup.add(crossH, crossV);
+    const garTpl = hasGlbModels ? models!.get('pit_garage_closed') : null;
+    const ambTpl = hasGlbModels ? models!.get('medical_ambulance') : null;
+    const suvTpl = hasGlbModels ? models!.get('safety_suv') : null;
 
     // Circular Helipad + H marking
     const padGeo = new THREE.CylinderGeometry(7.2, 7.5, 0.35, 24);
@@ -367,41 +394,77 @@ export function buildCircuitLandmarks(
     const ring = new THREE.Mesh(ringGeo, goldMat);
     ring.position.set(0, 0.38, 9.5);
     medGroup.add(ring);
+    disposables.push(padGeo, ringGeo);
 
-    // Sleek FIA Medical Rescue Helicopter parked on the pad
-    const heliBodyGeo = new THREE.BoxGeometry(2.2, 1.9, 5.2);
-    const heliBody = new THREE.Mesh(heliBodyGeo, whiteStuccoMat);
-    heliBody.position.set(0, 1.6, 9.5);
-    const heliCabinGeo = new THREE.BoxGeometry(2.1, 1.1, 2.0);
-    const heliCabin = new THREE.Mesh(heliCabinGeo, glassMat);
-    heliCabin.position.set(0, 1.85, 11.4);
-    const heliTailGeo = new THREE.BoxGeometry(0.45, 0.55, 4.6);
-    const heliTail = new THREE.Mesh(heliTailGeo, accentRedMat);
-    heliTail.position.set(0, 1.9, 5.4);
-    const rotorGeo = new THREE.BoxGeometry(8.6, 0.08, 0.28);
-    const rotor1 = new THREE.Mesh(rotorGeo, darkSteelMat);
-    rotor1.position.set(0, 2.95, 9.5);
-    rotor1.rotation.y = 0.55;
-    const rotor2 = new THREE.Mesh(rotorGeo, darkSteelMat);
-    rotor2.position.set(0, 2.95, 9.5);
-    rotor2.rotation.y = 0.55 + Math.PI / 2;
-    medGroup.add(heliBody, heliCabin, heliTail, rotor1, rotor2);
+    if (garTpl && ambTpl) {
+      const hallClone = cloneModelInstance(garTpl, { castShadow: castShadows, isNight, disposables });
+      if (hallClone) {
+        hallClone.scale.copy(fitModelScale(garTpl, { width: 16, height: 6.4, depth: 12 }));
+        hallClone.position.set(0, 0, -6);
+        medGroup.add(hallClone);
+      }
+      const ambClone = cloneModelInstance(ambTpl, { castShadow: castShadows, isNight, disposables });
+      if (ambClone) {
+        ambClone.scale.copy(fitModelScale(ambTpl, { width: 2.3, height: 2.6, depth: 5.5 }));
+        ambClone.position.set(-4.5, 0, 2.5);
+        ambClone.rotation.y = 0.25;
+        medGroup.add(ambClone);
+      }
+      if (suvTpl) {
+        const suvClone = cloneModelInstance(suvTpl, { castShadow: castShadows, isNight, disposables });
+        if (suvClone) {
+          suvClone.scale.copy(fitModelScale(suvTpl, { width: 2.1, height: 1.75, depth: 4.8 }));
+          suvClone.position.set(4.5, 0, 2.5);
+          suvClone.rotation.y = -0.2;
+          medGroup.add(suvClone);
+        }
+      }
+    } else {
+      const medHallGeo = new THREE.BoxGeometry(16, 6.2, 12);
+      const medHall = new THREE.Mesh(medHallGeo, whiteStuccoMat);
+      medHall.position.set(0, 3.1, -6);
+      medGroup.add(medHall);
+
+      const crossHGeo = new THREE.BoxGeometry(3.4, 1.0, 0.25);
+      const crossVGeo = new THREE.BoxGeometry(1.0, 3.4, 0.25);
+      const crossH = new THREE.Mesh(crossHGeo, accentRedMat);
+      crossH.position.set(0, 4.1, 0.15);
+      const crossV = new THREE.Mesh(crossVGeo, accentRedMat);
+      crossV.position.set(0, 4.1, 0.15);
+      medGroup.add(crossH, crossV);
+
+      const heliBodyGeo = new THREE.BoxGeometry(2.2, 1.9, 5.2);
+      const heliBody = new THREE.Mesh(heliBodyGeo, whiteStuccoMat);
+      heliBody.position.set(0, 1.6, 9.5);
+      const heliCabinGeo = new THREE.BoxGeometry(2.1, 1.1, 2.0);
+      const heliCabin = new THREE.Mesh(heliCabinGeo, glassMat);
+      heliCabin.position.set(0, 1.85, 11.4);
+      const heliTailGeo = new THREE.BoxGeometry(0.45, 0.55, 4.6);
+      const heliTail = new THREE.Mesh(heliTailGeo, accentRedMat);
+      heliTail.position.set(0, 1.9, 5.4);
+      const rotorGeo = new THREE.BoxGeometry(8.6, 0.08, 0.28);
+      const rotor1 = new THREE.Mesh(rotorGeo, darkSteelMat);
+      rotor1.position.set(0, 2.95, 9.5);
+      rotor1.rotation.y = 0.55;
+      const rotor2 = new THREE.Mesh(rotorGeo, darkSteelMat);
+      rotor2.position.set(0, 2.95, 9.5);
+      rotor2.rotation.y = 0.55 + Math.PI / 2;
+      medGroup.add(heliBody, heliCabin, heliTail, rotor1, rotor2);
+      disposables.push(
+        medHallGeo,
+        crossHGeo,
+        crossVGeo,
+        heliBodyGeo,
+        heliCabinGeo,
+        heliTailGeo,
+        rotorGeo
+      );
+    }
 
     landmarkGroup.add(medGroup);
-    disposables.push(
-      medHallGeo,
-      crossHGeo,
-      crossVGeo,
-      padGeo,
-      ringGeo,
-      heliBodyGeo,
-      heliCabinGeo,
-      heliTailGeo,
-      rotorGeo
-    );
   }
 
-  // 1C. International TV Broadcast Compound + Parabolic Uplink Satellite Dishes
+  // 1C. International TV Broadcast Compound + Uplink Radar & Production Trucks
   {
     const tvAnchor = findClearLandmarkAnchor(track, startU + 0.075, 1, 58, 34);
     const tvGroup = new THREE.Group();
@@ -409,76 +472,147 @@ export function buildCircuitLandmarks(
     tvGroup.position.set(tvAnchor.x, groundY, tvAnchor.z);
     tvGroup.rotation.y = tvAnchor.heading;
 
-    const compoundGeo = new THREE.BoxGeometry(18, 5.4, 24);
-    const compound = new THREE.Mesh(compoundGeo, darkSteelMat);
-    compound.position.y = 2.7;
-    tvGroup.add(compound);
+    const truckTpl = hasGlbModels ? models!.get('paddock_truck') : null;
+    const radTpl = hasGlbModels ? models!.get('radar_tower') : null;
+    const genTpl = hasGlbModels ? models!.get('ph_generator') : null;
 
-    const dishPedGeo = new THREE.CylinderGeometry(0.35, 0.55, 2.8, 8);
-    const dishGeo = new THREE.SphereGeometry(2.4, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.44);
-    for (let d = -1; d <= 1; d++) {
-      const ped = new THREE.Mesh(dishPedGeo, steelMat);
-      ped.position.set(-4.5, 6.8, d * 7.2);
-      const dish = new THREE.Mesh(dishGeo, whiteStuccoMat);
-      dish.position.set(-4.5, 8.6, d * 7.2);
-      dish.rotation.x = Math.PI * 0.68;
-      dish.rotation.z = 0.25;
-      tvGroup.add(ped, dish);
+    if (truckTpl && radTpl) {
+      for (let d = -1; d <= 1; d++) {
+        const truckClone = cloneModelInstance(truckTpl, { castShadow: castShadows, isNight, disposables });
+        if (truckClone) {
+          truckClone.scale.copy(fitModelScale(truckTpl, { width: 3.0, height: 4.1, depth: 12.5 }));
+          truckClone.position.set(d * 5.2, 0, 0);
+          tvGroup.add(truckClone);
+        }
+        const radClone = cloneModelInstance(radTpl, { castShadow: false, isNight, disposables });
+        if (radClone) {
+          radClone.scale.copy(fitModelScale(radTpl, { uniformHeight: 7.4 }));
+          radClone.position.set(-8.5, 0, d * 7.2);
+          tvGroup.add(radClone);
+        }
+      }
+      if (genTpl) {
+        const genClone = cloneModelInstance(genTpl, { castShadow: false, isNight, disposables });
+        if (genClone) {
+          genClone.scale.copy(fitModelScale(genTpl, { uniformHeight: 1.4 }));
+          genClone.position.set(7.5, 0, 5.5);
+          tvGroup.add(genClone);
+        }
+      }
+    } else {
+      const compoundGeo = new THREE.BoxGeometry(18, 5.4, 24);
+      const compound = new THREE.Mesh(compoundGeo, darkSteelMat);
+      compound.position.y = 2.7;
+      tvGroup.add(compound);
+
+      const dishPedGeo = new THREE.CylinderGeometry(0.35, 0.55, 2.8, 8);
+      const dishGeo = new THREE.SphereGeometry(2.4, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.44);
+      for (let d = -1; d <= 1; d++) {
+        const ped = new THREE.Mesh(dishPedGeo, steelMat);
+        ped.position.set(-4.5, 6.8, d * 7.2);
+        const dish = new THREE.Mesh(dishGeo, whiteStuccoMat);
+        dish.position.set(-4.5, 8.6, d * 7.2);
+        dish.rotation.x = Math.PI * 0.68;
+        dish.rotation.z = 0.25;
+        tvGroup.add(ped, dish);
+      }
+      disposables.push(compoundGeo, dishPedGeo, dishGeo);
     }
 
     landmarkGroup.add(tvGroup);
-    disposables.push(compoundGeo, dishPedGeo, dishGeo);
   }
 
-  // 1D. Instanced Grand Prix FanZone Village & White Conical Paddock Marquees (2 draw calls total!)
+  // 1D. Instanced Grand Prix FanZone Village & Paddock Hospitality Marquees
   {
-    const tentBaseGeo = new THREE.BoxGeometry(7.2, 3.4, 7.2);
-    const tentRoofGeo = new THREE.ConeGeometry(5.6, 3.2, 4);
-    tentRoofGeo.rotateY(Math.PI / 4);
-
     const tentUs = [0.09, 0.21, 0.34, 0.48, 0.62, 0.77, 0.91];
-    const maxTents = tentUs.length * 4;
-    const tentBases = new THREE.InstancedMesh(tentBaseGeo, whiteStuccoMat, maxTents);
-    const tentRoofs = new THREE.InstancedMesh(tentRoofGeo, whiteStuccoMat, maxTents);
-    const roofTint = new THREE.Color();
-    const festivalPalette = [0xf8fafc, 0xfef3c7, 0xe0f2fe, 0xfee2e2];
-    const dummy = new THREE.Object3D();
-    let tCount = 0;
+    const tentLongTpl = hasGlbModels ? models!.get('tent_long') : null;
+    const tentRoofTpl = hasGlbModels ? models!.get('tent_roof') : null;
 
-    for (let i = 0; i < tentUs.length; i++) {
-      const side: -1 | 1 = i % 2 === 0 ? 1 : -1;
-      const anchor = findClearLandmarkAnchor(track, tentUs[i], side, 48, 30);
-      const cosH = Math.cos(anchor.heading);
-      const sinH = Math.sin(anchor.heading);
-      for (let k = 0; k < 4; k++) {
-        const localX = (k % 2 === 0 ? -5.5 : 5.5);
-        const localZ = (k < 2 ? -5.5 : 5.5);
-        const tx = anchor.x + cosH * localX + sinH * localZ;
-        const tz = anchor.z - sinH * localX + cosH * localZ;
+    if (tentLongTpl || tentRoofTpl) {
+      const longMats: THREE.Matrix4[] = [];
+      const roofMats: THREE.Matrix4[] = [];
+      const longScale = tentLongTpl ? fitModelScale(tentLongTpl, { width: 10.5, height: 4.8, depth: 7.4 }) : null;
+      const roofScale = tentRoofTpl ? fitModelScale(tentRoofTpl, { width: 8.6, height: 4.5, depth: 8.6 }) : null;
 
-        dummy.position.set(tx, groundY + 1.7, tz);
-        dummy.rotation.set(0, anchor.heading, 0);
-        dummy.scale.setScalar(1);
-        dummy.updateMatrix();
-        tentBases.setMatrixAt(tCount, dummy.matrix);
-
-        dummy.position.set(tx, groundY + 5.0, tz);
-        dummy.updateMatrix();
-        tentRoofs.setMatrixAt(tCount, dummy.matrix);
-        roofTint.setHex(festivalPalette[(i + k) % festivalPalette.length]);
-        tentRoofs.setColorAt(tCount, roofTint);
-        tCount++;
+      for (let i = 0; i < tentUs.length; i++) {
+        const side: -1 | 1 = i % 2 === 0 ? 1 : -1;
+        const anchor = findClearLandmarkAnchor(track, tentUs[i], side, 48, 30);
+        const cosH = Math.cos(anchor.heading);
+        const sinH = Math.sin(anchor.heading);
+        for (let k = 0; k < 4; k++) {
+          const localX = k % 2 === 0 ? -6.2 : 6.2;
+          const localZ = k < 2 ? -6.2 : 6.2;
+          const tx = anchor.x + cosH * localX + sinH * localZ;
+          const tz = anchor.z - sinH * localX + cosH * localZ;
+          if (k % 2 === 0 && longScale) {
+            longMats.push(composeModelMatrix(tx, groundY, tz, anchor.heading, longScale));
+          } else if (roofScale) {
+            roofMats.push(composeModelMatrix(tx, groundY, tz, anchor.heading, roofScale));
+          }
+        }
       }
+      if (tentLongTpl && longMats.length > 0) {
+        buildInstancedModelBatch(landmarkGroup, tentLongTpl, longMats, {
+          castShadow: castShadows,
+          isNight,
+          disposables,
+        });
+      }
+      if (tentRoofTpl && roofMats.length > 0) {
+        buildInstancedModelBatch(landmarkGroup, tentRoofTpl, roofMats, {
+          castShadow: castShadows,
+          isNight,
+          disposables,
+        });
+      }
+    } else {
+      const tentBaseGeo = new THREE.BoxGeometry(7.2, 3.4, 7.2);
+      const tentRoofGeo = new THREE.ConeGeometry(5.6, 3.2, 4);
+      tentRoofGeo.rotateY(Math.PI / 4);
+
+      const maxTents = tentUs.length * 4;
+      const tentBases = new THREE.InstancedMesh(tentBaseGeo, whiteStuccoMat, maxTents);
+      const tentRoofs = new THREE.InstancedMesh(tentRoofGeo, whiteStuccoMat, maxTents);
+      const roofTint = new THREE.Color();
+      const festivalPalette = [0xf8fafc, 0xfef3c7, 0xe0f2fe, 0xfee2e2];
+      const dummy = new THREE.Object3D();
+      let tCount = 0;
+
+      for (let i = 0; i < tentUs.length; i++) {
+        const side: -1 | 1 = i % 2 === 0 ? 1 : -1;
+        const anchor = findClearLandmarkAnchor(track, tentUs[i], side, 48, 30);
+        const cosH = Math.cos(anchor.heading);
+        const sinH = Math.sin(anchor.heading);
+        for (let k = 0; k < 4; k++) {
+          const localX = k % 2 === 0 ? -5.5 : 5.5;
+          const localZ = k < 2 ? -5.5 : 5.5;
+          const tx = anchor.x + cosH * localX + sinH * localZ;
+          const tz = anchor.z - sinH * localX + cosH * localZ;
+
+          dummy.position.set(tx, groundY + 1.7, tz);
+          dummy.rotation.set(0, anchor.heading, 0);
+          dummy.scale.setScalar(1);
+          dummy.updateMatrix();
+          tentBases.setMatrixAt(tCount, dummy.matrix);
+
+          dummy.position.set(tx, groundY + 5.0, tz);
+          dummy.updateMatrix();
+          tentRoofs.setMatrixAt(tCount, dummy.matrix);
+          roofTint.setHex(festivalPalette[(i + k) % festivalPalette.length]);
+          tentRoofs.setColorAt(tCount, roofTint);
+          tCount++;
+        }
+      }
+      tentBases.count = tCount;
+      tentRoofs.count = tCount;
+      tentBases.instanceMatrix.needsUpdate = true;
+      tentRoofs.instanceMatrix.needsUpdate = true;
+      if (tentRoofs.instanceColor) tentRoofs.instanceColor.needsUpdate = true;
+      tentBases.computeBoundingSphere();
+      tentRoofs.computeBoundingSphere();
+      landmarkGroup.add(tentBases, tentRoofs);
+      disposables.push(tentBaseGeo, tentRoofGeo);
     }
-    tentBases.count = tCount;
-    tentRoofs.count = tCount;
-    tentBases.instanceMatrix.needsUpdate = true;
-    tentRoofs.instanceMatrix.needsUpdate = true;
-    if (tentRoofs.instanceColor) tentRoofs.instanceColor.needsUpdate = true;
-    tentBases.computeBoundingSphere();
-    tentRoofs.computeBoundingSphere();
-    landmarkGroup.add(tentBases, tentRoofs);
-    disposables.push(tentBaseGeo, tentRoofGeo);
   }
 
   // =========================================================================
@@ -1566,39 +1700,70 @@ export function buildCircuitLandmarks(
     const waterStart = Math.max(175, outerReach + 92);
     const yachtCount = 18;
 
-    const hullGeo = new THREE.BoxGeometry(5.8, 2.6, 22);
-    const cabinGeo = new THREE.BoxGeometry(4.6, 2.4, 13);
-    const hullMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.22, metalness: 0.18 });
-    const cabinMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.15, metalness: 0.55 });
+    const yachtKeys: WorldModelKey[] = ['yacht_house', 'yacht_speed', 'yacht_sail'];
+    const yachtTpls = hasGlbModels ? yachtKeys.map((k) => models!.get(k)) : [];
+    const hasGlbYachts = yachtTpls.some(Boolean);
 
-    const hulls = new THREE.InstancedMesh(hullGeo, hullMat, yachtCount);
-    const cabins = new THREE.InstancedMesh(cabinGeo, cabinMat, yachtCount);
-    const dummy = new THREE.Object3D();
+    if (hasGlbYachts) {
+      const buckets: THREE.Matrix4[][] = [[], [], []];
+      for (let y = 0; y < yachtCount; y++) {
+        const ang = (y / yachtCount) * Math.PI * 2 + catalog.round * 0.21;
+        const dist = waterStart + 28 + (y % 4) * 32;
+        const x = bounds.centerX + Math.cos(ang) * dist;
+        const z = bounds.centerZ + Math.sin(ang) * dist;
+        const yaw = ang + Math.PI * 0.5 + ((y % 3) - 1) * 0.25;
+        const sc = 0.85 + (y % 3) * 0.24;
+        const kind = y % 3;
+        const tpl = yachtTpls[kind] ?? yachtTpls.find(Boolean)!;
+        const targetLen = (kind === 0 ? 22 : kind === 1 ? 16 : 19) * sc;
+        const scaleVec = fitModelScale(tpl, { uniformFootprint: targetLen });
+        buckets[kind].push(composeModelMatrix(x, groundY - 0.15, z, yaw, scaleVec));
+      }
+      for (let k = 0; k < 3; k++) {
+        const tpl = yachtTpls[k];
+        if (tpl && buckets[k].length > 0) {
+          buildInstancedModelBatch(landmarkGroup, tpl, buckets[k], {
+            castShadow: castShadows,
+            isNight,
+            disposables,
+          });
+        }
+      }
+    } else {
+      const hullGeo = new THREE.BoxGeometry(5.8, 2.6, 22);
+      const cabinGeo = new THREE.BoxGeometry(4.6, 2.4, 13);
+      const hullMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.22, metalness: 0.18 });
+      const cabinMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.15, metalness: 0.55 });
 
-    for (let y = 0; y < yachtCount; y++) {
-      const ang = (y / yachtCount) * Math.PI * 2 + catalog.round * 0.21;
-      const dist = waterStart + 28 + (y % 4) * 32;
-      const x = bounds.centerX + Math.cos(ang) * dist;
-      const z = bounds.centerZ + Math.sin(ang) * dist;
-      const yaw = ang + Math.PI * 0.5 + ((y % 3) - 1) * 0.25;
-      const sc = 0.85 + (y % 3) * 0.24;
+      const hulls = new THREE.InstancedMesh(hullGeo, hullMat, yachtCount);
+      const cabins = new THREE.InstancedMesh(cabinGeo, cabinMat, yachtCount);
+      const dummy = new THREE.Object3D();
 
-      dummy.position.set(x, groundY + 1.2 * sc, z);
-      dummy.rotation.set(0, yaw, 0);
-      dummy.scale.setScalar(sc);
-      dummy.updateMatrix();
-      hulls.setMatrixAt(y, dummy.matrix);
+      for (let y = 0; y < yachtCount; y++) {
+        const ang = (y / yachtCount) * Math.PI * 2 + catalog.round * 0.21;
+        const dist = waterStart + 28 + (y % 4) * 32;
+        const x = bounds.centerX + Math.cos(ang) * dist;
+        const z = bounds.centerZ + Math.sin(ang) * dist;
+        const yaw = ang + Math.PI * 0.5 + ((y % 3) - 1) * 0.25;
+        const sc = 0.85 + (y % 3) * 0.24;
 
-      dummy.position.set(x, groundY + 3.4 * sc, z);
-      dummy.updateMatrix();
-      cabins.setMatrixAt(y, dummy.matrix);
+        dummy.position.set(x, groundY + 1.2 * sc, z);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.setScalar(sc);
+        dummy.updateMatrix();
+        hulls.setMatrixAt(y, dummy.matrix);
+
+        dummy.position.set(x, groundY + 3.4 * sc, z);
+        dummy.updateMatrix();
+        cabins.setMatrixAt(y, dummy.matrix);
+      }
+      hulls.instanceMatrix.needsUpdate = true;
+      cabins.instanceMatrix.needsUpdate = true;
+      hulls.computeBoundingSphere();
+      cabins.computeBoundingSphere();
+      landmarkGroup.add(hulls, cabins);
+      disposables.push(hullGeo, cabinGeo, hullMat, cabinMat);
     }
-    hulls.instanceMatrix.needsUpdate = true;
-    cabins.instanceMatrix.needsUpdate = true;
-    hulls.computeBoundingSphere();
-    cabins.computeBoundingSphere();
-    landmarkGroup.add(hulls, cabins);
-    disposables.push(hullGeo, cabinGeo, hullMat, cabinMat);
   }
 
   if (castShadows) {
