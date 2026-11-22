@@ -4,6 +4,7 @@ interface LoadingScreenProps {
   subtitle: string;
   engineReady: boolean;
   modelLoaded: boolean;
+  worldModelsLoaded?: boolean;
   loadingTrack: boolean;
 }
 
@@ -21,6 +22,7 @@ export function LoadingScreen({
   subtitle,
   engineReady,
   modelLoaded,
+  worldModelsLoaded = false,
   loadingTrack,
 }: LoadingScreenProps) {
   return (
@@ -191,6 +193,15 @@ export function LoadingScreen({
             }`}
           >
             F1 CHASSIS {modelLoaded ? 'OK' : '…'}
+          </span>
+          <span
+            className={`rounded border px-2 py-0.5 ${
+              worldModelsLoaded
+                ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-300'
+                : 'border-amber-400/40 bg-amber-500/10 text-amber-300'
+            }`}
+          >
+            3D WORLD {worldModelsLoaded ? 'OK' : '…'}
           </span>
           <span
             className={`rounded border px-2 py-0.5 ${

@@ -1,15 +1,26 @@
+import { useState } from 'react';
 import {
+  Camera,
+  Eye,
+  EyeOff,
   Maximize2,
   Minimize2,
   Pause,
   RotateCcw,
+  SlidersHorizontal,
   Smartphone,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { TIRE_COMPOUNDS } from '../game/physics';
 import { formatRaceTime } from '../game/raceRules';
-import type { RaceHudSnapshot } from '../game/raceEngine';
+import {
+  CAMERA_MODE_LABELS,
+  MAX_BASE_FOV,
+  MIN_BASE_FOV,
+  isFirstPersonCamera,
+  type RaceHudSnapshot,
+} from '../game/raceEngine';
 
 interface RaceHudProps {
   snapshot: RaceHudSnapshot;
@@ -25,6 +36,10 @@ interface RaceHudProps {
   onToggleMuted: () => void;
   onTogglePause: () => void;
   onRestart: () => void;
+  onCycleCamera: () => void;
+  onChangeBaseFov: (deg: number) => void;
+  onToggleTransparentHalo: () => void;
+  onToggleMinimalHud: () => void;
 }
 
 const RPM_SEGMENTS = 12;
@@ -63,7 +78,13 @@ export function RaceHud({
   onToggleMuted,
   onTogglePause,
   onRestart,
+  onCycleCamera,
+  onChangeBaseFov,
+  onToggleTransparentHalo,
+  onToggleMinimalHud,
 }: RaceHudProps) {
+  const [fovDrawerOpen, setFovDrawerOpen] = useState(false);
+
   const showStartLights =
     snapshot.phase === 'countdown' || snapshot.lightsBannerTimer > 0;
   const activeRpmCount = Math.round(snapshot.rpmNorm * RPM_SEGMENTS);
@@ -77,18 +98,59 @@ export function RaceHud({
   const tireHex = getTireHealthColorHex(snapshot.tireHealth);
   const surfaceHighWear = snapshot.surface !== 'asphalt';
   const utilBtnSize = compactLandscape ? 'h-8 w-8' : 'h-9 w-9';
+  const isHelmetCam = snapshot.cameraMode === 'helmet';
+  const isFpv = isFirstPersonCamera(snapshot.cameraMode);
+  const camLabel = CAMERA_MODE_LABELS[snapshot.cameraMode];
 
   return (
     <div
       data-testid="race-hud"
+      data-camera-mode={snapshot.cameraMode}
+      data-minimal-hud={snapshot.minimalHud}
       className={`pointer-events-none absolute inset-0 z-10 flex flex-col justify-between ${
         compactLandscape
           ? 'pt-[max(0.375rem,env(safe-area-inset-top))] pb-[max(0.375rem,env(safe-area-inset-bottom))] pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))]'
           : 'p-2 sm:p-3.5'
       }`}
     >
+      {/* Ultra-Immersive F1 Helmet Visor Frame (active strictly in HELMET POV) */}
+      {isHelmetCam && (
+        <div
+          data-testid="helmet-visor-overlay"
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+        >
+          {/* Peripheral carbon helmet aperture & chin-bar shadow */}
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                'radial-gradient(ellipse 84% 72% at 50% 48%, transparent 56%, rgba(5, 8, 14, 0.42) 82%, rgba(3, 5, 10, 0.94) 100%)',
+            }}
+          />
+          {/* Top tinted polycarbonate brow sun-strip */}
+          <div
+            className="absolute inset-x-0 top-0 h-[11%]"
+            style={{
+              background:
+                'linear-gradient(180deg, rgba(6, 10, 18, 0.88) 0%, rgba(10, 22, 40, 0.32) 62%, transparent 100%)',
+            }}
+          />
+          {/* Subtle angled visor tear-off specular sheen */}
+          <div
+            className="absolute -top-10 -left-16 h-40 w-[55%] -rotate-6 opacity-35"
+            style={{
+              background:
+                'linear-gradient(115deg, transparent 10%, rgba(255,255,255,0.16) 46%, rgba(180,225,255,0.08) 54%, transparent 80%)',
+            }}
+          />
+          {/* Curved visor edge gasket line */}
+          <div className="absolute inset-[1.5%] rounded-[38px] border border-white/[0.06] shadow-[inset_0_0_50px_rgba(0,0,0,0.65)]" />
+        </div>
+      )}
+
       {/* Top Perimeter Row: Left Position/Lap + 2D Circuit Map | Center Start Lights | Right Timing/Utility */}
-      <div className="flex items-start justify-between gap-1.5 sm:gap-2">
+      <div className="relative z-10 flex items-start justify-between gap-1.5 sm:gap-2">
         {/* Top-Left Stack: Broadcast Position/Lap Strip + 2D Circuit Minimap */}
         <div className={`flex flex-col items-start ${compactLandscape ? 'gap-1' : 'gap-1.5'}`}>
           <div
@@ -123,7 +185,7 @@ export function RaceHud({
               </span>
             </div>
 
-            {!compactLandscape && (
+            {!compactLandscape && !snapshot.minimalHud && (
               <>
                 <div className="hidden h-5 w-px bg-white/12 lg:block" />
                 <div className="hidden max-w-[175px] truncate text-xs font-semibold tracking-wide text-slate-200 lg:block">
@@ -166,7 +228,8 @@ export function RaceHud({
             )}
           </div>
 
-          {/* 2D Circuit Minimap with Live Car Telemetry Dots */}
+          {/* 2D Circuit Minimap with Live Car Telemetry Dots (hidden in Minimal/Diegetic OLED mode) */}
+          {!snapshot.minimalHud && (
           <div
             data-testid="circuit-minimap"
             className={`flex items-center gap-2 rounded-lg border border-white/15 bg-[#0b0f16]/80 shadow-lg ${
@@ -270,6 +333,7 @@ export function RaceHud({
               </div>
             )}
           </div>
+          )}
         </div>
 
         {/* Top-Center: FIA 5-Red-Light Start Gantry + Launch RPM */}
@@ -356,9 +420,9 @@ export function RaceHud({
           </div>
         )}
 
-        {/* Top-Right: Live Lap Timer + Compact Utility Controls */}
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          {!compactLandscape && (
+        {/* Top-Right: Live Lap Timer + Camera / FOV / Utility Controls */}
+        <div className="relative flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {!compactLandscape && !snapshot.minimalHud && (
             <div className="hidden items-center gap-3 whitespace-nowrap rounded-md border border-white/15 bg-[#0b0f16]/86 px-3 py-1.5 shadow-lg lg:flex">
               <div className="text-right">
                 <div className="text-[9px] font-bold tracking-widest text-slate-400">LAP TIME</div>
@@ -380,6 +444,74 @@ export function RaceHud({
           )}
 
           <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5">
+            {/* 5-Camera POV Cycle Pill (COCKPIT / HELMET / T-CAM / NOSE / CHASE) */}
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="hud-camera-btn"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onCycleCamera();
+              }}
+              aria-label={`Camera View: ${camLabel} (click to cycle)`}
+              title={`Camera View: ${camLabel} [C]`}
+              className={`flex ${compactLandscape ? 'h-8 px-2' : 'h-9 px-2.5'} cursor-pointer items-center gap-1.5 rounded-md border text-[10px] font-bold tracking-wider transition-colors sm:text-xs ${
+                isFpv
+                  ? 'border-red-500/65 bg-red-600/20 text-red-100 hover:bg-red-600/30'
+                  : 'border-white/18 bg-[#0b0f16]/88 text-slate-200 hover:bg-[#192130] hover:text-white'
+              }`}
+            >
+              <Camera className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{camLabel}</span>
+            </button>
+
+            {/* Live FOV & Cockpit Options Quick Popover Trigger */}
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="hud-fov-btn"
+              aria-expanded={fovDrawerOpen}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setFovDrawerOpen((o) => !o);
+              }}
+              aria-label={`Field of View ${snapshot.baseFov} degrees`}
+              title={`FOV ${snapshot.baseFov}° ([ / ]) · Halo & HUD`}
+              className={`flex ${compactLandscape ? 'h-8 px-1.5' : 'h-9 px-2'} cursor-pointer items-center gap-1 rounded-md border font-telemetry text-[10px] font-bold tabular-nums transition-colors sm:text-xs ${
+                fovDrawerOpen
+                  ? 'border-cyan-400/75 bg-cyan-500/25 text-cyan-100'
+                  : 'border-white/18 bg-[#0b0f16]/88 text-slate-200 hover:bg-[#192130] hover:text-white'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{snapshot.baseFov}°</span>
+            </button>
+
+            {/* Minimal / Diegetic Cockpit OLED-Only HUD Toggle [H] */}
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="hud-minimal-btn"
+              aria-pressed={snapshot.minimalHud}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleMinimalHud();
+              }}
+              aria-label={snapshot.minimalHud ? 'Show Full 2D HUD' : 'Minimal Diegetic Cockpit HUD'}
+              title={snapshot.minimalHud ? 'Restore Full HUD [H]' : 'Diegetic Steering OLED HUD [H]'}
+              className={`flex ${utilBtnSize} cursor-pointer items-center justify-center rounded-md border transition-colors ${
+                snapshot.minimalHud
+                  ? 'border-amber-400/75 bg-amber-400/25 text-amber-200'
+                  : 'border-white/18 bg-[#0b0f16]/88 text-slate-200 hover:bg-[#192130] hover:text-white'
+              }`}
+            >
+              {snapshot.minimalHud ? (
+                <EyeOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Eye className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+
             {fullscreenSupported && (
               <button
                 type="button"
@@ -477,6 +609,65 @@ export function RaceHud({
               <Pause className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
+
+          {/* Floating FOV, Halo & Diegetic Cockpit Quick Popover */}
+          {fovDrawerOpen && (
+            <div
+              data-testid="hud-fov-popover"
+              className="pointer-events-auto absolute top-11 right-0 z-30 w-64 rounded-lg border border-white/18 bg-[#0b0f16]/94 p-3 shadow-2xl backdrop-blur-md"
+            >
+              <div className="flex items-center justify-between text-[11px] font-bold tracking-wider text-slate-200">
+                <span>BASE FOV [ / ]</span>
+                <span className="font-telemetry text-cyan-300 tabular-nums">{snapshot.baseFov}°</span>
+              </div>
+              <input
+                type="range"
+                min={MIN_BASE_FOV}
+                max={MAX_BASE_FOV}
+                step={1}
+                value={snapshot.baseFov}
+                onChange={(e) => onChangeBaseFov(Number(e.target.value))}
+                aria-label="Base Field of View"
+                className="mt-1.5 w-full accent-cyan-400"
+              />
+              <div className="mt-1 flex justify-between font-telemetry text-[9px] text-slate-400">
+                <span>55° SIM</span>
+                <span>74° STD</span>
+                <span>105° WIDE</span>
+              </div>
+
+              <div className="mt-2.5 flex items-center justify-between border-t border-white/10 pt-2 text-[11px]">
+                <span className="font-semibold text-slate-300">Halo Center Pillar</span>
+                <button
+                  type="button"
+                  data-testid="hud-halo-toggle"
+                  onClick={onToggleTransparentHalo}
+                  className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                    snapshot.transparentHalo
+                      ? 'border-cyan-400/70 bg-cyan-500/20 text-cyan-200'
+                      : 'border-white/18 bg-white/5 text-slate-300'
+                  }`}
+                >
+                  {snapshot.transparentHalo ? 'GHOST' : 'SOLID'}
+                </button>
+              </div>
+
+              <div className="mt-2 flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-slate-300">Cockpit HUD Mode [H]</span>
+                <button
+                  type="button"
+                  onClick={onToggleMinimalHud}
+                  className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                    snapshot.minimalHud
+                      ? 'border-amber-400/75 bg-amber-400/20 text-amber-200'
+                      : 'border-white/18 bg-white/5 text-slate-300'
+                  }`}
+                >
+                  {snapshot.minimalHud ? 'OLED ONLY' : 'FULL 2D'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -484,7 +675,7 @@ export function RaceHud({
       {(snapshot.launchNotice || snapshot.lapNotice) && (
         <div
           data-testid="hud-event-banner"
-          className={`mx-auto mt-1 rounded border border-white/20 bg-[#0b0f16]/90 px-3 py-0.5 text-center font-display font-bold tracking-widest text-amber-300 shadow-lg ${
+          className={`relative z-10 mx-auto mt-1 rounded border border-white/20 bg-[#0b0f16]/90 px-3 py-0.5 text-center font-display font-bold tracking-widest text-amber-300 shadow-lg ${
             compactLandscape ? 'text-[11px]' : 'px-4 py-1 text-xs sm:text-sm'
           }`}
         >
@@ -492,9 +683,10 @@ export function RaceHud({
         </div>
       )}
 
-      {/* Bottom Telemetry & Tire Strategy Pod: Centered cleanly between left & right touch controllers */}
+      {/* Bottom Telemetry & Tire Strategy Pod (hidden in Minimal/Diegetic OLED mode so player drives off the 3D Steering Wheel!) */}
+      {!snapshot.minimalHud ? (
       <div
-        className={`mx-auto flex w-fit flex-col items-center rounded-lg border border-white/16 bg-[#0b0f16]/88 shadow-xl ${
+        className={`relative z-10 mx-auto flex w-fit flex-col items-center rounded-lg border border-white/16 bg-[#0b0f16]/88 shadow-xl ${
           compactLandscape
             ? 'gap-0.5 px-2 py-1'
             : `gap-1 px-2.5 py-1.5 sm:px-3.5 sm:py-2 ${showTouchControls ? 'mb-0' : 'mb-1'}`
@@ -654,6 +846,11 @@ export function RaceHud({
           </div>
         </div>
       </div>
+      ) : (
+        <div className="relative z-10 mx-auto mb-1 rounded-full border border-white/12 bg-[#0b0f16]/65 px-2.5 py-0.5 font-telemetry text-[9px] tracking-widest text-slate-300">
+          DIEGETIC COCKPIT OLED · PRESS [H] FOR 2D HUD
+        </div>
+      )}
     </div>
   );
 }

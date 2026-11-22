@@ -86,8 +86,13 @@ import {
 } from './game/graphics';
 import {
   ApexRaceEngine,
+  CAMERA_MODE_LABELS,
+  CAMERA_MODE_ORDER,
+  MAX_BASE_FOV,
+  MIN_BASE_FOV,
   buildMinimapGeometry,
   type RaceHudSnapshot,
+  type ShowroomFocus,
 } from './game/raceEngine';
 import { formatRaceTime } from './game/raceRules';
 import type { AiDifficulty } from './game/rivals';
@@ -234,7 +239,7 @@ export default function App() {
   const careerResultRecordedRef = useRef<boolean>(false);
   const dbResultRecordedRef = useRef<boolean>(false);
 
-  // Automatically dismiss initial animated loop loading screen once 3D engine & F1 chassis finish loading
+  // Automatically dismiss initial animated loop loading screen once 3D engine, F1 chassis & world GLBs finish loading
   useEffect(() => {
     if (!initialBootLoading) return;
     if (bootError) {
@@ -242,7 +247,7 @@ export default function App() {
       return;
     }
     const elapsed = Date.now() - bootStartRef.current;
-    if (engineReady && snapshot.modelLoaded) {
+    if (engineReady && snapshot.modelLoaded && snapshot.worldModelsLoaded) {
       const remaining = Math.max(0, 1150 - elapsed);
       const timer = window.setTimeout(() => setInitialBootLoading(false), remaining);
       return () => window.clearTimeout(timer);
@@ -250,7 +255,7 @@ export default function App() {
     // Failsafe cap so slow/offline networks never trap the user on the loading screen
     const maxTimer = window.setTimeout(() => setInitialBootLoading(false), 5500);
     return () => window.clearTimeout(maxTimer);
-  }, [initialBootLoading, engineReady, snapshot.modelLoaded, bootError]);
+  }, [initialBootLoading, engineReady, snapshot.modelLoaded, snapshot.worldModelsLoaded, bootError]);
 
   // Auto-Fullscreen & Landscape Orientation Lock on open (+ guaranteed engage on first user interaction)
   useEffect(() => {
@@ -797,8 +802,10 @@ export default function App() {
     ? `Boot: UI ready · 3D error (${bootError})`
     : engineReady
     ? `Boot: UI ready · 3D ready · ${
-        snapshot.modelLoaded ? 'F1 GLB loaded' : 'Loading F1 GLB…'
-      } · 25 tracks · 22 rivals · ${TOTAL_CAREER_LADDER_RACES}-race career`
+        snapshot.modelLoaded ? 'F1 GLB' : 'Loading F1…'
+      } · ${
+        snapshot.worldModelsLoaded ? '55 World GLBs' : 'Streaming 3D World…'
+      } · 25 tracks · ${CAMERA_MODE_LABELS[snapshot.cameraMode]} POV (${snapshot.baseFov}° FOV)`
     : 'Boot: UI ready · Starting 3D engine…';
 
   // Stage container supports 90° manual landscape rotation on portrait phones so WebGL, HUD,
@@ -859,24 +866,24 @@ export default function App() {
           id="gl"
           ref={canvasMountRef}
           data-testid="race-canvas-mount"
-          className="absolute inset-0 h-full w-full"
+          className={`absolute inset-0 h-full w-full ${snapshot.phase === 'title' ? 'cursor-grab active:cursor-grabbing' : ''}`}
         />
 
-        {/* TITLE SCREEN OVERLAY (Stage 1 UI — all buttons bound immediately before 3D init) */}
+        {/* TITLE SCREEN OVERLAY — Pointer-transparent center/right lets players drag-orbit & zoom the live 3D Showroom! */}
         {snapshot.phase === 'title' && (
           <div
             data-testid="title-screen"
-            className={`mobile-scroll absolute inset-0 z-20 flex flex-col justify-between gap-2 bg-gradient-to-r from-[#070a0f]/90 via-[#070a0f]/45 to-transparent ${
+            className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between gap-2 bg-gradient-to-r from-[#070a0f]/78 via-[#070a0f]/24 to-transparent ${
               isCompactLandscape
                 ? 'pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))]'
                 : 'p-3 sm:p-5'
             }`}
           >
-            {/* Top-Left Lockup & Compact Setup Card + Top-Right Utility Controls */}
+            {/* Top-Left Lockup & Compact Translucent Setup Card + Top-Right Utility Controls */}
             <div className="flex items-start justify-between gap-2">
               <div
-                className={`flex w-full flex-col items-start ${
-                  isCompactLandscape ? 'max-w-[496px] gap-1.5' : 'max-w-[536px] gap-2'
+                className={`pointer-events-auto mobile-scroll flex max-h-[82dvh] w-full flex-col items-start ${
+                  isCompactLandscape ? 'max-w-[476px] gap-1.5' : 'max-w-[504px] gap-2'
                 }`}
               >
                 <div className="flex items-center gap-2.5 sm:gap-3">
@@ -907,9 +914,9 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Compact Pre-Race Setup Card */}
+                {/* Compact Translucent Glass Pre-Race Setup Card */}
                 <div
-                  className={`w-full rounded-lg border border-white/15 bg-[#0c1017]/92 shadow-2xl ${
+                  className={`w-full rounded-lg border border-white/15 bg-[#0b1018]/80 shadow-2xl backdrop-blur-md ${
                     isCompactLandscape ? 'p-2' : 'p-3'
                   }`}
                 >
@@ -1127,7 +1134,7 @@ export default function App() {
               </div>
 
               {/* Top-Right Utility: Database Records + Fullscreen + Graphics Quality + Lobby Music + Rotate buttons */}
-              <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+              <div className="pointer-events-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   data-testid="database-hub-btn"
@@ -1233,16 +1240,46 @@ export default function App() {
               </div>
             </div>
 
-            {/* Bottom Row: Controls Hint + Boot Status Line */}
-            <div className="flex shrink-0 flex-col items-center gap-0.5 text-center">
-              {!isCompactLandscape && (
-                <div className="text-xs font-medium tracking-wide text-slate-200 [text-shadow:0_1px_4px_rgba(0,0,0,0.95)]">
-                  A/D or ◀/▶ Steer · W/▲ Gas · S/▼ Brake · Space Boost (ERS) · P Pause
+            {/* Bottom Row: 3D Showroom Camera Focus Strip + Controls Hint + Boot Status Line */}
+            <div className="flex shrink-0 flex-col gap-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="hidden text-xs font-medium tracking-wide text-slate-200 [text-shadow:0_1px_4px_rgba(0,0,0,0.95)] lg:block">
+                  A/D Steer · W/S Gas/Brake · Space ERS · C Camera (5 FOV Views) · [ ] FOV · H Cockpit OLED HUD · P Pause
                 </div>
-              )}
+                <div
+                  data-testid="showroom-camera-bar"
+                  className="pointer-events-auto ml-auto flex items-center gap-1 rounded-md border border-white/15 bg-[#0b1018]/80 px-1.5 py-1 shadow-lg backdrop-blur-md"
+                >
+                  <span className="hidden px-1.5 font-telemetry text-[9px] font-bold tracking-widest text-slate-400 uppercase sm:inline">
+                    3D SHOWROOM
+                  </span>
+                  {(
+                    [
+                      { id: 'hero', label: 'Hero' },
+                      { id: 'wheels', label: 'Wheels' },
+                      { id: 'cockpit', label: 'Cockpit' },
+                      { id: 'grid', label: 'Grid' },
+                    ] as Array<{ id: ShowroomFocus; label: string }>
+                  ).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => engineRef.current?.setShowroomFocus(preset.id)}
+                      className="cursor-pointer rounded border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-bold tracking-wider text-slate-200 uppercase transition-colors hover:border-red-500/60 hover:bg-red-600/20 hover:text-white"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  {!isCompactLandscape && (
+                    <span className="hidden border-l border-white/12 pl-2 pr-1 font-telemetry text-[9px] text-slate-400 md:inline">
+                      Drag to Orbit · Scroll Zoom
+                    </span>
+                  )}
+                </div>
+              </div>
               <div
                 data-testid="boot-status"
-                className={`font-telemetry text-[10px] tracking-wide [text-shadow:0_1px_3px_rgba(0,0,0,0.95)] ${
+                className={`text-center font-telemetry text-[10px] tracking-wide [text-shadow:0_1px_3px_rgba(0,0,0,0.95)] ${
                   bootError ? 'text-red-400' : 'text-slate-300/90'
                 }`}
               >
@@ -1325,6 +1362,10 @@ export default function App() {
               onToggleMuted={() => engineRef.current?.toggleMuted()}
               onTogglePause={() => engineRef.current?.togglePause()}
               onRestart={() => engineRef.current?.restartRace()}
+              onCycleCamera={() => engineRef.current?.toggleCameraMode()}
+              onChangeBaseFov={(deg) => engineRef.current?.setBaseFov(deg)}
+              onToggleTransparentHalo={() => engineRef.current?.toggleTransparentHalo()}
+              onToggleMinimalHud={() => engineRef.current?.toggleMinimalHud()}
             />
             <MobileController
               visible={showTouchControls}
@@ -1358,8 +1399,84 @@ export default function App() {
                 {snapshot.tireStatus})
               </p>
 
-              {/* Control & AI Preferences */}
+              {/* Control, Camera/FOV & AI Preferences */}
               <div className="mt-4 space-y-2.5 border-t border-b border-white/10 py-3">
+                {/* 5-Camera POV Selector */}
+                <div className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-300">Camera POV [C]</span>
+                    <span className="font-telemetry text-[10px] font-bold text-red-300">
+                      {CAMERA_MODE_LABELS[snapshot.cameraMode]}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-0.5 rounded border border-white/15 bg-[#151c27] p-0.5">
+                    {CAMERA_MODE_ORDER.map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        data-testid={`pause-cam-${mode}`}
+                        onClick={() => engineRef.current?.setCameraMode(mode)}
+                        className={`cursor-pointer rounded px-1 py-1 text-[10px] font-bold transition-colors ${
+                          snapshot.cameraMode === mode
+                            ? 'bg-[#dc0700] text-white'
+                            : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        {CAMERA_MODE_LABELS[mode]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Live Base FOV Slider (55°–105°) */}
+                <div className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-300">Base FOV [ / ]</span>
+                    <span className="font-telemetry font-bold text-cyan-300 tabular-nums">
+                      {snapshot.baseFov}°
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={MIN_BASE_FOV}
+                    max={MAX_BASE_FOV}
+                    step={1}
+                    value={snapshot.baseFov}
+                    onChange={(e) => engineRef.current?.setBaseFov(Number(e.target.value))}
+                    aria-label="Base Field of View"
+                    className="w-full accent-cyan-400"
+                  />
+                </div>
+
+                {/* Cockpit Halo Pillar & Diegetic HUD */}
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-300">Cockpit Options</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.toggleTransparentHalo()}
+                      className={`cursor-pointer rounded border px-2 py-1 text-[10px] font-bold ${
+                        snapshot.transparentHalo
+                          ? 'border-cyan-400/70 bg-cyan-500/20 text-cyan-200'
+                          : 'border-white/15 bg-[#151c27] text-slate-300'
+                      }`}
+                    >
+                      Halo: {snapshot.transparentHalo ? 'Ghost' : 'Solid'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.toggleMinimalHud()}
+                      className={`cursor-pointer rounded border px-2 py-1 text-[10px] font-bold ${
+                        snapshot.minimalHud
+                          ? 'border-amber-400/70 bg-amber-400/20 text-amber-200'
+                          : 'border-white/15 bg-[#151c27] text-slate-300'
+                      }`}
+                    >
+                      HUD: {snapshot.minimalHud ? 'OLED' : 'Full'}
+                    </button>
+                  </div>
+                </div>
+
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-slate-300">Touch Steer Mode</span>
                   <div className="flex rounded border border-white/15 bg-[#151c27] p-0.5">
@@ -1748,15 +1865,16 @@ export default function App() {
           title={
             snapshot.loadingTrack
               ? `Loading ${snapshot.circuitName}`
-              : 'Preparing Starting Grid'
+              : 'Preparing 3D Pit Lane & Starting Grid'
           }
           subtitle={
             snapshot.loadingTrack
               ? `${snapshot.grandPrix} · ${snapshot.city}, ${snapshot.country}`
-              : 'Compiling PBR Shaders · Streaming F1 3D Chassis · Calibrating Telemetry'
+              : 'Streaming 55 Pre-Made 3D World GLBs · F1 Chassis · Cockpit Telemetry'
           }
           engineReady={engineReady}
           modelLoaded={snapshot.modelLoaded}
+          worldModelsLoaded={snapshot.worldModelsLoaded}
           loadingTrack={snapshot.loadingTrack}
         />
       </div>
