@@ -427,6 +427,50 @@ test('All 22 downloaded racing audio samples exist in public/audio with valid RI
   }
 });
 
+test('Spatial rival Doppler math, stereo panning, distance attenuation, and F1AudioEngine camera/reverb APIs work cleanly', async () => {
+  const {
+    F1AudioEngine,
+    computeDistanceAttenuation,
+    computeDopplerPitchRatio,
+    computeSpatialStereoPan,
+  } = await import('./audio');
+
+  // Approaching rival (closing at 80 m/s) shifts pitch UP; receding shifts pitch DOWN
+  const approachPitch = computeDopplerPitchRatio(0, 0, 0, 20, 0, 40, 0, -60);
+  const recedePitch = computeDopplerPitchRatio(0, 0, 0, 20, 0, -40, 0, -60);
+  const parallelPitch = computeDopplerPitchRatio(0, 0, 0, 50, 5, 0, 0, 50);
+  assert.ok(approachPitch > 1.15, `Expected approaching Doppler ratio > 1.15, got ${approachPitch}`);
+  assert.ok(recedePitch < 0.85, `Expected receding Doppler ratio < 0.85, got ${recedePitch}`);
+  assert.ok(Math.abs(parallelPitch - 1.0) < 0.01, `Expected parallel matching-speed Doppler ~1.0, got ${parallelPitch}`);
+
+  // Stereo pan matches heading=0 (+Z forward => -X right, +X left)
+  const panRight = computeSpatialStereoPan(0, 0, 0, -15, 0);
+  const panLeft = computeSpatialStereoPan(0, 0, 0, 15, 0);
+  assert.ok(panRight > 0.9, `Expected right-side source pan > 0.9, got ${panRight}`);
+  assert.ok(panLeft < -0.9, `Expected left-side source pan < -0.9, got ${panLeft}`);
+
+  // Distance rolloff decreases monotonically and reaches 0 beyond maxDist
+  assert.ok(computeDistanceAttenuation(10) > computeDistanceAttenuation(45));
+  assert.equal(computeDistanceAttenuation(120), 0);
+
+  // Headless Node safety check on F1AudioEngine methods
+  const audio = new F1AudioEngine();
+  audio.setLowPowerMode(false);
+  audio.setCameraMode('tcam');
+  assert.equal(audio.getCameraMode(), 'tcam');
+  audio.setEnvironmentReverb(0.75);
+  audio.updateEngine(0.92, 1, 7, 82, 0.2, 'kerb', true, true, {
+    brake: 0,
+    brakeGlow: 0.4,
+    brakeLockup: 0.1,
+    revLimiterActive: false,
+    engineLoad: 0.95,
+    wheelSurfaces: ['asphalt', 'kerb', 'asphalt', 'kerb'],
+  });
+  audio.updateRivalsAudio(0, 0, 0, 60, 0, [{ x: -4, z: 12, vx: 0, vz: 55, speedMs: 55 }], true);
+  audio.dispose();
+});
+
 test('Heavy barrier crash computes FIA G-force, triggers airborne hop + gravity landing, bends suspension, and snaps front wing', () => {
   const s0 = sampleAt(0, TRACK);
   const heading0 = Math.atan2(s0.tx, s0.tz);
