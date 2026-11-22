@@ -24,6 +24,7 @@ const SLIDER_SPECS: Array<{
   { key: 'bloomIntensity', label: 'bloomIntensity', min: 0.0, max: 0.8, step: 0.02 },
   { key: 'fogDensity', label: 'fogDensity', min: 0.2, max: 2.5, step: 0.05 },
   { key: 'sunElevation', label: 'sunElevation', min: 5, max: 85, step: 1, unit: '°' },
+  { key: 'trackWetness', label: 'trackWetness', min: 0.0, max: 1.0, step: 0.05 },
 ];
 
 export function GraphicsDebugOverlay({
@@ -34,6 +35,7 @@ export function GraphicsDebugOverlay({
   const [collapsed, setCollapsed] = useState(false);
   const [values, setValues] = useState<GraphicsTuningOverrides>(() => ({
     ...DEFAULT_GRAPHICS_TUNING,
+    trackWetness: 0,
   }));
 
   useEffect(() => {
@@ -58,7 +60,7 @@ export function GraphicsDebugOverlay({
   };
 
   const handleReset = () => {
-    setValues({ ...DEFAULT_GRAPHICS_TUNING });
+    setValues({ ...DEFAULT_GRAPHICS_TUNING, trackWetness: 0 });
     onResetTuning();
   };
 
@@ -104,7 +106,7 @@ export function GraphicsDebugOverlay({
       {!collapsed && (
         <div className="space-y-2.5 p-3">
           {SLIDER_SPECS.map((spec) => {
-            const val = values[spec.key];
+            const val = values[spec.key] ?? 0;
             return (
               <div key={spec.key} className="space-y-1">
                 <div className="flex items-center justify-between font-mono text-[11px]">

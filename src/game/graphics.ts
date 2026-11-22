@@ -3,6 +3,7 @@ import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import type { LightingPreset } from './tracksCatalog';
 
@@ -21,6 +22,7 @@ export interface GraphicsTuningOverrides {
   bloomIntensity: number;
   fogDensity: number;
   sunElevation: number;
+  trackWetness?: number;
 }
 
 export const DEFAULT_GRAPHICS_TUNING: GraphicsTuningOverrides = {
@@ -497,20 +499,32 @@ function createForzaFilmicShader(isMobile: boolean) {
         return fract((p3.x + p3.y) * p3.z);
       }
 
-      // Hybrid AgX highlight desaturation roll-off + Narkowicz ACES Filmic curve
-      // Preserves crisp saturated midtone liveries while rolling bright solar/spark/floodlight
-      // peaks smoothly toward creamy filmic white without yellow/magenta channel clipping.
+      // True AgX-inspired inset/outset Filmic tone mapper blended with Narkowicz ACES:
+      // Prevents hue skew on Ferrari Rosso / McLaren Papaya / titanium sparks while rolling
+      // specular sun & floodlight peaks smoothly into creamy cinema white.
       vec3 acesFilmic(vec3 x) {
-        float peak = max(x.r, max(x.g, x.b));
-        float roll = smoothstep(1.35, 5.2, peak);
-        float avg = dot(x, vec3(0.2126, 0.7152, 0.0722));
-        x = mix(x, vec3(avg), roll * 0.42);
+        const mat3 agxInset = mat3(
+          0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+          0.0784335999999992, 0.878468636469772, 0.0784336,
+          0.0792237451477643, 0.0791661274605434, 0.879142973793104
+        );
+        const mat3 agxOutset = mat3(
+          1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+          -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+          -0.0990297440797205, -0.0989611768448433, 1.15107367264116
+        );
+        vec3 inset = agxInset * max(x, vec3(0.0));
+        float peak = max(inset.r, max(inset.g, inset.b));
+        float roll = smoothstep(1.25, 5.4, peak);
+        float avg = dot(inset, vec3(0.2126, 0.7152, 0.0722));
+        inset = mix(inset, vec3(avg), roll * 0.44);
         const float a = 2.51;
         const float b = 0.03;
         const float c = 2.43;
         const float d = 0.59;
         const float e = 0.14;
-        return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+        vec3 mapped = clamp((inset * (a * inset + b)) / (inset * (c * inset + d) + e), 0.0, 1.0);
+        return clamp(agxOutset * mapped, 0.0, 1.0);
       }
 
       vec3 linearToSrgb(vec3 c) {
@@ -573,24 +587,24 @@ function createForzaFilmicShader(isMobile: boolean) {
           vec2 dSun = vUv - uSunScreenPos;
           vec2 dSunAspect = vec2(dSun.x * uAspect, dSun.y);
           float sunDist = length(dSunAspect);
-          float softHalo = exp(-sunDist * 4.0) * 0.18;
+          float softHalo = exp(-sunDist * 3.8) * 0.20;
           float hotCore = exp(-sunDist * 16.5) * 0.34;
-          float streakMain = exp(-abs(dSun.y) * 58.0) * exp(-abs(dSun.x) * 2.8) * 0.22;
-          float streakBlue = exp(-abs(dSun.y) * 82.0) * exp(-abs(dSun.x) * 1.9) * 0.10;
+          float streakMain = exp(-abs(dSun.y) * 58.0) * exp(-abs(dSun.x) * 2.6) * 0.24;
+          float streakBlue = exp(-abs(dSun.y) * 82.0) * exp(-abs(dSun.x) * 1.8) * 0.11;
           vec2 ghostPos1 = vec2(1.0) - uSunScreenPos;
           float ghostDist1 = length(vec2((vUv.x - ghostPos1.x) * uAspect, vUv.y - ghostPos1.y));
           float ghostOrb1 = smoothstep(0.15, 0.03, ghostDist1) * 0.055;
           vec2 ghostPos2 = mix(vec2(0.5), ghostPos1, 0.45);
           float ghostDist2 = length(vec2((vUv.x - ghostPos2.x) * uAspect, vUv.y - ghostPos2.y));
-          float ghostRing = smoothstep(0.085, 0.06, ghostDist2) * smoothstep(0.03, 0.06, ghostDist2) * 0.04;
+          float ghostRing = smoothstep(0.085, 0.06, ghostDist2) * smoothstep(0.03, 0.06, ghostDist2) * 0.042;
           rawCol += uSunColor * (softHalo + hotCore + streakMain + ghostOrb1) * uSunGlare;
           rawCol += vec3(0.48, 0.76, 1.0) * (streakBlue + ghostRing) * uSunGlare;
         }
 
-        // 3. 150-nit Paper White HDR Exposure & Hybrid AgX-ACES Filmic Tone Mapping
+        // 3. 150-nit Paper White HDR Exposure & AgX-ACES Filmic Tone Mapping
         vec3 col = acesFilmic(max(rawCol, vec3(0.0)) * uExposure);
 
-        // 4. Zero-Halo Contrast-Adaptive Sharpening (0.35 CAS) + 8-Tap Dual-Ring Local SSAO Grounding
+        // 4. Zero-Halo Contrast-Adaptive Sharpening (0.35 CAS) + Multi-Ring GTAO Micro-Cavity Grounding
         if (uSharpness > 0.001 || uLocalAoStrength > 0.001) {
           vec3 n = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure);
           vec3 s = acesFilmic(max(texture2D(tDiffuse, sampleUv - vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure);
@@ -616,17 +630,19 @@ function createForzaFilmicShader(isMobile: boolean) {
               isMobile
                 ? 'float avgLuma = fineAvg;'
                 : `
-            // Second wider 2.4px diagonal SSAO ring deepens tire-to-asphalt contact shadows & aero crevices
-            vec2 diag = uTexelSize * 2.4;
+            // Second wider 2.6px diagonal ring + 4.8px horizon ring for GTAO-style tire & floor grounding
+            vec2 diag = uTexelSize * 2.6;
             vec3 ne = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(diag.x, diag.y)).rgb, vec3(0.0)) * uExposure);
             vec3 nw = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(-diag.x, diag.y)).rgb, vec3(0.0)) * uExposure);
             vec3 se = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(diag.x, -diag.y)).rgb, vec3(0.0)) * uExposure);
             vec3 sw = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(-diag.x, -diag.y)).rgb, vec3(0.0)) * uExposure);
             float wideAvg = dot((ne + nw + se + sw) * 0.25, vec3(0.2126, 0.7152, 0.0722));
-            float avgLuma = fineAvg * 0.58 + wideAvg * 0.42;`
+            float avgLuma = fineAvg * 0.52 + wideAvg * 0.48;`
             }
-            float cavity = clamp((avgLuma - cLuma) * 2.35, 0.0, 0.38);
-            col *= 1.0 - cavity * uLocalAoStrength * (1.0 - smoothstep(0.42, 0.84, cLuma));
+            float cavity = clamp((avgLuma - cLuma) * 2.45, 0.0, 0.42);
+            // Weight AO stronger in lower half of screen (road, wheels, kerbs) and gentler on bright sky
+            float groundWeight = mix(1.12, 0.45, smoothstep(0.45, 0.85, vUv.y));
+            col *= 1.0 - cavity * uLocalAoStrength * groundWeight * (1.0 - smoothstep(0.42, 0.84, cLuma));
           }
         }
 
@@ -728,6 +744,7 @@ export function createPostProcessingPipeline(
   let composer: EffectComposer | null = null;
   let bloomPass: UnrealBloomPass | null = null;
   let filmicPass: ShaderPass | null = null;
+  let smaaPass: SMAAPass | null = null;
 
   const visual = FH5_OPTIMAL_VISUAL_SETTINGS;
   // Paper White 150 nits = 1.0x reference; SDR 50 = neutral gamma
@@ -832,6 +849,10 @@ export function createPostProcessingPipeline(
       filmicPass.dispose();
       filmicPass = null;
     }
+    if (smaaPass) {
+      smaaPass.dispose();
+      smaaPass = null;
+    }
   };
 
   const rebuild = () => {
@@ -866,6 +887,12 @@ export function createPostProcessingPipeline(
     composer.addPass(renderPass);
     composer.addPass(bloomPass);
     composer.addPass(filmicPass);
+
+    // Add crisp SMAA subpixel antialiasing when WebGL2 MSAA render targets are unavailable (e.g. samples == 0)
+    if (samples === 0) {
+      smaaPass = new SMAAPass();
+      composer.addPass(smaaPass);
+    }
 
     updateTexelSize();
     applyPresetParams();

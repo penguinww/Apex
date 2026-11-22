@@ -329,15 +329,32 @@ export function createSkyDome(isMobile = false): {
   };
 }
 
+export interface AsphaltShaderUniforms {
+  uWetness: { value: number };
+  uTime: { value: number };
+}
+
 /**
- * Multi-layer physical dry F1 tarmac shader via onBeforeCompile:
- * - World-space macro weathering & resurfaced patch breaks (eliminates tiling on long straights).
+ * Multi-layer physical F1 tarmac shader via onBeforeCompile:
+ * - World-space macro weathering, aggregate patch seams & longitudinal paver bands (zero tiling).
  * - Twin rubberized racing-line grooves, heavy braking-zone scrub marks, and outer marble dust.
- * - Subtle view-dependent micro-aggregate silica sparkle inside the sunlit specular lobe
- *   while keeping asphalt strictly realistic dry matte (roughness 0.78..0.96, never wet ice).
+ * - Optional dynamic track wetness (`uWetness`: 0 = crisp dry matte roughness 0.78..0.96; >0 = damp puddle specular).
+ * - Close-range view-dependent micro-aggregate silica mineral sparkle inside direct sunlit specular cone.
  */
-export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
+export function enhanceAsphaltMaterial(
+  mat: THREE.MeshStandardMaterial,
+  initialWetness = 0.0
+): AsphaltShaderUniforms {
+  const customUniforms: AsphaltShaderUniforms = {
+    uWetness: { value: Math.max(0, Math.min(1, initialWetness)) },
+    uTime: { value: 0 },
+  };
+  mat.userData.asphaltUniforms = customUniforms;
+
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWetness = customUniforms.uWetness;
+    shader.uniforms.uTime = customUniforms.uTime;
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -367,6 +384,8 @@ export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
         '#include <common>',
         /* glsl */ `
         #include <common>
+        uniform float uWetness;
+        uniform float uTime;
         varying vec2 vTrackUv;
         varying vec3 vAsphaltWorldPos;
         float apexAsphaltHash(vec2 p) {
@@ -392,34 +411,48 @@ export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
         #include <color_fragment>
         float apexLine = 0.0;
         float apexEdgeDust = 0.0;
+        float apexPuddle = 0.0;
         {
           float trackLat = abs(vTrackUv.x - 0.5) * 2.0;
 
-          // World-space macro asphalt weathering patches (breaks up straight-line texture tiling)
-          float macroA = apexAsphaltNoise(vAsphaltWorldPos.xz * 0.022);
-          float macroB = apexAsphaltNoise(vAsphaltWorldPos.xz * 0.085 + vec2(11.4, -7.2));
-          float macroPatch = (macroA * 0.65 + macroB * 0.35 - 0.5) * 0.16;
+          // World-space macro asphalt weathering patches + subtle paving lane seams
+          float macroA = apexAsphaltNoise(vAsphaltWorldPos.xz * 0.018);
+          float macroB = apexAsphaltNoise(vAsphaltWorldPos.xz * 0.072 + vec2(11.4, -7.2));
+          float macroC = apexAsphaltNoise(vAsphaltWorldPos.xz * 0.28 - vec2(4.1, 9.8));
+          float macroPatch = (macroA * 0.52 + macroB * 0.33 + macroC * 0.15 - 0.5) * 0.19;
           diffuseColor.rgb *= (1.0 + macroPatch);
 
-          // Twin wheel-track rubberized racing lines + center sweep + corner braking-zone rubber
-          float wheelGrooveL = exp(-pow((trackLat - 0.29) * 5.2, 2.0));
-          float wheelGrooveR = exp(-pow((trackLat - 0.10) * 4.4, 2.0)) * 0.45;
-          float lineCenter = exp(-pow(trackLat * 2.4, 2.0)) * 0.42;
-          float brakeMod = 0.62 + 0.38 * sin(vTrackUv.y * 0.42 + sin(vTrackUv.y * 0.13) * 2.2);
-          float skidStreak = sin(vTrackUv.x * 58.0 + sin(vTrackUv.y * 0.38) * 1.8) * 0.5 + 0.5;
+          // Subtle asphalt paver seam lines at 1/3 track width intervals
+          float seamA = exp(-pow(abs(vTrackUv.x - 0.333) * 85.0, 2.0));
+          float seamB = exp(-pow(abs(vTrackUv.x - 0.667) * 85.0, 2.0));
+          diffuseColor.rgb *= (1.0 - (seamA + seamB) * 0.075);
+
+          // Twin wheel-track rubberized racing lines + braking-zone heavy scrub marks
+          float wheelGrooveL = exp(-pow((trackLat - 0.28) * 5.0, 2.0));
+          float wheelGrooveR = exp(-pow((trackLat - 0.11) * 4.2, 2.0)) * 0.48;
+          float lineCenter = exp(-pow(trackLat * 2.3, 2.0)) * 0.40;
+          float brakeMod = 0.58 + 0.42 * sin(vTrackUv.y * 0.38 + sin(vTrackUv.y * 0.11) * 2.4);
+          float skidStreak = sin(vTrackUv.x * 64.0 + sin(vTrackUv.y * 0.42) * 1.9) * 0.5 + 0.5;
           apexLine = clamp(max(wheelGrooveL, max(wheelGrooveR, lineCenter)) * brakeMod, 0.0, 1.0);
 
-          diffuseColor.rgb *= mix(1.0, 0.76, apexLine * (0.66 + 0.34 * skidStreak));
+          diffuseColor.rgb *= mix(1.0, 0.72, apexLine * (0.65 + 0.35 * skidStreak));
 
-          // Subtle rubber marbles & light aggregate dust near outer track limits + kerb-seam grounding
-          apexEdgeDust = smoothstep(0.72, 0.95, trackLat);
-          float marbleSpeck = smoothstep(0.76, 0.94, apexAsphaltHash(floor(vAsphaltWorldPos.xz * 12.0)));
-          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.13 + vec3(0.008), apexEdgeDust * 0.30);
-          diffuseColor.rgb *= (1.0 - marbleSpeck * apexEdgeDust * 0.22);
+          // Subtle rubber marbles & light aggregate dust near outer track limits
+          apexEdgeDust = smoothstep(0.70, 0.96, trackLat);
+          float marbleSpeck = smoothstep(0.74, 0.93, apexAsphaltHash(floor(vAsphaltWorldPos.xz * 14.0)));
+          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.14 + vec3(0.008), apexEdgeDust * 0.32);
+          diffuseColor.rgb *= (1.0 - marbleSpeck * apexEdgeDust * 0.25);
 
-          // Subtle dark kerb-edge drainage seam right at track perimeter
-          float edgeSeam = smoothstep(0.94, 1.0, trackLat);
-          diffuseColor.rgb *= (1.0 - edgeSeam * 0.16);
+          // Kerb-edge drainage seam grounding
+          float edgeSeam = smoothstep(0.935, 1.0, trackLat);
+          diffuseColor.rgb *= (1.0 - edgeSeam * 0.19);
+
+          // Dynamic wetness darkening & localized damp puddle patches when uWetness > 0
+          if (uWetness > 0.005) {
+            float puddleNoise = macroA * 0.65 + macroB * 0.35;
+            apexPuddle = smoothstep(0.56 - uWetness * 0.22, 0.74 - uWetness * 0.12, puddleNoise) * uWetness;
+            diffuseColor.rgb *= mix(1.0, 0.58, clamp(uWetness * 0.55 + apexPuddle * 0.45, 0.0, 0.72));
+          }
         }
         `
       )
@@ -427,39 +460,46 @@ export function enhanceAsphaltMaterial(mat: THREE.MeshStandardMaterial): void {
         '#include <roughnessmap_fragment>',
         /* glsl */ `
         #include <roughnessmap_fragment>
-        // Strictly matte dry asphalt: rubbered racing line is only subtly smoother (0.78..0.96), never icy
-        roughnessFactor = clamp(roughnessFactor - apexLine * 0.065 + apexEdgeDust * 0.055, 0.78, 0.96);
+        // Strictly matte dry asphalt when uWetness == 0 (0.78..0.96), smoothly transitioning to reflective damp puddles when wet
+        float dryRough = clamp(roughnessFactor - apexLine * 0.072 + apexEdgeDust * 0.055, 0.78, 0.96);
+        roughnessFactor = mix(dryRough, mix(0.32, 0.09, apexPuddle), clamp(uWetness, 0.0, 1.0));
         `
       )
       .replace(
         '#include <lights_fragment_end>',
         /* glsl */ `
         #include <lights_fragment_end>
-        // Subtle sunlit silica micro-aggregate mineral sparkle (visible only in direct specular cone & close range)
+        // Close-range sunlit silica micro-aggregate sparkle + subtle grazing asphalt Fresnel sheen
         {
           float camDist = length(vViewPosition);
-          float nearFade = 1.0 - smoothstep(14.0, 68.0, camDist);
+          float nearFade = 1.0 - smoothstep(14.0, 74.0, camDist);
+          float ndv = saturate(dot(normal, geometryViewDir));
+          float grazing = pow(1.0 - ndv, 4.2);
           if (nearFade > 0.01) {
-            vec2 gritCell = floor(vAsphaltWorldPos.xz * 26.0);
+            vec2 gritCell = floor(vAsphaltWorldPos.xz * 28.0);
             float h1 = apexAsphaltHash(gritCell);
             float h2 = apexAsphaltHash(gritCell + vec2(37.1, 19.7));
             vec3 viewDirW = normalize(cameraPosition - vAsphaltWorldPos);
-            float facetAlign = sin(h1 * 6.2831 + viewDirW.x * 9.0 + viewDirW.z * 9.0) * 0.5 + 0.5;
-            float glint = pow(facetAlign, 22.0) * step(0.78, h2) * nearFade * (1.0 - apexLine * 0.5);
-            reflectedLight.directSpecular += reflectedLight.directDiffuse * glint * 0.42;
+            float facetAlign = sin(h1 * 6.2831 + viewDirW.x * 9.5 + viewDirW.z * 9.5) * 0.5 + 0.5;
+            float glint = pow(facetAlign, 20.0) * step(0.76, h2) * nearFade * (1.0 - apexLine * 0.45);
+            reflectedLight.directSpecular += reflectedLight.directDiffuse * glint * 0.46;
           }
+          // Subtle rubbered racing-line sheen & wet puddle sky mirror boost at shallow camera angles
+          reflectedLight.indirectSpecular *= (1.0 + grazing * (0.14 * apexLine + uWetness * 0.85 + apexPuddle * 1.1));
         }
         `
       );
   };
-  mat.customProgramCacheKey = () => 'apex_asphalt_matte_pbr_v7';
+  mat.customProgramCacheKey = () => 'apex_asphalt_remaster_pbr_v8';
+  return customUniforms;
 }
 
 /**
- * Photorealistic automotive metallic clearcoat paint shader via onBeforeCompile:
- * - Object-space micro-metallic PPG pearlescent flake sparkle embedded under clearcoat.
- * - Physical Schlick Fresnel dual-lobe paint depth (deeper pigment head-on, bright sky rim sheen at grazing curves).
- * - Sculpted Venturi sidepod/undercut cavity ambient occlusion near the lower floor.
+ * Photorealistic automotive multi-coat metallic clearcoat paint shader via onBeforeCompile:
+ * - Object-space PPG micro-metallic pearlescent flake sparkle embedded beneath glossy clearcoat.
+ * - Physical dual-lobe Schlick Fresnel paint flop (richer saturated pigment head-on, cool/luminous
+ *   grazing clearcoat rim reflection along sculpted nosecones, sidepods & halo).
+ * - Sculpted Venturi sidepod/undercut cavity ambient occlusion near the lower floor plank.
  */
 export function enhanceAutomotivePaintMaterial(
   mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial
@@ -471,6 +511,7 @@ export function enhanceAutomotivePaintMaterial(
         /* glsl */ `
         #include <common>
         varying vec3 vPaintLocalPos;
+        varying vec3 vPaintLocalNormal;
         `
       )
       .replace(
@@ -478,6 +519,7 @@ export function enhanceAutomotivePaintMaterial(
         /* glsl */ `
         #include <begin_vertex>
         vPaintLocalPos = transformed;
+        vPaintLocalNormal = normalize(objectNormal);
         `
       );
 
@@ -487,6 +529,7 @@ export function enhanceAutomotivePaintMaterial(
         /* glsl */ `
         #include <common>
         varying vec3 vPaintLocalPos;
+        varying vec3 vPaintLocalNormal;
         float apexFlakeHash(vec3 p) {
           p = fract(p * vec3(443.897, 441.423, 437.195));
           p += dot(p, p.yzx + 19.19);
@@ -498,9 +541,10 @@ export function enhanceAutomotivePaintMaterial(
         '#include <color_fragment>',
         /* glsl */ `
         #include <color_fragment>
-        // Subtle lower-floor & Venturi undercut ambient cavity grounding
-        float undercutAo = mix(0.76, 1.0, smoothstep(-0.08, 0.34, vPaintLocalPos.y));
-        diffuseColor.rgb *= undercutAo;
+        // Ground-effect Venturi undercut & floor-lip cavity AO + downward-facing surface darkening
+        float heightAo = mix(0.72, 1.0, smoothstep(-0.08, 0.36, vPaintLocalPos.y));
+        float upwardBias = mix(0.88, 1.03, clamp(vPaintLocalNormal.y * 0.5 + 0.5, 0.0, 1.0));
+        diffuseColor.rgb *= heightAo * upwardBias;
         `
       )
       .replace(
@@ -509,34 +553,42 @@ export function enhanceAutomotivePaintMaterial(
         #include <lights_fragment_end>
         {
           float ndv = saturate(dot(normal, geometryViewDir));
-          float fresnelRim = pow(1.0 - ndv, 3.6);
+          float fresnelRim = pow(1.0 - ndv, 3.4);
+          float flopCurve = pow(1.0 - ndv, 1.8);
 
-          // Metallic flake sparkle under sunlit clearcoat (distance-faded to prevent aliasing)
+          // Two-scale metallic flake sparkle under sunlit clearcoat (distance-faded to prevent shimmer)
           float camDist = length(vViewPosition);
-          float flakeFade = 1.0 - smoothstep(10.0, 42.0, camDist);
+          float flakeFade = 1.0 - smoothstep(9.0, 44.0, camDist);
           float flake = 0.0;
           if (flakeFade > 0.01) {
-            vec3 flakeCell = floor(vPaintLocalPos * 140.0);
-            float f1 = apexFlakeHash(flakeCell);
-            float f2 = apexFlakeHash(flakeCell + vec3(7.3, 13.1, 29.4));
-            float viewSpark = sin(f1 * 6.2831 + geometryViewDir.x * 16.0 + geometryViewDir.y * 12.0) * 0.5 + 0.5;
-            flake = pow(viewSpark, 14.0) * step(0.55, f2) * flakeFade;
+            vec3 flakeCellA = floor(vPaintLocalPos * 155.0);
+            float f1 = apexFlakeHash(flakeCellA);
+            float f2 = apexFlakeHash(flakeCellA + vec3(7.3, 13.1, 29.4));
+            float viewSparkA = sin(f1 * 6.2831 + geometryViewDir.x * 18.0 + geometryViewDir.y * 13.0) * 0.5 + 0.5;
+            float microFlake = pow(viewSparkA, 15.0) * step(0.52, f2);
+
+            vec3 flakeCellB = floor(vPaintLocalPos * 78.0);
+            float f3 = apexFlakeHash(flakeCellB + vec3(19.2, 3.7, 11.9));
+            float broadSpark = pow(sin(f3 * 6.2831 + geometryViewDir.z * 11.0) * 0.5 + 0.5, 10.0) * step(0.65, f3);
+
+            flake = (microFlake * 0.78 + broadSpark * 0.32) * flakeFade;
           }
 
-          // Deepen straight-on metallic flop slightly & boost clearcoat rim sheen + flake glint
-          reflectedLight.directDiffuse *= mix(0.94, 1.06, 1.0 - fresnelRim * 0.35);
-          reflectedLight.directSpecular += (diffuseColor.rgb * 0.55 + vec3(0.45)) * flake * 0.34;
-          reflectedLight.indirectSpecular *= (1.0 + fresnelRim * 0.28);
+          // Multi-coat pigment flop (rich deep core head-on -> brighter metallic sheen on curves)
+          reflectedLight.directDiffuse *= mix(1.07, 0.88, flopCurve * 0.45);
+          reflectedLight.directSpecular += (diffuseColor.rgb * 0.62 + vec3(0.38)) * flake * 0.38;
+          reflectedLight.indirectSpecular *= (1.0 + fresnelRim * 0.36);
         }
         `
       );
   };
-  mat.customProgramCacheKey = () => 'apex_auto_paint_flake_v1';
+  mat.customProgramCacheKey = () => 'apex_auto_paint_flake_v2';
 }
 
 /**
  * Aerospace 2x2 twill carbon-fiber anisotropic weave shader via onBeforeCompile:
- * Adds crisp directional micro-sheen across exposed wings, floor edges, halo, and bargeboards.
+ * Adds authentic directional alternating warp/weft specular sheen across exposed wings,
+ * floor edges, halo, wishbones, and bargeboards.
  */
 export function enhanceCarbonWeaveMaterial(
   mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial
@@ -572,28 +624,32 @@ export function enhanceCarbonWeaveMaterial(
         #include <lights_fragment_end>
         {
           float camDist = length(vViewPosition);
-          float weaveFade = 1.0 - smoothstep(8.0, 32.0, camDist);
+          float weaveFade = 1.0 - smoothstep(7.0, 34.0, camDist);
           float ndv = saturate(dot(normal, geometryViewDir));
-          float fresnel = pow(1.0 - ndv, 3.0);
-          float diagA = sin((vCarbonLocalPos.x + vCarbonLocalPos.z) * 180.0 + vCarbonLocalPos.y * 90.0);
-          float diagB = sin((vCarbonLocalPos.x - vCarbonLocalPos.z) * 180.0);
-          float twill = (diagA * diagB) * 0.5 + 0.5;
-          float sheen = (0.04 + twill * 0.14 * weaveFade) * (0.35 + fresnel * 0.65);
-          reflectedLight.directSpecular += vec3(0.75, 0.80, 0.88) * sheen * 0.32;
-          reflectedLight.indirectSpecular *= (1.0 + fresnel * 0.22);
+          float fresnel = pow(1.0 - ndv, 2.8);
+          float uCoord = (vCarbonLocalPos.x + vCarbonLocalPos.z) * 195.0 + vCarbonLocalPos.y * 95.0;
+          float vCoord = (vCarbonLocalPos.x - vCarbonLocalPos.z) * 195.0;
+          float twillDiag = sin(uCoord + floor(vCoord * 0.5) * 1.5707);
+          float fiberCross = sin(uCoord) * sin(vCoord);
+          float weaveMask = clamp((twillDiag * 0.55 + fiberCross * 0.45) * 0.5 + 0.5, 0.0, 1.0);
+          float anisoShift = 0.65 + 0.35 * sin(geometryViewDir.x * 5.0 + weaveMask * 3.14159);
+          float sheen = (0.045 + weaveMask * 0.18 * weaveFade) * anisoShift * (0.35 + fresnel * 0.65);
+          reflectedLight.directSpecular += vec3(0.76, 0.82, 0.90) * sheen * 0.38;
+          reflectedLight.indirectSpecular *= (1.0 + fresnel * 0.28 + weaveMask * weaveFade * 0.08);
         }
         `
       );
   };
-  mat.customProgramCacheKey = () => 'apex_carbon_twill_v1';
+  mat.customProgramCacheKey = () => 'apex_carbon_twill_v2';
 }
 
 /**
  * World-space procedural terrain shader via onBeforeCompile:
- * Eliminates visible ground tiling across 4.4 km maps with biome-authentic macro variation:
- * - 'grass': mowed infield bands, lush clover & sun-warmed dry turf variation
- * - 'sand': sculpted wind-swept desert dunes & mineral ochre/terracotta shifts
- * - 'urban': subtle architectural plaza concrete slab variation
+ * Eliminates visible ground tiling across 4.4 km maps with biome-authentic macro variation,
+ * slope-aware cliff/embankment strata blending, and subtle distance aerial perspective:
+ * - 'grass': mowed infield bands, lush clover & sun-warmed dry turf + earthy slope embankments
+ * - 'sand': sculpted wind-swept desert dunes & mineral ochre/terracotta/sandstone strata
+ * - 'urban': subtle architectural plaza concrete slab variation & joint seams
  */
 export function enhanceTerrainMaterial(
   mat: THREE.MeshStandardMaterial,
@@ -607,6 +663,7 @@ export function enhanceTerrainMaterial(
         /* glsl */ `
         #include <common>
         varying vec3 vTerrainWorldPos;
+        varying vec3 vTerrainWorldNormal;
         `
       )
       .replace(
@@ -614,6 +671,7 @@ export function enhanceTerrainMaterial(
         /* glsl */ `
         #include <project_vertex>
         vTerrainWorldPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;
+        vTerrainWorldNormal = normalize( mat3( modelMatrix ) * objectNormal );
         `
       );
 
@@ -623,6 +681,7 @@ export function enhanceTerrainMaterial(
         /* glsl */ `
         #include <common>
         varying vec3 vTerrainWorldPos;
+        varying vec3 vTerrainWorldNormal;
         float apexTerrHash(vec2 p) {
           p = fract(p * vec2(127.1, 311.7));
           p += dot(p, p + 19.19);
@@ -646,45 +705,54 @@ export function enhanceTerrainMaterial(
         #include <color_fragment>
         {
           vec2 wp = vTerrainWorldPos.xz;
-          float nMacro = apexTerrNoise(wp * 0.0085);
-          float nMid = apexTerrNoise(wp * 0.036 + vec2(5.2, -3.7));
-          float nFine = apexTerrNoise(wp * 0.14 - vec2(8.1, 2.9));
+          float nMacro = apexTerrNoise(wp * 0.0075);
+          float nMid = apexTerrNoise(wp * 0.034 + vec2(5.2, -3.7));
+          float nFine = apexTerrNoise(wp * 0.145 - vec2(8.1, 2.9));
+          float slopeFactor = clamp(1.0 - clamp(vTerrainWorldNormal.y, 0.0, 1.0), 0.0, 1.0);
+          float cliffBlend = smoothstep(0.08, 0.34, slopeFactor);
           ${
             modeVal === 0
               ? `
-          // Grass biome: subtle mowed stadium stripes + lush clover vs warm sunlit turf patches
+          // Grass biome: mowed stadium bands, lush clover vs warm sunlit turf + rocky embankment cuts
           float mowStripe = sin(wp.x * 0.42 + wp.y * 0.18) * 0.5 + 0.5;
-          vec3 lushTint = vec3(0.84, 1.06, 0.80);
-          vec3 dryTint = vec3(1.12, 1.02, 0.82);
-          diffuseColor.rgb *= mix(lushTint, dryTint, smoothstep(0.28, 0.78, nMacro * 0.7 + nMid * 0.3));
-          diffuseColor.rgb *= (0.94 + mowStripe * 0.08 + (nFine - 0.5) * 0.10);
+          vec3 lushTint = vec3(0.82, 1.08, 0.78);
+          vec3 dryTint = vec3(1.12, 1.02, 0.80);
+          diffuseColor.rgb *= mix(lushTint, dryTint, smoothstep(0.26, 0.78, nMacro * 0.68 + nMid * 0.32));
+          diffuseColor.rgb *= (0.93 + mowStripe * 0.085 + (nFine - 0.5) * 0.11);
+          vec3 rockSoil = vec3(0.34, 0.31, 0.27) * (0.85 + nFine * 0.32);
+          diffuseColor.rgb = mix(diffuseColor.rgb, rockSoil, cliffBlend * 0.68);
           `
               : modeVal === 1
               ? `
-          // Desert biome: wind-sculpted sand dune ripples + warm ochre/terracotta mineral variation
-          float duneRipple = sin(wp.x * 0.24 + wp.y * 0.15 + nMacro * 4.2) * 0.5 + 0.5;
-          vec3 ochreTint = vec3(1.06, 0.96, 0.84);
+          // Desert biome: wind-sculpted sand dune ripples + terracotta strata on steeper mesas
+          float duneRipple = sin(wp.x * 0.24 + wp.y * 0.15 + nMacro * 4.4) * 0.5 + 0.5;
+          vec3 ochreTint = vec3(1.08, 0.95, 0.82);
           vec3 paleSand = vec3(0.95, 0.98, 1.02);
-          diffuseColor.rgb *= mix(ochreTint, paleSand, smoothstep(0.25, 0.75, nMacro * 0.65 + nMid * 0.35));
-          diffuseColor.rgb *= (0.92 + duneRipple * 0.13 + (nFine - 0.5) * 0.07);
+          diffuseColor.rgb *= mix(ochreTint, paleSand, smoothstep(0.24, 0.76, nMacro * 0.65 + nMid * 0.35));
+          diffuseColor.rgb *= (0.91 + duneRipple * 0.14 + (nFine - 0.5) * 0.08);
+          float strata = sin(vTerrainWorldPos.y * 1.4 + nMid * 3.0) * 0.5 + 0.5;
+          vec3 sandstone = mix(vec3(0.56, 0.40, 0.28), vec3(0.72, 0.54, 0.38), strata);
+          diffuseColor.rgb = mix(diffuseColor.rgb, sandstone, cliffBlend * 0.72);
           `
               : `
-          // Urban street-circuit plaza: architectural concrete paver tonal variation
+          // Urban street-circuit plaza: architectural concrete paver tonal variation & subtle joint lines
+          vec2 tileUv = fract(wp * 0.18);
+          float joint = smoothstep(0.035, 0.0, min(min(tileUv.x, 1.0 - tileUv.x), min(tileUv.y, 1.0 - tileUv.y)));
           float slab = apexTerrHash(floor(wp * 0.18));
-          diffuseColor.rgb *= (0.91 + nMacro * 0.12 + slab * 0.07);
+          diffuseColor.rgb *= (0.90 + nMacro * 0.12 + slab * 0.08) * (1.0 - joint * 0.12);
           `
           }
         }
         `
       );
   };
-  mat.customProgramCacheKey = () => `apex_terrain_pbr_${biome}_v1`;
+  mat.customProgramCacheKey = () => `apex_terrain_pbr_${biome}_v2`;
 }
 
 /**
  * Raced-on 3D FIA kerb shader via onBeforeCompile:
- * Adds authentic dark rubber tire-scuff marks across the apex/inner edge of red & white kerbs
- * plus subtle concrete aggregate wear and bevel shadow depth.
+ * Adds authentic dark rubber tire-scuff marks across the apex/inner edge of kerbs,
+ * chipped paint weathering along serrated crests, and grounded base bevel AO.
  */
 export function enhanceKerbMaterial(mat: THREE.MeshStandardMaterial): void {
   mat.onBeforeCompile = (shader) => {
@@ -731,21 +799,26 @@ export function enhanceKerbMaterial(mat: THREE.MeshStandardMaterial): void {
         /* glsl */ `
         #include <color_fragment>
         {
-          // Tire-rubber apex scuffing across inner half of kerb + painted bevel wear
-          float scuffNoise = apexKerbHash(floor(vec2(vKerbWorldPos.x * 1.4, vKerbWorldPos.z * 1.4)));
-          float scuffWave = sin(vKerbUv.y * 0.55 + scuffNoise * 2.5) * 0.5 + 0.5;
-          float innerCrown = smoothstep(0.05, 0.35, vKerbUv.x) * (1.0 - smoothstep(0.45, 0.88, vKerbUv.x));
-          float rubberScuff = innerCrown * scuffWave * 0.32;
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.08, 0.085, 0.095), rubberScuff);
+          // Tire-rubber apex scuffing across inner half of kerb + chipped aggregate wear
+          float scuffNoise = apexKerbHash(floor(vec2(vKerbWorldPos.x * 1.6, vKerbWorldPos.z * 1.6)));
+          float chipNoise = apexKerbHash(floor(vec2(vKerbWorldPos.x * 9.0, vKerbWorldPos.z * 9.0)));
+          float scuffWave = sin(vKerbUv.y * 0.58 + scuffNoise * 2.8) * 0.5 + 0.5;
+          float innerCrown = smoothstep(0.04, 0.32, vKerbUv.x) * (1.0 - smoothstep(0.46, 0.88, vKerbUv.x));
+          float rubberScuff = innerCrown * scuffWave * 0.36;
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.075, 0.08, 0.09), rubberScuff);
+
+          // Subtle concrete wear specks exposed along high-traffic bevel crest
+          float crestChip = smoothstep(0.84, 0.96, chipNoise) * innerCrown * 0.18;
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.55, 0.56, 0.58), crestChip);
 
           // Grounding micro-shadow at inner and outer kerb bases
           float baseShadow = smoothstep(0.16, 0.0, vKerbUv.x) + smoothstep(0.86, 1.0, vKerbUv.x);
-          diffuseColor.rgb *= (1.0 - baseShadow * 0.22);
+          diffuseColor.rgb *= (1.0 - baseShadow * 0.25);
         }
         `
       );
   };
-  mat.customProgramCacheKey = () => 'apex_kerb_scuff_v1';
+  mat.customProgramCacheKey = () => 'apex_kerb_scuff_v2';
 }
 
 /**

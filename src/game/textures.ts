@@ -1512,19 +1512,22 @@ export function createProceduralTextures(
   const contactShadow = new THREE.CanvasTexture(shc);
 
   // ======================================================================
-  // 13. SMOKE / DUST PUFF: fbm-billowed soft sprite with top-left light
+  // 13. SMOKE / DUST PUFF: multi-octave billowed volumetric cloud sprite
   // ======================================================================
-  const [smc] = paintCanvas(128, 128, (u, v, _x, _y, o) => {
+  const [smc] = paintCanvas(192, 192, (u, v, _x, _y, o) => {
     const dx = (u - 0.5) * 2;
     const dy = (v - 0.5) * 2;
     const d = Math.hypot(dx, dy);
-    const n = fbm(u, v, 4, 4, 4, 1001);
-    const fall = clamp01(1 - d * 1.04);
-    const a = smooth01(fall) * (0.3 + 0.95 * n) * 0.62;
-    const lit = 0.84 + 0.16 * clamp01(0.5 - (dx + dy) * 0.5);
-    o[0] = 252 * lit;
-    o[1] = 253 * lit;
-    o[2] = 255 * lit;
+    const n1 = fbm(u, v, 4, 4, 4, 1001);
+    const n2 = fbm(u * 1.6 + 0.27, v * 1.6 - 0.19, 6, 6, 3, 1049);
+    const billow = n1 * 0.65 + n2 * 0.35;
+    const radial = clamp01(1 - d * (0.94 + (1 - billow) * 0.28));
+    const a = smooth01(radial) * (0.28 + 0.92 * billow) * 0.68;
+    const topLight = clamp01(0.55 - (dx * 0.45 + dy * 0.65));
+    const lit = 0.78 + 0.22 * topLight + (billow - 0.5) * 0.14;
+    o[0] = Math.min(255, 252 * lit);
+    o[1] = Math.min(255, 253 * lit);
+    o[2] = Math.min(255, 255 * lit);
     o[3] = clamp01(a) * 255;
   });
   const smokeSprite = configureTex(new THREE.CanvasTexture(smc), 1, { srgb: true });
@@ -1620,4 +1623,134 @@ export function createProceduralTextures(
       lightHalo.dispose();
     },
   };
+}
+
+/**
+ * Generates a region-authentic painted FIA kerb albedo texture (e.g. Red/White classic,
+ * Green/White/Red Monza, Red/Yellow Spa/Barcelona, Black/White Silverstone,
+ * Blue/White Yas Marina/Miami, Orange/White Zandvoort, Green/Yellow Interlagos).
+ */
+export function createRegionKerbTexture(
+  colors: string[],
+  aniso = 8
+): THREE.CanvasTexture {
+  const palette = colors.length >= 2 ? colors : ['#d61f1f', '#edf1f5'];
+  const [c, ctx] = makeCanvas(256, 512);
+  const segCount = palette.length === 3 ? 6 : 4;
+  const segH = 512 / segCount;
+
+  for (let i = 0; i < segCount; i++) {
+    ctx.fillStyle = palette[i % palette.length];
+    ctx.fillRect(0, i * segH, 256, segH + 1);
+  }
+
+  // Subtle weathered concrete micro-grain & serrated drainage grooves
+  const rng = createSeededRng(palette.join('').length * 997 + 13);
+  for (let i = 0; i < 650; i++) {
+    const x = rng() * 256;
+    const y = rng() * 512;
+    const a = 0.03 + rng() * 0.07;
+    ctx.fillStyle = rng() > 0.5 ? `rgba(255,255,255,${a})` : `rgba(12,15,20,${a * 1.4})`;
+    ctx.fillRect(x, y, 2 + rng() * 5, 2 + rng() * 6);
+  }
+  ctx.fillStyle = 'rgba(15,18,24,0.22)';
+  for (let i = 0; i < segCount; i++) {
+    ctx.fillRect(0, i * segH, 256, 4);
+  }
+  // Longitudinal bevel shadow line along inner crown
+  const grad = ctx.createLinearGradient(0, 0, 256, 0);
+  grad.addColorStop(0, 'rgba(0,0,0,0.26)');
+  grad.addColorStop(0.18, 'rgba(255,255,255,0.08)');
+  grad.addColorStop(0.75, 'rgba(0,0,0,0.0)');
+  grad.addColorStop(1, 'rgba(0,0,0,0.24)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 512);
+
+  return configureTex(new THREE.CanvasTexture(c), aniso, { srgb: true, wrap: true });
+}
+
+/**
+ * Generates FIA Grade-1 painted high-friction tarmac run-off chevrons (Yas Marina blue,
+ * Bahrain/COTA red-white, Miami teal-coral, Red Bull Ring red-white).
+ */
+export function createFiaRunoffStripeTexture(
+  baseHex: string,
+  stripeHex: string,
+  aniso = 8
+): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 256);
+  ctx.fillStyle = baseHex;
+  ctx.fillRect(0, 0, 256, 256);
+
+  ctx.fillStyle = stripeHex;
+  for (let y = -256; y < 512; y += 64) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(256, y + 96);
+    ctx.lineTo(256, y + 124);
+    ctx.lineTo(0, y + 28);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Subtle asphalt aggregate grit over painted surface
+  const rng = createSeededRng(7331);
+  for (let i = 0; i < 900; i++) {
+    ctx.fillStyle = rng() > 0.5 ? 'rgba(255,255,255,0.05)' : 'rgba(10,14,20,0.08)';
+    ctx.fillRect(rng() * 256, rng() * 256, 2, 2);
+  }
+
+  return configureTex(new THREE.CanvasTexture(c), aniso, { srgb: true, wrap: true });
+}
+
+/**
+ * Asynchronously upgrades a track asphalt MeshStandardMaterial with real 1K CC0 Poly Haven
+ * PBR maps (/textures/asphalt_pbr_*.jpg). Procedural maps render immediately on boot so there
+ * is zero pop-in or blank frames, and mobile GPUs skip the extra VRAM download automatically.
+ */
+export function loadExternalAsphaltPbrAsync(
+  mat: THREE.MeshStandardMaterial,
+  uRepeat: number,
+  aniso: number,
+  disposables: Array<{ dispose: () => void }>,
+  isMobile = false
+): void {
+  if (typeof window === 'undefined' || isMobile) return;
+  const loader = new THREE.TextureLoader();
+
+  const applyTex = (
+    url: string,
+    srgb: boolean,
+    assign: (tex: THREE.Texture) => void
+  ) => {
+    loader.load(
+      url,
+      (tex) => {
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(uRepeat, 1);
+        tex.anisotropy = aniso;
+        if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
+        tex.needsUpdate = true;
+        disposables.push(tex);
+        assign(tex);
+        mat.needsUpdate = true;
+      },
+      undefined,
+      () => {
+        // Keep instant procedural asphalt texture on error
+      }
+    );
+  };
+
+  applyTex('/textures/asphalt_pbr_diffuse.jpg', true, (t) => {
+    mat.map = t;
+    mat.color.setHex(0x646a74); // Neutral calibrated multiplier for dark scanned Poly Haven asphalt
+  });
+  applyTex('/textures/asphalt_pbr_normal.jpg', false, (t) => {
+    mat.normalMap = t;
+    mat.normalScale.set(1.05, 1.05);
+  });
+  applyTex('/textures/asphalt_pbr_roughness.jpg', false, (t) => {
+    mat.roughnessMap = t;
+  });
 }

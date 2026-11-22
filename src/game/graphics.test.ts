@@ -217,4 +217,45 @@ test('Custom GLSL shaders and onBeforeCompile PBR patches transform Three.js sha
   water.material.dispose();
 });
 
+test('Remastered 1K CC0 HDRIs, asphalt PBR maps, wetness uniform, and volumetric particle emitters work cleanly', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const THREE = await import('three');
+  const { enhanceAsphaltMaterial } = await import('./shaders');
+  const { createRaceParticleSystem } = await import('./particles');
+
+  // All 5 HDRIs are upgraded 1K (1024x512) CC0 Radiance files (> 500 KB each)
+  for (const preset of ['afternoon', 'coastal', 'desert', 'golden', 'night']) {
+    const p = path.join(process.cwd(), 'public', 'textures', `env_${preset}.hdr`);
+    const stat = fs.statSync(p);
+    assert.ok(stat.size > 500_000, `Expected 1K HDRI for ${preset} (>500KB), got ${stat.size}`);
+  }
+
+  // Real CC0 Poly Haven 1K asphalt PBR textures exist
+  for (const fname of ['asphalt_pbr_diffuse.jpg', 'asphalt_pbr_normal.jpg', 'asphalt_pbr_roughness.jpg']) {
+    const p = path.join(process.cwd(), 'public', 'textures', fname);
+    assert.ok(fs.existsSync(p), `Missing CC0 asphalt PBR texture: ${fname}`);
+    assert.ok(fs.statSync(p).size > 100_000, `Asphalt PBR texture ${fname} unexpectedly small`);
+  }
+
+  // Asphalt shader exposes live wetness uniform
+  const asphaltMat = new THREE.MeshStandardMaterial();
+  const uniforms = enhanceAsphaltMaterial(asphaltMat, 0.25);
+  assert.equal(uniforms.uWetness.value, 0.25);
+  assert.equal(asphaltMat.userData.asphaltUniforms, uniforms);
+  asphaltMat.dispose();
+
+  // Volumetric tyre smoke & titanium floor sparks operate cleanly in particle system
+  const scene = new THREE.Scene();
+  const particles = createRaceParticleSystem(scene, false, undefined, 1.2);
+  particles.emitFloorSparks(0, 0.1, 0, 0, 1, -1, 0, 0, 82, 0.8);
+  assert.ok(particles.getActiveSparkCount() >= 2, 'Floor sparks must spawn active spark streaks');
+  particles.emitTireSmoke(1, 0.2, 2, 0, 0.6, 0, 0.9);
+  particles.update(1 / 60, new THREE.Vector3(0, 3, -7));
+  particles.clear();
+  assert.equal(particles.getActiveSparkCount(), 0);
+  particles.dispose();
+});
+
+
 
