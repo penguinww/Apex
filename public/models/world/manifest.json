@@ -1,0 +1,393 @@
+{
+  "version": 1,
+  "license": "CC0-1.0",
+  "count": 55,
+  "totalBytes": 20641108,
+  "models": [
+    {
+      "key": "ph_concrete_barrier",
+      "file": "ph_concrete_barrier.glb",
+      "source": "polyhaven:concrete_road_barrier_02",
+      "license": "CC0",
+      "bytes": 2927052
+    },
+    {
+      "key": "ph_tyre_stack",
+      "file": "ph_tyre_stack.glb",
+      "source": "polyhaven:old_tyre",
+      "license": "CC0",
+      "bytes": 2236212
+    },
+    {
+      "key": "ph_street_lamp",
+      "file": "ph_street_lamp.glb",
+      "source": "polyhaven:street_lamp_01",
+      "license": "CC0",
+      "bytes": 2471576
+    },
+    {
+      "key": "ph_shrub",
+      "file": "ph_shrub.glb",
+      "source": "polyhaven:shrub_02",
+      "license": "CC0",
+      "bytes": 1963264
+    },
+    {
+      "key": "ph_tool_cart",
+      "file": "ph_tool_cart.glb",
+      "source": "polyhaven:tool_cart",
+      "license": "CC0",
+      "bytes": 3171480
+    },
+    {
+      "key": "ph_generator",
+      "file": "ph_generator.glb",
+      "source": "polyhaven:portable_generator",
+      "license": "CC0",
+      "bytes": 4185568
+    },
+    {
+      "key": "grandstand_covered",
+      "file": "grandstand_covered.glb",
+      "source": "kenney:3d/racing/grandStandCovered.glb",
+      "license": "CC0",
+      "bytes": 15200
+    },
+    {
+      "key": "grandstand_awning",
+      "file": "grandstand_awning.glb",
+      "source": "kenney:3d/racing/grandStandAwning.glb",
+      "license": "CC0",
+      "bytes": 20580
+    },
+    {
+      "key": "pit_garage",
+      "file": "pit_garage.glb",
+      "source": "kenney:3d/racing/pitsGarage.glb",
+      "license": "CC0",
+      "bytes": 13028
+    },
+    {
+      "key": "pit_garage_closed",
+      "file": "pit_garage_closed.glb",
+      "source": "kenney:3d/racing/pitsGarageClosed.glb",
+      "license": "CC0",
+      "bytes": 16184
+    },
+    {
+      "key": "pit_office",
+      "file": "pit_office.glb",
+      "source": "kenney:3d/racing/pitsOffice.glb",
+      "license": "CC0",
+      "bytes": 8184
+    },
+    {
+      "key": "pit_office_roof",
+      "file": "pit_office_roof.glb",
+      "source": "kenney:3d/racing/pitsOfficeRoof.glb",
+      "license": "CC0",
+      "bytes": 11604
+    },
+    {
+      "key": "gantry_lights",
+      "file": "gantry_lights.glb",
+      "source": "kenney:3d/racing/overheadLights.glb",
+      "license": "CC0",
+      "bytes": 26068
+    },
+    {
+      "key": "gantry_overhead",
+      "file": "gantry_overhead.glb",
+      "source": "kenney:3d/racing/overhead.glb",
+      "license": "CC0",
+      "bytes": 9188
+    },
+    {
+      "key": "banner_tower",
+      "file": "banner_tower.glb",
+      "source": "kenney:3d/racing/bannerTowerRed.glb",
+      "license": "CC0",
+      "bytes": 33992
+    },
+    {
+      "key": "tv_camera_tower",
+      "file": "tv_camera_tower.glb",
+      "source": "kenney:3d/racing/camera_exclusive.glb",
+      "license": "CC0",
+      "bytes": 11560
+    },
+    {
+      "key": "radar_tower",
+      "file": "radar_tower.glb",
+      "source": "kenney:3d/racing/radarEquipment.glb",
+      "license": "CC0",
+      "bytes": 20288
+    },
+    {
+      "key": "light_post_large",
+      "file": "light_post_large.glb",
+      "source": "kenney:3d/racing/lightPostLarge.glb",
+      "license": "CC0",
+      "bytes": 23536
+    },
+    {
+      "key": "barrier_red",
+      "file": "barrier_red.glb",
+      "source": "kenney:3d/racing/barrierRed.glb",
+      "license": "CC0",
+      "bytes": 3244
+    },
+    {
+      "key": "barrier_white",
+      "file": "barrier_white.glb",
+      "source": "kenney:3d/racing/barrierWhite.glb",
+      "license": "CC0",
+      "bytes": 3252
+    },
+    {
+      "key": "barrier_wall",
+      "file": "barrier_wall.glb",
+      "source": "kenney:3d/racing/barrierWall.glb",
+      "license": "CC0",
+      "bytes": 5812
+    },
+    {
+      "key": "fence_straight",
+      "file": "fence_straight.glb",
+      "source": "kenney:3d/racing/fenceStraight.glb",
+      "license": "CC0",
+      "bytes": 7756
+    },
+    {
+      "key": "billboard_double",
+      "file": "billboard_double.glb",
+      "source": "kenney:3d/racing/billboardDouble_exclusive.glb",
+      "license": "CC0",
+      "bytes": 14688
+    },
+    {
+      "key": "flag_checkered",
+      "file": "flag_checkered.glb",
+      "source": "kenney:3d/racing/flagCheckers.glb",
+      "license": "CC0",
+      "bytes": 15188
+    },
+    {
+      "key": "tent_long",
+      "file": "tent_long.glb",
+      "source": "kenney:3d/racing/tentLong.glb",
+      "license": "CC0",
+      "bytes": 6952
+    },
+    {
+      "key": "tent_roof",
+      "file": "tent_roof.glb",
+      "source": "kenney:3d/racing/tentRoofDouble.glb",
+      "license": "CC0",
+      "bytes": 16136
+    },
+    {
+      "key": "medical_ambulance",
+      "file": "medical_ambulance.glb",
+      "source": "kenney:3d/car/ambulance.glb",
+      "license": "CC0",
+      "bytes": 246020
+    },
+    {
+      "key": "safety_suv",
+      "file": "safety_suv.glb",
+      "source": "kenney:3d/car/suv-luxury.glb",
+      "license": "CC0",
+      "bytes": 188296
+    },
+    {
+      "key": "paddock_truck",
+      "file": "paddock_truck.glb",
+      "source": "kenney:3d/car/truck.glb",
+      "license": "CC0",
+      "bytes": 188744
+    },
+    {
+      "key": "racing_cone",
+      "file": "racing_cone.glb",
+      "source": "kenney:3d/car/cone.glb",
+      "license": "CC0",
+      "bytes": 29120
+    },
+    {
+      "key": "skyscraper_a",
+      "file": "skyscraper_a.glb",
+      "source": "kenney:3d/city-commercial/building-skyscraper-a.glb",
+      "license": "CC0",
+      "bytes": 122392
+    },
+    {
+      "key": "skyscraper_b",
+      "file": "skyscraper_b.glb",
+      "source": "kenney:3d/city-commercial/building-skyscraper-b.glb",
+      "license": "CC0",
+      "bytes": 149540
+    },
+    {
+      "key": "skyscraper_c",
+      "file": "skyscraper_c.glb",
+      "source": "kenney:3d/city-commercial/building-skyscraper-c.glb",
+      "license": "CC0",
+      "bytes": 160580
+    },
+    {
+      "key": "skyscraper_d",
+      "file": "skyscraper_d.glb",
+      "source": "kenney:3d/city-commercial/building-skyscraper-d.glb",
+      "license": "CC0",
+      "bytes": 178208
+    },
+    {
+      "key": "skyscraper_e",
+      "file": "skyscraper_e.glb",
+      "source": "kenney:3d/city-commercial/building-skyscraper-e.glb",
+      "license": "CC0",
+      "bytes": 112936
+    },
+    {
+      "key": "city_building_a",
+      "file": "city_building_a.glb",
+      "source": "kenney:3d/city-commercial/building-a.glb",
+      "license": "CC0",
+      "bytes": 119996
+    },
+    {
+      "key": "city_building_b",
+      "file": "city_building_b.glb",
+      "source": "kenney:3d/city-commercial/building-b.glb",
+      "license": "CC0",
+      "bytes": 117468
+    },
+    {
+      "key": "city_building_c",
+      "file": "city_building_c.glb",
+      "source": "kenney:3d/city-commercial/building-c.glb",
+      "license": "CC0",
+      "bytes": 113848
+    },
+    {
+      "key": "city_building_d",
+      "file": "city_building_d.glb",
+      "source": "kenney:3d/city-commercial/building-d.glb",
+      "license": "CC0",
+      "bytes": 106220
+    },
+    {
+      "key": "k_tree_oak",
+      "file": "k_tree_oak.glb",
+      "source": "kenney:3d/nature/tree_oak.glb",
+      "license": "CC0",
+      "bytes": 14644
+    },
+    {
+      "key": "k_tree_detailed",
+      "file": "k_tree_detailed.glb",
+      "source": "kenney:3d/nature/tree_detailed.glb",
+      "license": "CC0",
+      "bytes": 31412
+    },
+    {
+      "key": "k_pine_tall_a",
+      "file": "k_pine_tall_a.glb",
+      "source": "kenney:3d/nature/tree_pineTallA_detailed.glb",
+      "license": "CC0",
+      "bytes": 10708
+    },
+    {
+      "key": "k_pine_tall_b",
+      "file": "k_pine_tall_b.glb",
+      "source": "kenney:3d/nature/tree_pineTallB_detailed.glb",
+      "license": "CC0",
+      "bytes": 12632
+    },
+    {
+      "key": "k_palm_tall",
+      "file": "k_palm_tall.glb",
+      "source": "kenney:3d/nature/tree_palmDetailedTall.glb",
+      "license": "CC0",
+      "bytes": 28204
+    },
+    {
+      "key": "k_palm_bend",
+      "file": "k_palm_bend.glb",
+      "source": "kenney:3d/nature/tree_palmBend.glb",
+      "license": "CC0",
+      "bytes": 14820
+    },
+    {
+      "key": "k_bush_detailed",
+      "file": "k_bush_detailed.glb",
+      "source": "kenney:3d/nature/plant_bushDetailed.glb",
+      "license": "CC0",
+      "bytes": 10172
+    },
+    {
+      "key": "yacht_sail",
+      "file": "yacht_sail.glb",
+      "source": "kenney:3d/watercraft/boat-sail-a.glb",
+      "license": "CC0",
+      "bytes": 44144
+    },
+    {
+      "key": "yacht_speed",
+      "file": "yacht_speed.glb",
+      "source": "kenney:3d/watercraft/boat-speed-a.glb",
+      "license": "CC0",
+      "bytes": 25388
+    },
+    {
+      "key": "yacht_house",
+      "file": "yacht_house.glb",
+      "source": "kenney:3d/watercraft/boat-house-a.glb",
+      "license": "CC0",
+      "bytes": 47284
+    },
+    {
+      "key": "q_birch_1",
+      "file": "q_birch_1.glb",
+      "source": "quaternius:nature_pack/BirchTree_1.glb",
+      "license": "CC0",
+      "bytes": 98204
+    },
+    {
+      "key": "q_birch_2",
+      "file": "q_birch_2.glb",
+      "source": "quaternius:nature_pack/BirchTree_2.glb",
+      "license": "CC0",
+      "bytes": 90348
+    },
+    {
+      "key": "q_bush_1",
+      "file": "q_bush_1.glb",
+      "source": "quaternius:nature_pack/Bush_1.glb",
+      "license": "CC0",
+      "bytes": 21348
+    },
+    {
+      "key": "q_building_large",
+      "file": "q_building_large.glb",
+      "source": "quaternius:buildings_pack_2/Building2_Large.glb",
+      "license": "CC0",
+      "bytes": 631096
+    },
+    {
+      "key": "q_building_med",
+      "file": "q_building_med.glb",
+      "source": "quaternius:buildings_pack_2/Building3_Big.glb",
+      "license": "CC0",
+      "bytes": 353968
+    },
+    {
+      "key": "q_streetlight_double",
+      "file": "q_streetlight_double.glb",
+      "source": "quaternius:street_pack/Streetlight_Double.glb",
+      "license": "CC0",
+      "bytes": 135776
+    }
+  ]
+}
