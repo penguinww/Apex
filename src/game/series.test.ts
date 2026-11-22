@@ -316,6 +316,27 @@ test('Distinct F4/F3/F2/F1 car rigs attach series aero kits, share immutable GPU
       if ((obj as THREE.Mesh).isMesh && (obj as THREE.Mesh).castShadow) anyCasting = true;
     });
     assert.equal(anyCasting, true, 'Expected setCastShadow(true) to re-enable shadow casting');
+
+    // Distance LOD system toggles hero micro-details and aero kits cleanly
+    const heroDetails = f1Rig.root.getObjectByName('CarHeroDetails');
+    const aeroKit = f1Rig.root.getObjectByName('AeroKit_F1');
+    assert.ok(heroDetails, 'Expected CarHeroDetails group for mirrors/diffuser/diveplanes');
+    assert.equal(heroDetails.visible, true);
+    f1Rig.setLodLevel(1);
+    assert.equal(heroDetails.visible, false);
+    assert.equal(aeroKit?.visible, true);
+    f1Rig.setLodLevel(2);
+    assert.equal(aeroKit?.visible, false);
+    f1Rig.setLodLevel(0);
+    assert.equal(heroDetails.visible, true);
+    assert.equal(aeroKit?.visible, true);
+
+    // All 11 liveries define authentic paint finishes, racing numbers, and sponsor wordmarks
+    for (const liv of SHOWCASE_LIVERIES) {
+      assert.ok(['gloss', 'metallic', 'matte', 'satin'].includes(liv.finish), `${liv.id} invalid finish`);
+      assert.ok(liv.carNumber > 0 && liv.carNumber <= 99, `${liv.id} invalid carNumber`);
+      assert.ok(liv.sponsorWordmark.length >= 3, `${liv.id} missing sponsorWordmark`);
+    }
   } finally {
     rigs.forEach((r) => r.dispose());
     disposeSharedCarResources();

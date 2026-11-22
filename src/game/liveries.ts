@@ -1,3 +1,5 @@
+export type PaintFinish = 'gloss' | 'metallic' | 'matte' | 'satin';
+
 export interface CarLivery {
   id: string;
   teamName: string;
@@ -6,6 +8,13 @@ export interface CarLivery {
   bodyColor: number;
   secondaryColor: number;
   accentColor: number;
+  finish: PaintFinish;
+  carNumber: number;
+  sponsorWordmark: string;
+  helmetPrimary: number;
+  helmetAccent: number;
+  caliperColor: number;
+  wheelCoverAccent: number;
 }
 
 /** All 11 real 2026 Formula 1 team liveries (§3). */
@@ -18,6 +27,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0xff8000,
     secondaryColor: 0x15171c,
     accentColor: 0x29b6f6,
+    finish: 'satin',
+    carNumber: 4,
+    sponsorWordmark: 'OKX · MCLAREN',
+    helmetPrimary: 0xd8ff00,
+    helmetAccent: 0x11151c,
+    caliperColor: 0xff8000,
+    wheelCoverAccent: 0x29b6f6,
   },
   {
     id: 'mercedes',
@@ -27,6 +43,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0xaeb8c4,
     secondaryColor: 0x10151b,
     accentColor: 0x00d2be,
+    finish: 'metallic',
+    carNumber: 63,
+    sponsorWordmark: 'PETRONAS',
+    helmetPrimary: 0x101620,
+    helmetAccent: 0x00d2be,
+    caliperColor: 0x00d2be,
+    wheelCoverAccent: 0x00d2be,
   },
   {
     id: 'red-bull',
@@ -36,6 +59,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0x16224e,
     secondaryColor: 0x0d1328,
     accentColor: 0xffd000,
+    finish: 'matte',
+    carNumber: 1,
+    sponsorWordmark: 'ORACLE',
+    helmetPrimary: 0xf4f6fa,
+    helmetAccent: 0xdc143c,
+    caliperColor: 0xffd000,
+    wheelCoverAccent: 0xffd000,
   },
   {
     id: 'ferrari',
@@ -45,6 +75,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0xdc0700,
     secondaryColor: 0x16191f,
     accentColor: 0xffdf00,
+    finish: 'gloss',
+    carNumber: 16,
+    sponsorWordmark: 'SCUDERIA',
+    helmetPrimary: 0xdc0700,
+    helmetAccent: 0xffffff,
+    caliperColor: 0xffdf00,
+    wheelCoverAccent: 0xffdf00,
   },
   {
     id: 'williams',
@@ -54,6 +91,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0x005aff,
     secondaryColor: 0x0a1c4d,
     accentColor: 0x38bdf8,
+    finish: 'metallic',
+    carNumber: 23,
+    sponsorWordmark: 'ATLASSIAN',
+    helmetPrimary: 0x0c2461,
+    helmetAccent: 0x38bdf8,
+    caliperColor: 0x38bdf8,
+    wheelCoverAccent: 0x38bdf8,
   },
   {
     id: 'racing-bulls',
@@ -63,6 +107,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0xedf1f7,
     secondaryColor: 0x12306b,
     accentColor: 0xe11d48,
+    finish: 'gloss',
+    carNumber: 30,
+    sponsorWordmark: 'VISA · VCARB',
+    helmetPrimary: 0x12306b,
+    helmetAccent: 0xe11d48,
+    caliperColor: 0xe11d48,
+    wheelCoverAccent: 0xe11d48,
   },
   {
     id: 'aston-martin',
@@ -72,6 +123,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0x00594f,
     secondaryColor: 0x0b221e,
     accentColor: 0xc4ea18,
+    finish: 'metallic',
+    carNumber: 14,
+    sponsorWordmark: 'ARAMCO',
+    helmetPrimary: 0x0088cc,
+    helmetAccent: 0xffd000,
+    caliperColor: 0xc4ea18,
+    wheelCoverAccent: 0xc4ea18,
   },
   {
     id: 'haas',
@@ -81,6 +139,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0xe6eaef,
     secondaryColor: 0x171a20,
     accentColor: 0xe10600,
+    finish: 'gloss',
+    carNumber: 31,
+    sponsorWordmark: 'MONEYGRAM',
+    helmetPrimary: 0xe10600,
+    helmetAccent: 0x171a20,
+    caliperColor: 0xe10600,
+    wheelCoverAccent: 0xe10600,
   },
   {
     id: 'audi',
@@ -90,6 +155,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0xb4bcc4,
     secondaryColor: 0x1b1e24,
     accentColor: 0xf01e14,
+    finish: 'satin',
+    carNumber: 27,
+    sponsorWordmark: 'AUDI SPORT',
+    helmetPrimary: 0xb4bcc4,
+    helmetAccent: 0xf01e14,
+    caliperColor: 0xf01e14,
+    wheelCoverAccent: 0xf01e14,
   },
   {
     id: 'alpine',
@@ -99,6 +171,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0x0072ce,
     secondaryColor: 0x141b29,
     accentColor: 0xf465b6,
+    finish: 'metallic',
+    carNumber: 10,
+    sponsorWordmark: 'BWT · ALPINE',
+    helmetPrimary: 0x0072ce,
+    helmetAccent: 0xf465b6,
+    caliperColor: 0xf465b6,
+    wheelCoverAccent: 0xf465b6,
   },
   {
     id: 'cadillac',
@@ -108,6 +187,13 @@ export const SHOWCASE_LIVERIES: CarLivery[] = [
     bodyColor: 0x15181e,
     secondaryColor: 0xf0f3f7,
     accentColor: 0xd4af37,
+    finish: 'satin',
+    carNumber: 77,
+    sponsorWordmark: 'CADILLAC · GM',
+    helmetPrimary: 0x15181e,
+    helmetAccent: 0xd4af37,
+    caliperColor: 0xd4af37,
+    wheelCoverAccent: 0xd4af37,
   },
 ];
 

@@ -107,6 +107,7 @@ export interface CarRig {
   frontWing: THREE.Object3D | null;
   driverHead: THREE.Object3D | null;
   steeringWheel: THREE.Object3D | null;
+  rpmLedMats: THREE.MeshStandardMaterial[];
   rainLightMat: THREE.MeshStandardMaterial | null;
   brakeGlowMat: THREE.MeshStandardMaterial | null;
   exhaustGlowMat: THREE.MeshStandardMaterial | null;
@@ -115,6 +116,10 @@ export interface CarRig {
   vortexGroup: THREE.Group | null;
   vortexMat: THREE.MeshBasicMaterial | null;
   tireStripeMat: THREE.MeshStandardMaterial | null;
+  tireSidewallMat: THREE.MeshStandardMaterial | null;
+  sponsorDecalMat: THREE.MeshStandardMaterial | null;
+  numberPlateMat: THREE.MeshStandardMaterial | null;
+  caliperMat: THREE.MeshStandardMaterial | null;
   bodyMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial | null;
   secondaryMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial | null;
   accentMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial | null;
@@ -123,7 +128,174 @@ export interface CarRig {
   series: CarSeries;
   isRealModel: boolean;
   setCastShadow: (enabled: boolean) => void;
+  setLodLevel: (level: 0 | 1 | 2) => void;
   dispose: () => void;
+}
+
+function hexToCss(hex: number): string {
+  return `#${(hex & 0xffffff).toString(16).padStart(6, '0')}`;
+}
+
+interface LiveryDecalTexturePair {
+  sponsorTex: THREE.CanvasTexture;
+  numberTex: THREE.CanvasTexture;
+}
+
+const liveryDecalCache = new Map<string, LiveryDecalTexturePair>();
+const tireSidewallCache = new Map<TireCompound, THREE.CanvasTexture>();
+
+function getLiveryDecalTextures(livery: CarLivery): LiveryDecalTexturePair | null {
+  if (typeof document === 'undefined') return null;
+  const cached = liveryDecalCache.get(livery.id);
+  if (cached) return cached;
+
+  // 1. Sidepod / Rear-Wing Sponsor Decal Banner (512x128)
+  const sc = document.createElement('canvas');
+  sc.width = 512;
+  sc.height = 128;
+  const sctx = sc.getContext('2d');
+  if (sctx) {
+    sctx.fillStyle = hexToCss(livery.bodyColor);
+    sctx.fillRect(0, 0, 512, 128);
+    // Racing speed slash + accent trim strip
+    sctx.fillStyle = hexToCss(livery.secondaryColor);
+    sctx.beginPath();
+    sctx.moveTo(0, 0);
+    sctx.lineTo(92, 0);
+    sctx.lineTo(54, 128);
+    sctx.lineTo(0, 128);
+    sctx.closePath();
+    sctx.fill();
+    sctx.fillStyle = hexToCss(livery.accentColor);
+    sctx.fillRect(0, 112, 512, 16);
+    sctx.beginPath();
+    sctx.moveTo(92, 0);
+    sctx.lineTo(106, 0);
+    sctx.lineTo(68, 128);
+    sctx.lineTo(54, 128);
+    sctx.closePath();
+    sctx.fill();
+
+    // High-contrast wordmark legibility check (dark body -> white text, light body -> dark text)
+    const r = (livery.bodyColor >> 16) & 0xff;
+    const g = (livery.bodyColor >> 8) & 0xff;
+    const b = livery.bodyColor & 0xff;
+    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    sctx.fillStyle = luma > 158 ? '#0d1117' : '#f8fafc';
+    sctx.font = 'italic 900 44px system-ui, -apple-system, sans-serif';
+    sctx.textAlign = 'center';
+    sctx.textBaseline = 'middle';
+    sctx.fillText(livery.sponsorWordmark || livery.teamName.toUpperCase(), 292, 58);
+
+    // Subtle FIA nose/sidepod technical stencil
+    sctx.fillStyle = hexToCss(livery.accentColor);
+    sctx.font = 'bold 28px ui-monospace, SFMono-Regular, monospace';
+    sctx.fillText(`#${livery.carNumber}`, 44, 58);
+  }
+  const sponsorTex = new THREE.CanvasTexture(sc);
+  sponsorTex.colorSpace = THREE.SRGBColorSpace;
+  sponsorTex.anisotropy = 8;
+
+  // 2. Engine-Cover Shark-Fin & Nose Racing Number Plate (256x256)
+  const nc = document.createElement('canvas');
+  nc.width = 256;
+  nc.height = 256;
+  const nctx = nc.getContext('2d');
+  if (nctx) {
+    nctx.fillStyle = hexToCss(livery.secondaryColor);
+    nctx.fillRect(0, 0, 256, 256);
+    // Diagonal team color stripe
+    nctx.fillStyle = hexToCss(livery.bodyColor);
+    nctx.beginPath();
+    nctx.moveTo(0, 0);
+    nctx.lineTo(256, 0);
+    nctx.lineTo(256, 86);
+    nctx.lineTo(0, 148);
+    nctx.closePath();
+    nctx.fill();
+    nctx.fillStyle = hexToCss(livery.accentColor);
+    nctx.fillRect(0, 224, 256, 22);
+
+    // Bold motorsport racing number
+    nctx.fillStyle = '#ffffff';
+    nctx.strokeStyle = '#090d14';
+    nctx.lineWidth = 8;
+    nctx.font = 'italic 900 132px system-ui, -apple-system, sans-serif';
+    nctx.textAlign = 'center';
+    nctx.textBaseline = 'middle';
+    const numStr = String(livery.carNumber);
+    nctx.strokeText(numStr, 128, 134);
+    nctx.fillText(numStr, 128, 134);
+  }
+  const numberTex = new THREE.CanvasTexture(nc);
+  numberTex.colorSpace = THREE.SRGBColorSpace;
+  numberTex.anisotropy = 8;
+
+  const pair = { sponsorTex, numberTex };
+  liveryDecalCache.set(livery.id, pair);
+  return pair;
+}
+
+function getTireSidewallTexture(compound: TireCompound): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const cached = tireSidewallCache.get(compound);
+  if (cached) return cached;
+
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 256, 256);
+    const col = hexToCss(TIRE_COMPOUND_RING_HEX[compound] ?? 0xef4444);
+    ctx.translate(128, 128);
+    // Dual compound sidewall color arcs (Pirelli F1 style)
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 9;
+    ctx.beginPath();
+    ctx.arc(0, 0, 102, -0.95, 0.95);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, 102, Math.PI - 0.95, Math.PI + 0.95);
+    ctx.stroke();
+
+    // Inner rim highlight ring
+    ctx.strokeStyle = 'rgba(220,232,248,0.22)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 68, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Crisp sidewall lettering "P ZERO" top & bottom
+    ctx.fillStyle = col;
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('P ZERO', 0, -86);
+    ctx.save();
+    ctx.rotate(Math.PI);
+    ctx.fillText('APEX F1', 0, -86);
+    ctx.restore();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tireSidewallCache.set(compound, tex);
+  return tex;
+}
+
+function resolveFinishParams(finish: CarLivery['finish']) {
+  if (finish === 'matte') {
+    return { roughness: 0.44, metalness: 0.14, clearcoat: 0.18, clearcoatRoughness: 0.36 };
+  }
+  if (finish === 'satin') {
+    return { roughness: 0.31, metalness: 0.24, clearcoat: 0.52, clearcoatRoughness: 0.22 };
+  }
+  if (finish === 'metallic') {
+    return { roughness: 0.19, metalness: 0.54, clearcoat: 0.96, clearcoatRoughness: 0.09 };
+  }
+  // gloss
+  return { roughness: 0.17, metalness: 0.22, clearcoat: 1.0, clearcoatRoughness: 0.08 };
 }
 
 /**
@@ -141,10 +313,17 @@ interface SharedCarResources {
   visorMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
   rollHoopMat: THREE.MeshStandardMaterial;
   tcamYellowMat: THREE.MeshStandardMaterial;
+  mirrorGlassMat: THREE.MeshStandardMaterial;
+  wheelCoverMat: THREE.MeshStandardMaterial;
+  steeringLcdMat: THREE.MeshStandardMaterial;
   shadowMat: THREE.MeshBasicMaterial;
 
   // Shared component geometries
   rotorGeo: THREE.CylinderGeometry;
+  caliperGeo: THREE.BoxGeometry;
+  wheelCoverGeo: THREE.CylinderGeometry;
+  sidewallDiscGeo: THREE.RingGeometry;
+  brakeDuctGeo: THREE.BoxGeometry;
   stripeGeo: THREE.TorusGeometry;
   rainLightGeo: THREE.BoxGeometry;
   exhaustGeo: THREE.CylinderGeometry;
@@ -152,6 +331,20 @@ interface SharedCarResources {
   vortexGeo: THREE.CylinderGeometry;
   helmetShellGeo: THREE.SphereGeometry;
   helmetVisorGeo: THREE.CylinderGeometry;
+  helmetStripeGeo: THREE.BoxGeometry;
+  driverTorsoGeo: THREE.BoxGeometry;
+  hansCollarGeo: THREE.TorusGeometry;
+  steerBodyGeo: THREE.BoxGeometry;
+  steerGripGeo: THREE.CylinderGeometry;
+  steerLcdGeo: THREE.PlaneGeometry;
+  steerLedGeo: THREE.BoxGeometry;
+  mirrorStalkGeo: THREE.BoxGeometry;
+  mirrorHousingGeo: THREE.BoxGeometry;
+  mirrorLensGeo: THREE.PlaneGeometry;
+  diffuserStrakeGeo: THREE.BoxGeometry;
+  sponsorPlateGeo: THREE.PlaneGeometry;
+  rearWingBannerGeo: THREE.PlaneGeometry;
+  numberPlateGeo: THREE.PlaneGeometry;
   shadowGeos: Record<CarSeries, THREE.PlaneGeometry>;
 
   // Series-specific aero kit geometries
@@ -173,15 +366,24 @@ interface SharedCarResources {
   f1TcamBarGeo: THREE.BoxGeometry;
   f1LouverGeo: THREE.BoxGeometry;
   f1BargeFinGeo: THREE.BoxGeometry;
+  f1DrsPodGeo: THREE.BoxGeometry;
+  f1SwanPylonGeo: THREE.BoxGeometry;
+  f1FrontDiveplaneGeo: THREE.BoxGeometry;
 
-  // Fallback chassis geometries
+  // Fallback sculpted F1 chassis geometries
   fbFloorGeo: THREE.BoxGeometry;
   fbTubGeo: THREE.BoxGeometry;
-  fbNoseGeo: THREE.BoxGeometry;
+  fbNoseGeo: THREE.CylinderGeometry;
+  fbSidepodGeo: THREE.BoxGeometry;
+  fbEngineCoverGeo: THREE.BoxGeometry;
+  fbHaloArchGeo: THREE.TorusGeometry;
+  fbHaloPillarGeo: THREE.CylinderGeometry;
   fbFrontWingF4Geo: THREE.BoxGeometry;
   fbFrontWingGeo: THREE.BoxGeometry;
+  fbFrontFlapGeo: THREE.BoxGeometry;
   fbRearWingF4Geo: THREE.BoxGeometry;
   fbRearWingGeo: THREE.BoxGeometry;
+  fbEndplateGeo: THREE.BoxGeometry;
   fbTireGeo: THREE.CylinderGeometry;
 
   dispose: () => void;
@@ -329,20 +531,54 @@ function getSharedCarResources(
     metalness: 0.15,
   });
 
+  const mirrorGlassMat = new THREE.MeshStandardMaterial({
+    color: 0xdce7f5,
+    roughness: 0.04,
+    metalness: 0.98,
+    envMapIntensity: 1.85,
+  });
+
+  const wheelCoverMat = new THREE.MeshStandardMaterial({
+    color: 0x181b21,
+    roughness: 0.34,
+    metalness: 0.42,
+    envMapIntensity: 1.05,
+  });
+
+  const steeringLcdMat = new THREE.MeshStandardMaterial({
+    color: 0x07131e,
+    emissive: 0x16a34a,
+    emissiveIntensity: 0.85,
+    roughness: 0.18,
+    metalness: 0.25,
+  });
+
   const shadowMat = new THREE.MeshBasicMaterial({
     map: textures.contactShadow,
     transparent: true,
     depthWrite: false,
-    opacity: 0.75,
+    opacity: 0.78,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
   });
 
-  const rotorGeo = new THREE.CylinderGeometry(0.17, 0.17, 0.032, 16);
+  const rotorGeo = new THREE.CylinderGeometry(0.175, 0.175, 0.036, 18);
   rotorGeo.rotateZ(Math.PI / 2);
 
-  const stripeGeo = new THREE.TorusGeometry(0.255, 0.013, 6, 28);
+  const caliperGeo = new THREE.BoxGeometry(0.068, 0.13, 0.095);
+
+  // 2022+ 18-inch F1 aerodynamic wheel cover disc tucked flush inside rim
+  const wheelCoverGeo = new THREE.CylinderGeometry(0.228, 0.228, 0.024, 18);
+  wheelCoverGeo.rotateZ(Math.PI / 2);
+
+  // Flat Pirelli P ZERO compound sidewall ring decal
+  const sidewallDiscGeo = new THREE.RingGeometry(0.215, 0.338, 28);
+  sidewallDiscGeo.rotateY(Math.PI / 2);
+
+  const brakeDuctGeo = new THREE.BoxGeometry(0.055, 0.24, 0.26);
+
+  const stripeGeo = new THREE.TorusGeometry(0.258, 0.013, 6, 28);
   stripeGeo.rotateY(Math.PI / 2);
 
   const rainLightGeo = new THREE.BoxGeometry(0.085, 0.115, 0.045);
@@ -359,7 +595,30 @@ function getSharedCarResources(
   vortexGeo.translate(0, 0, -1.18);
 
   const helmetShellGeo = new THREE.SphereGeometry(0.135, 16, 14);
-  const helmetVisorGeo = new THREE.CylinderGeometry(0.128, 0.128, 0.065, 14, 1, false, -0.85, 1.7);
+  const helmetVisorGeo = new THREE.CylinderGeometry(0.129, 0.129, 0.066, 14, 1, false, -0.85, 1.7);
+  const helmetStripeGeo = new THREE.BoxGeometry(0.044, 0.145, 0.24);
+  const driverTorsoGeo = new THREE.BoxGeometry(0.36, 0.22, 0.26);
+  const hansCollarGeo = new THREE.TorusGeometry(0.155, 0.026, 6, 14, Math.PI * 1.15);
+  hansCollarGeo.rotateX(Math.PI / 2);
+
+  // Sculpted F1 butterfly steering wheel (visible from T-Cam!)
+  const steerBodyGeo = new THREE.BoxGeometry(0.27, 0.14, 0.032);
+  const steerGripGeo = new THREE.CylinderGeometry(0.022, 0.022, 0.155, 8);
+  const steerLcdGeo = new THREE.PlaneGeometry(0.115, 0.058);
+  const steerLedGeo = new THREE.BoxGeometry(0.018, 0.012, 0.012);
+
+  // Aerodynamic twin wing mirrors + glass lenses
+  const mirrorStalkGeo = new THREE.BoxGeometry(0.22, 0.022, 0.065);
+  const mirrorHousingGeo = new THREE.BoxGeometry(0.16, 0.072, 0.125);
+  const mirrorLensGeo = new THREE.PlaneGeometry(0.135, 0.052);
+
+  // Underfloor rear Venturi diffuser strake fins
+  const diffuserStrakeGeo = new THREE.BoxGeometry(0.024, 0.20, 0.56);
+
+  // Procedural livery decal plates (sidepod wordmark, rear wing billboard, engine-cover shark-fin number)
+  const sponsorPlateGeo = new THREE.PlaneGeometry(1.16, 0.29);
+  const rearWingBannerGeo = new THREE.PlaneGeometry(0.98, 0.24);
+  const numberPlateGeo = new THREE.PlaneGeometry(0.38, 0.32);
 
   const makeShadowGeo = (s: CarSeries) => {
     const sp = CAR_SERIES_SPECS[s];
@@ -391,7 +650,8 @@ function getSharedCarResources(
   const f2SideStrakeGeo = new THREE.BoxGeometry(0.12, 0.055, 0.96);
   const f2DrsPodGeo = new THREE.BoxGeometry(0.10, 0.28, 0.26);
 
-  // F1 2026 wheel aero brow deflectors, floor edge Venturi fences, rear beam wing, T-Cam, cooling louvers
+  // F1 2022-2026 ground-effect aero package: wheel aero brows, floor edge fences, rear beam wing,
+  // swan-neck DRS actuator & pylon, T-Cam, cooling louvers, bargeboard fins, front wing diveplanes
   const f1WheelBrowGeo = new THREE.TorusGeometry(0.39, 0.024, 6, 16, Math.PI * 0.62);
   f1WheelBrowGeo.rotateY(Math.PI / 2);
   const f1FloorFenceGeo = new THREE.BoxGeometry(0.04, 0.14, 2.45);
@@ -400,16 +660,27 @@ function getSharedCarResources(
   const f1TcamBarGeo = new THREE.BoxGeometry(0.30, 0.048, 0.085);
   const f1LouverGeo = new THREE.BoxGeometry(0.22, 0.025, 0.78);
   const f1BargeFinGeo = new THREE.BoxGeometry(0.035, 0.24, 0.62);
+  const f1DrsPodGeo = new THREE.BoxGeometry(0.085, 0.25, 0.24);
+  const f1SwanPylonGeo = new THREE.BoxGeometry(0.032, 0.42, 0.22);
+  const f1FrontDiveplaneGeo = new THREE.BoxGeometry(0.055, 0.10, 0.36);
 
-  // Fallback geometries
-  const fbFloorGeo = new THREE.BoxGeometry(1.78, 0.08, 4.6);
-  const fbTubGeo = new THREE.BoxGeometry(0.75, 0.44, 2.9);
-  const fbNoseGeo = new THREE.BoxGeometry(0.42, 0.25, 1.5);
-  const fbFrontWingF4Geo = new THREE.BoxGeometry(1.48, 0.07, 0.46);
-  const fbFrontWingGeo = new THREE.BoxGeometry(1.84, 0.07, 0.5);
+  // Sculpted Fallback F1 geometries (tapered nosecone, Halo arch, undercut sidepods, multi-element wings)
+  const fbFloorGeo = new THREE.BoxGeometry(1.78, 0.07, 4.65);
+  const fbTubGeo = new THREE.BoxGeometry(0.68, 0.44, 2.65);
+  const fbNoseGeo = new THREE.CylinderGeometry(0.13, 0.29, 1.72, 10);
+  fbNoseGeo.rotateX(Math.PI / 2);
+  const fbSidepodGeo = new THREE.BoxGeometry(0.46, 0.34, 1.85);
+  const fbEngineCoverGeo = new THREE.BoxGeometry(0.24, 0.34, 1.55);
+  const fbHaloArchGeo = new THREE.TorusGeometry(0.32, 0.032, 8, 20, Math.PI);
+  fbHaloArchGeo.rotateX(Math.PI / 2);
+  const fbHaloPillarGeo = new THREE.CylinderGeometry(0.026, 0.034, 0.36, 8);
+  const fbFrontWingF4Geo = new THREE.BoxGeometry(1.48, 0.06, 0.46);
+  const fbFrontWingGeo = new THREE.BoxGeometry(1.92, 0.055, 0.48);
+  const fbFrontFlapGeo = new THREE.BoxGeometry(1.82, 0.04, 0.22);
   const fbRearWingF4Geo = new THREE.BoxGeometry(0.84, 0.08, 0.34);
-  const fbRearWingGeo = new THREE.BoxGeometry(1.1, 0.08, 0.38);
-  const fbTireGeo = new THREE.CylinderGeometry(0.35, 0.35, 0.32, 16);
+  const fbRearWingGeo = new THREE.BoxGeometry(1.08, 0.075, 0.36);
+  const fbEndplateGeo = new THREE.BoxGeometry(0.04, 0.48, 0.52);
+  const fbTireGeo = new THREE.CylinderGeometry(0.355, 0.355, 0.34, 18);
   fbTireGeo.rotateZ(Math.PI / 2);
 
   const res: SharedCarResources = {
@@ -422,8 +693,15 @@ function getSharedCarResources(
     visorMat,
     rollHoopMat,
     tcamYellowMat,
+    mirrorGlassMat,
+    wheelCoverMat,
+    steeringLcdMat,
     shadowMat,
     rotorGeo,
+    caliperGeo,
+    wheelCoverGeo,
+    sidewallDiscGeo,
+    brakeDuctGeo,
     stripeGeo,
     rainLightGeo,
     exhaustGeo,
@@ -431,6 +709,20 @@ function getSharedCarResources(
     vortexGeo,
     helmetShellGeo,
     helmetVisorGeo,
+    helmetStripeGeo,
+    driverTorsoGeo,
+    hansCollarGeo,
+    steerBodyGeo,
+    steerGripGeo,
+    steerLcdGeo,
+    steerLedGeo,
+    mirrorStalkGeo,
+    mirrorHousingGeo,
+    mirrorLensGeo,
+    diffuserStrakeGeo,
+    sponsorPlateGeo,
+    rearWingBannerGeo,
+    numberPlateGeo,
     shadowGeos,
     f4HoopGeo,
     f4StrutGeo,
@@ -450,13 +742,22 @@ function getSharedCarResources(
     f1TcamBarGeo,
     f1LouverGeo,
     f1BargeFinGeo,
+    f1DrsPodGeo,
+    f1SwanPylonGeo,
+    f1FrontDiveplaneGeo,
     fbFloorGeo,
     fbTubGeo,
     fbNoseGeo,
+    fbSidepodGeo,
+    fbEngineCoverGeo,
+    fbHaloArchGeo,
+    fbHaloPillarGeo,
     fbFrontWingF4Geo,
     fbFrontWingGeo,
+    fbFrontFlapGeo,
     fbRearWingF4Geo,
     fbRearWingGeo,
+    fbEndplateGeo,
     fbTireGeo,
     dispose: () => {
       [
@@ -469,10 +770,17 @@ function getSharedCarResources(
         visorMat,
         rollHoopMat,
         tcamYellowMat,
+        mirrorGlassMat,
+        wheelCoverMat,
+        steeringLcdMat,
         shadowMat,
       ].forEach((m) => m.dispose());
       [
         rotorGeo,
+        caliperGeo,
+        wheelCoverGeo,
+        sidewallDiscGeo,
+        brakeDuctGeo,
         stripeGeo,
         rainLightGeo,
         exhaustGeo,
@@ -480,6 +788,20 @@ function getSharedCarResources(
         vortexGeo,
         helmetShellGeo,
         helmetVisorGeo,
+        helmetStripeGeo,
+        driverTorsoGeo,
+        hansCollarGeo,
+        steerBodyGeo,
+        steerGripGeo,
+        steerLcdGeo,
+        steerLedGeo,
+        mirrorStalkGeo,
+        mirrorHousingGeo,
+        mirrorLensGeo,
+        diffuserStrakeGeo,
+        sponsorPlateGeo,
+        rearWingBannerGeo,
+        numberPlateGeo,
         shadowGeos.f4,
         shadowGeos.f3,
         shadowGeos.f2,
@@ -502,13 +824,22 @@ function getSharedCarResources(
         f1TcamBarGeo,
         f1LouverGeo,
         f1BargeFinGeo,
+        f1DrsPodGeo,
+        f1SwanPylonGeo,
+        f1FrontDiveplaneGeo,
         fbFloorGeo,
         fbTubGeo,
         fbNoseGeo,
+        fbSidepodGeo,
+        fbEngineCoverGeo,
+        fbHaloArchGeo,
+        fbHaloPillarGeo,
         fbFrontWingF4Geo,
         fbFrontWingGeo,
+        fbFrontFlapGeo,
         fbRearWingF4Geo,
         fbRearWingGeo,
+        fbEndplateGeo,
         fbTireGeo,
       ].forEach((g) => g.dispose());
     },
@@ -523,6 +854,13 @@ export function disposeSharedCarResources(): void {
     sharedResourcesCache.res.dispose();
     sharedResourcesCache = null;
   }
+  liveryDecalCache.forEach((p) => {
+    p.sponsorTex.dispose();
+    p.numberTex.dispose();
+  });
+  liveryDecalCache.clear();
+  tireSidewallCache.forEach((t) => t.dispose());
+  tireSidewallCache.clear();
 }
 
 let cachedTemplatePromise: Promise<THREE.Group | null> | null = null;
@@ -607,26 +945,27 @@ function resolveCarMaterial(
 ): { mat: THREE.Material; owned: boolean } {
   const name = (origMat.name || '').toLowerCase();
   const useStandardPaint = isSoftwareGl || useFastMobileMaterial;
+  const fin = resolveFinishParams(livery.finish ?? 'gloss');
 
-  // Per-car livery materials (owned & disposed per car)
+  // Per-car livery materials calibrated to team finish (gloss, metallic, satin, or matte)
   if (name === 'body') {
     const mat = useStandardPaint
       ? new THREE.MeshStandardMaterial({
           name: 'body',
           color: livery.bodyColor,
-          roughness: 0.24,
-          metalness: 0.20,
+          roughness: fin.roughness + 0.04,
+          metalness: fin.metalness,
           envMapIntensity: 1.12,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'body',
           color: livery.bodyColor,
-          roughness: 0.22,
-          metalness: 0.22,
-          clearcoat: 0.92,
-          clearcoatRoughness: 0.12,
+          roughness: fin.roughness,
+          metalness: fin.metalness,
+          clearcoat: fin.clearcoat,
+          clearcoatRoughness: fin.clearcoatRoughness,
           ior: 1.5,
-          envMapIntensity: 1.25,
+          envMapIntensity: 1.28,
         });
     if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat);
     return { mat, owned: true };
@@ -637,17 +976,17 @@ function resolveCarMaterial(
       ? new THREE.MeshStandardMaterial({
           name: 'secondary',
           color: livery.secondaryColor,
-          roughness: 0.26,
+          roughness: 0.28,
           metalness: 0.18,
           envMapIntensity: 1.05,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'secondary',
           color: livery.secondaryColor,
-          roughness: 0.25,
+          roughness: Math.max(0.22, fin.roughness + 0.04),
           metalness: 0.20,
-          clearcoat: 0.85,
-          clearcoatRoughness: 0.15,
+          clearcoat: Math.min(0.88, fin.clearcoat + 0.15),
+          clearcoatRoughness: 0.16,
           ior: 1.5,
           envMapIntensity: 1.15,
         });
@@ -660,19 +999,19 @@ function resolveCarMaterial(
       ? new THREE.MeshStandardMaterial({
           name: 'accent',
           color: livery.accentColor,
-          roughness: 0.23,
-          metalness: 0.20,
+          roughness: 0.22,
+          metalness: 0.22,
           envMapIntensity: 1.15,
         })
       : new THREE.MeshPhysicalMaterial({
           name: 'accent',
           color: livery.accentColor,
-          roughness: 0.21,
-          metalness: 0.22,
-          clearcoat: 0.92,
-          clearcoatRoughness: 0.11,
+          roughness: 0.20,
+          metalness: 0.24,
+          clearcoat: 0.94,
+          clearcoatRoughness: 0.10,
           ior: 1.5,
-          envMapIntensity: 1.28,
+          envMapIntensity: 1.30,
         });
     if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat);
     return { mat, owned: true };
@@ -682,8 +1021,8 @@ function resolveCarMaterial(
     const mat = new THREE.MeshStandardMaterial({
       name: 'marking',
       color: livery.accentColor,
-      roughness: 0.26,
-      metalness: 0.18,
+      roughness: 0.24,
+      metalness: 0.20,
       envMapIntensity: 1.28,
     });
     return { mat, owned: true };
@@ -701,17 +1040,48 @@ function resolveCarMaterial(
 }
 
 export function applyLiveryToCarRig(rig: CarRig, livery: CarLivery): void {
-  if (rig.bodyMat) rig.bodyMat.color.setHex(livery.bodyColor);
+  const fin = resolveFinishParams(livery.finish ?? 'gloss');
+  if (rig.bodyMat) {
+    rig.bodyMat.color.setHex(livery.bodyColor);
+    rig.bodyMat.roughness = fin.roughness;
+    rig.bodyMat.metalness = fin.metalness;
+    if ('clearcoat' in rig.bodyMat) {
+      const pm = rig.bodyMat as THREE.MeshPhysicalMaterial;
+      pm.clearcoat = fin.clearcoat;
+      pm.clearcoatRoughness = fin.clearcoatRoughness;
+    }
+  }
   if (rig.secondaryMat) rig.secondaryMat.color.setHex(livery.secondaryColor);
   if (rig.accentMat) rig.accentMat.color.setHex(livery.accentColor);
   if (rig.markingMat) rig.markingMat.color.setHex(livery.accentColor);
+  if (rig.caliperMat) rig.caliperMat.color.setHex(livery.caliperColor ?? livery.accentColor);
+
+  const decals = getLiveryDecalTextures(livery);
+  if (decals) {
+    if (rig.sponsorDecalMat) {
+      rig.sponsorDecalMat.map = decals.sponsorTex;
+      rig.sponsorDecalMat.needsUpdate = true;
+    }
+    if (rig.numberPlateMat) {
+      rig.numberPlateMat.map = decals.numberTex;
+      rig.numberPlateMat.needsUpdate = true;
+    }
+  }
 }
 
 export function applyTireCompoundToCarRig(rig: CarRig, compound: TireCompound): void {
-  if (!rig.tireStripeMat) return;
   const hex = TIRE_COMPOUND_RING_HEX[compound] ?? 0xef4444;
-  rig.tireStripeMat.color.setHex(hex);
-  rig.tireStripeMat.emissive.setHex(hex);
+  if (rig.tireStripeMat) {
+    rig.tireStripeMat.color.setHex(hex);
+    rig.tireStripeMat.emissive.setHex(hex);
+  }
+  if (rig.tireSidewallMat) {
+    const tex = getTireSidewallTexture(compound);
+    if (tex) {
+      rig.tireSidewallMat.map = tex;
+      rig.tireSidewallMat.needsUpdate = true;
+    }
+  }
 }
 
 /**
@@ -720,7 +1090,8 @@ export function applyTireCompoundToCarRig(rig: CarRig, compound: TireCompound): 
  * - F4 (Tatuus): compact narrow chassis, open tubular roll hoop + struts, single-plane wings, minimal diffuser
  * - F3 (Dallara F3): triangular overhead airbox scoop, sleek shark fin, DRS swan-neck pod, front diveplanes, Halo
  * - F2 (Dallara F2): signature curved gull-wing/crescent rear wing arches, bold shark fin, sidepod downwash strakes
- * - F1 (2026): front wheel aero brow deflectors, ground-effect floor edge fences, rear beam wing, T-Cam, cooling louvers
+ * - F1 (2026): front wheel aero brow deflectors, ground-effect floor edge fences, rear beam wing,
+ *   swan-neck DRS actuator, twin wing mirrors, Venturi diffuser strakes, T-Cam, cooling louvers, front diveplanes
  */
 function applySeriesSculpting(model: THREE.Group, series: CarSeries): void {
   const spec = CAR_SERIES_SPECS[series];
@@ -733,7 +1104,6 @@ function applySeriesSculpting(model: THREE.Group, series: CarSeries): void {
 
   const frontFlap = model.getObjectByName('FrontFlap');
   if (frontFlap) {
-    // F4 runs a clean single-plane front wing without upper multi-element flap
     frontFlap.visible = series !== 'f4';
   }
 
@@ -807,9 +1177,15 @@ function applySeriesSculpting(model: THREE.Group, series: CarSeries): void {
   }
 }
 
+interface AeroKitRefs {
+  kitGroup: THREE.Group;
+  heroDetailGroup: THREE.Group;
+}
+
 /**
- * Attaches distinct, authentic FIA F4 / F3 / F2 / F1 aerodynamic signature parts
- * using shared geometries and the car's own PBR livery/carbon materials.
+ * Attaches distinct, authentic FIA F4 / F3 / F2 / F1 aerodynamic signature parts,
+ * wing mirrors, Venturi diffuser strakes, procedural team sponsor decals, and racing number plates.
+ * Splits micro-details into heroDetailGroup for effortless distance-based LOD culling.
  */
 function attachSeriesAeroKit(
   model: THREE.Group,
@@ -818,13 +1194,19 @@ function attachSeriesAeroKit(
   bodyMat: THREE.Material,
   secondaryMat: THREE.Material,
   accentMat: THREE.Material,
+  sponsorDecalMat: THREE.Material | null,
+  numberPlateMat: THREE.Material | null,
   wheels: WheelRig[],
   shadowCastMeshes: THREE.Mesh[],
   castShadow: boolean,
   receiveShadow: boolean
-): void {
+): AeroKitRefs {
   const kitGroup = new THREE.Group();
   kitGroup.name = CAR_SERIES_SPECS[series].aeroKitName;
+
+  const heroDetailGroup = new THREE.Group();
+  heroDetailGroup.name = 'CarHeroDetails';
+  kitGroup.add(heroDetailGroup);
 
   const addPart = (
     geo: THREE.BufferGeometry,
@@ -835,62 +1217,99 @@ function attachSeriesAeroKit(
     rx = 0,
     ry = 0,
     rz = 0,
-    parent: THREE.Object3D = kitGroup
+    parent: THREE.Object3D = kitGroup,
+    cast = castShadow
   ): THREE.Mesh => {
     const m = new THREE.Mesh(geo, mat);
     m.position.set(px, py, pz);
     if (rx !== 0 || ry !== 0 || rz !== 0) m.rotation.set(rx, ry, rz);
-    m.castShadow = castShadow;
+    m.castShadow = cast;
     m.receiveShadow = receiveShadow;
     m.updateMatrix();
     m.matrixAutoUpdate = false;
     parent.add(m);
-    shadowCastMeshes.push(m);
+    if (cast) shadowCastMeshes.push(m);
     return m;
   };
+
+  // Universal twin aerodynamic sidepod wing mirrors (placed in heroDetailGroup for LOD)
+  for (const side of [-1, 1]) {
+    addPart(shared.mirrorStalkGeo, shared.carbonMat, side * 0.44, 0.62, 0.42, 0, 0, side * 0.18, heroDetailGroup, false);
+    addPart(shared.mirrorHousingGeo, bodyMat, side * 0.56, 0.66, 0.41, 0, side * 0.14, 0, heroDetailGroup, false);
+    addPart(
+      shared.mirrorLensGeo,
+      shared.mirrorGlassMat,
+      side * 0.56,
+      0.66,
+      0.345,
+      0,
+      Math.PI + side * 0.14,
+      0,
+      heroDetailGroup,
+      false
+    );
+  }
+
+  // Underfloor rear Venturi diffuser strake fins (visible from chase cam!)
+  const strakeXs = series === 'f4' ? [-0.22, 0.22] : [-0.42, -0.16, 0.16, 0.42];
+  for (const sx of strakeXs) {
+    addPart(shared.diffuserStrakeGeo, shared.carbonMat, sx, 0.17, -2.18, 0.22, 0, 0, heroDetailGroup, false);
+  }
+
+  // Procedural Sponsor & Racing Number Decals (sidepods, rear wing billboard, engine-cover shark fin)
+  if (sponsorDecalMat) {
+    // Left & right sidepod sponsor decal plates
+    addPart(shared.sponsorPlateGeo, sponsorDecalMat, -0.68, 0.46, -0.22, 0, -Math.PI / 2, 0, heroDetailGroup, false);
+    addPart(shared.sponsorPlateGeo, sponsorDecalMat, 0.68, 0.46, -0.22, 0, Math.PI / 2, 0, heroDetailGroup, false);
+    // Rear wing mainplane back sponsor billboard (always visible in Chase Cam!)
+    addPart(shared.rearWingBannerGeo, sponsorDecalMat, 0, 0.90, -2.26, 0.12, Math.PI, 0, kitGroup, false);
+  }
+  if (numberPlateMat) {
+    // Dorsal shark-fin racing number plates (left & right) + nosecone number badge
+    addPart(shared.numberPlateGeo, numberPlateMat, -0.024, 0.88, -1.16, 0, -Math.PI / 2, 0, heroDetailGroup, false);
+    addPart(shared.numberPlateGeo, numberPlateMat, 0.024, 0.88, -1.16, 0, Math.PI / 2, 0, heroDetailGroup, false);
+    addPart(shared.numberPlateGeo, numberPlateMat, 0, 0.455, 1.38, -Math.PI / 2 + 0.12, 0, 0, heroDetailGroup, false);
+  }
 
   if (series === 'f4') {
     // Tubular steel F4 safety roll hoop + twin rear diagonal brace struts
     addPart(shared.f4HoopGeo, shared.rollHoopMat, 0, 0.74, -0.22);
     addPart(shared.f4StrutGeo, shared.rollHoopMat, -0.14, 0.64, -0.46, -0.62, 0, 0.16);
     addPart(shared.f4StrutGeo, shared.rollHoopMat, 0.14, 0.64, -0.46, -0.62, 0, -0.16);
-    // Clean upright boxy F4 rear wing endplates
     addPart(shared.f4EndplateGeo, secondaryMat, -0.56, 0.78, -2.14);
     addPart(shared.f4EndplateGeo, secondaryMat, 0.56, 0.78, -2.14);
   } else if (series === 'f3') {
-    // Dallara F3 triangular overhead airbox intake + sleek dorsal shark fin
     addPart(shared.f3AirboxGeo, bodyMat, 0, 0.97, -0.26);
     addPart(shared.f3SharkFinGeo, bodyMat, 0, 0.86, -1.04);
-    // Central DRS actuator swan-neck pod
     addPart(shared.f3DrsPodGeo, shared.carbonMat, 0, 0.94, -2.18);
-    // Front wing endplate diveplanes
-    addPart(shared.f3DiveplaneGeo, accentMat, -0.82, 0.22, 2.28, 0.08, 0, 0.12);
-    addPart(shared.f3DiveplaneGeo, accentMat, 0.82, 0.22, 2.28, 0.08, 0, -0.12);
+    addPart(shared.f3DiveplaneGeo, accentMat, -0.82, 0.22, 2.28, 0.08, 0, 0.12, heroDetailGroup);
+    addPart(shared.f3DiveplaneGeo, accentMat, 0.82, 0.22, 2.28, 0.08, 0, -0.12, heroDetailGroup);
   } else if (series === 'f2') {
-    // Iconic Dallara F2 2024 curved crescent/gull-wing rear wing endplate arches
     addPart(shared.f2GullArchGeo, bodyMat, -0.66, 0.86, -2.20, 0, Math.PI / 2, 0.36);
     addPart(shared.f2GullArchGeo, bodyMat, 0.66, 0.86, -2.20, 0, Math.PI / 2, 0.36);
-    // Bold F2 dorsal shark fin + championship accent trim
     addPart(shared.f2SharkFinGeo, bodyMat, 0, 0.90, -1.10);
     addPart(shared.f2DrsPodGeo, shared.carbonMat, 0, 0.96, -2.22);
-    // Sidepod downwash strake fences
-    addPart(shared.f2SideStrakeGeo, shared.carbonMat, -0.68, 0.42, -0.45, 0.14, 0, -0.18);
-    addPart(shared.f2SideStrakeGeo, shared.carbonMat, 0.68, 0.42, -0.45, 0.14, 0, 0.18);
+    addPart(shared.f2SideStrakeGeo, shared.carbonMat, -0.68, 0.42, -0.45, 0.14, 0, -0.18, heroDetailGroup);
+    addPart(shared.f2SideStrakeGeo, shared.carbonMat, 0.68, 0.42, -0.45, 0.14, 0, 0.18, heroDetailGroup);
   } else {
-    // 2026 Formula 1 signature aero package:
+    // 2022-2026 Formula 1 ground-effect signature aero package:
     // 1. Broadcast T-Cam pod atop airbox roll hoop (yellow/carbon camera housing)
     addPart(shared.f1TcamStemGeo, shared.carbonMat, 0, 1.02, -0.32);
     addPart(shared.f1TcamBarGeo, shared.tcamYellowMat, 0, 1.11, -0.32);
     // 2. Ground-effect floor edge Venturi fences
     addPart(shared.f1FloorFenceGeo, shared.carbonMat, -0.81, 0.14, -0.42);
     addPart(shared.f1FloorFenceGeo, shared.carbonMat, 0.81, 0.14, -0.42);
-    // 3. Rear beam wing spanning below main rear wing
+    // 3. Rear beam wing + central swan-neck DRS actuator pylon & hydraulic pod
     addPart(shared.f1BeamWingGeo, shared.carbonMat, 0, 0.46, -2.24, -0.18, 0, 0);
-    // 4. Sidepod cooling louver gill decks + forward undercut bargeboard fins
-    addPart(shared.f1LouverGeo, shared.carbonMat, -0.48, 0.66, -0.48, 0.08, 0, -0.14);
-    addPart(shared.f1LouverGeo, shared.carbonMat, 0.48, 0.66, -0.48, 0.08, 0, 0.14);
-    addPart(shared.f1BargeFinGeo, shared.carbonMat, -0.68, 0.28, 0.68, 0, -0.22, 0);
-    addPart(shared.f1BargeFinGeo, shared.carbonMat, 0.68, 0.28, 0.68, 0, 0.22, 0);
+    addPart(shared.f1SwanPylonGeo, shared.carbonMat, 0, 0.72, -2.14, -0.15, 0, 0, heroDetailGroup);
+    addPart(shared.f1DrsPodGeo, shared.carbonMat, 0, 0.98, -2.18, 0, 0, 0, heroDetailGroup);
+    // 4. Sidepod cooling louver gill decks + undercut bargeboard fins + front wing endplate diveplanes
+    addPart(shared.f1LouverGeo, shared.carbonMat, -0.48, 0.66, -0.48, 0.08, 0, -0.14, heroDetailGroup, false);
+    addPart(shared.f1LouverGeo, shared.carbonMat, 0.48, 0.66, -0.48, 0.08, 0, 0.14, heroDetailGroup, false);
+    addPart(shared.f1BargeFinGeo, shared.carbonMat, -0.68, 0.28, 0.68, 0, -0.22, 0, heroDetailGroup);
+    addPart(shared.f1BargeFinGeo, shared.carbonMat, 0.68, 0.28, 0.68, 0, 0.22, 0, heroDetailGroup);
+    addPart(shared.f1FrontDiveplaneGeo, accentMat, -0.92, 0.22, 2.34, 0.08, 0, 0.14, heroDetailGroup, false);
+    addPart(shared.f1FrontDiveplaneGeo, accentMat, 0.92, 0.22, 2.34, 0.08, 0, -0.14, heroDetailGroup, false);
     // 5. Front wheel aero brow deflectors (mounted on front steerPivots so they steer with the wheels!)
     for (let i = 0; i < wheels.length; i++) {
       const w = wheels[i];
@@ -904,11 +1323,62 @@ function attachSeriesAeroKit(
       brow.updateMatrix();
       brow.matrixAutoUpdate = false;
       w.steerPivot.add(brow);
-      shadowCastMeshes.push(brow);
+      if (castShadow) shadowCastMeshes.push(brow);
     }
   }
 
   model.add(kitGroup);
+  return { kitGroup, heroDetailGroup };
+}
+
+function buildButterflySteeringWheel(
+  shared: SharedCarResources,
+  ownedDisposables: Array<{ dispose: () => void }>
+): { group: THREE.Group; rpmLedMats: THREE.MeshStandardMaterial[] } {
+  const wheelGrp = new THREE.Group();
+  wheelGrp.name = 'ProceduralSteeringWheel';
+
+  const body = new THREE.Mesh(shared.steerBodyGeo, shared.carbonMat);
+  body.updateMatrix();
+  body.matrixAutoUpdate = false;
+  wheelGrp.add(body);
+
+  for (const sx of [-0.125, 0.125]) {
+    const grip = new THREE.Mesh(shared.steerGripGeo, shared.interiorMat);
+    grip.position.set(sx, 0, 0);
+    grip.updateMatrix();
+    grip.matrixAutoUpdate = false;
+    wheelGrp.add(grip);
+  }
+
+  // Illuminated telemetry LCD screen facing driver (-Z)
+  const lcd = new THREE.Mesh(shared.steerLcdGeo, shared.steeringLcdMat);
+  lcd.position.set(0, -0.005, -0.018);
+  lcd.rotation.y = Math.PI;
+  lcd.updateMatrix();
+  lcd.matrixAutoUpdate = false;
+  wheelGrp.add(lcd);
+
+  // 5 live RPM shift LEDs across top of butterfly wheel (green -> red -> magenta redline)
+  const ledColors = [0x22c55e, 0x22c55e, 0xef4444, 0xef4444, 0xa855f7];
+  const rpmLedMats: THREE.MeshStandardMaterial[] = [];
+  for (let i = 0; i < 5; i++) {
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0x11151c,
+      emissive: ledColors[i],
+      emissiveIntensity: 0,
+      roughness: 0.2,
+    });
+    ownedDisposables.push(mat);
+    rpmLedMats.push(mat);
+    const led = new THREE.Mesh(shared.steerLedGeo, mat);
+    led.position.set(-0.068 + i * 0.034, 0.052, -0.017);
+    led.updateMatrix();
+    led.matrixAutoUpdate = false;
+    wheelGrp.add(led);
+  }
+
+  return { group: wheelGrp, rpmLedMats };
 }
 
 export function buildRealCarRig(
@@ -935,12 +1405,13 @@ export function buildRealCarRig(
   const matCache = new Map<string, THREE.Material>();
   const ownedDisposables: Array<{ dispose: () => void }> = [];
   const shadowCastMeshes: THREE.Mesh[] = [];
+  const wheelHeroNodes: THREE.Object3D[] = [];
 
   let rearFlap: THREE.Object3D | null = null;
   const frontWing: THREE.Object3D | null = model.getObjectByName('FrontWing') ?? null;
   const driverHead: THREE.Object3D | null =
     model.getObjectByName('DriverHelmet') ?? model.getObjectByName('Helmet') ?? null;
-  const steeringWheel: THREE.Object3D | null =
+  let steeringWheel: THREE.Object3D | null =
     model.getObjectByName('SteeringWheel') ?? null;
   let bodyMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial | null = null;
   let secondaryMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial | null = null;
@@ -983,6 +1454,31 @@ export function buildRealCarRig(
       }
     }
   });
+
+  // Procedural sponsor & racing-number decal materials
+  const decalPair = getLiveryDecalTextures(livery);
+  const sponsorDecalMat = decalPair
+    ? new THREE.MeshStandardMaterial({
+        map: decalPair.sponsorTex,
+        roughness: 0.28,
+        metalness: 0.14,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        side: THREE.DoubleSide,
+      })
+    : null;
+  const numberPlateMat = decalPair
+    ? new THREE.MeshStandardMaterial({
+        map: decalPair.numberTex,
+        roughness: 0.30,
+        metalness: 0.12,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        side: THREE.DoubleSide,
+      })
+    : null;
+  if (sponsorDecalMat) ownedDisposables.push(sponsorDecalMat);
+  if (numberPlateMat) ownedDisposables.push(numberPlateMat);
 
   // Wrap each of the 4 wheel nodes in an orthogonal steerPivot -> spinNode hierarchy
   const wheelSpecs = [
@@ -1037,7 +1533,7 @@ export function buildRealCarRig(
     return matched;
   };
 
-  // Pirelli-style sidewall compound color stripe ring (Red=Soft, Yellow=Medium, White=Hard)
+  // Pirelli-style sidewall compound color stripe ring + P ZERO lettering decal
   const stripeHex = TIRE_COMPOUND_RING_HEX[tireCompound] ?? 0xef4444;
   const tireStripeMat = new THREE.MeshStandardMaterial({
     color: stripeHex,
@@ -1047,6 +1543,25 @@ export function buildRealCarRig(
     metalness: 0.08,
   });
   ownedDisposables.push(tireStripeMat);
+
+  const sidewallTex = getTireSidewallTexture(tireCompound);
+  const tireSidewallMat = sidewallTex
+    ? new THREE.MeshStandardMaterial({
+        map: sidewallTex,
+        transparent: true,
+        alphaTest: 0.15,
+        roughness: 0.65,
+        side: THREE.DoubleSide,
+      })
+    : null;
+  if (tireSidewallMat) ownedDisposables.push(tireSidewallMat);
+
+  const caliperMat = new THREE.MeshStandardMaterial({
+    color: livery.caliperColor ?? livery.accentColor,
+    roughness: 0.28,
+    metalness: 0.62,
+  });
+  ownedDisposables.push(caliperMat);
 
   const wheels: WheelRig[] = [];
   for (let i = 0; i < wheelSpecs.length; i++) {
@@ -1060,7 +1575,6 @@ export function buildRealCarRig(
     steerPivot.position.copy(wheelNode.position);
     wheelNode.position.set(0, 0, 0);
 
-    // Adjust authentic narrower 13"/16"/18" wheel profiles per category
     if (series !== 'f1') {
       wheelNode.scale.set(
         spec.wheelScale[0] / spec.bodyScale[0],
@@ -1069,12 +1583,32 @@ export function buildRealCarRig(
       );
     }
 
-    const sideOutward = steerPivot.position.x >= 0 ? 0.162 : -0.162;
+    const sideSign = steerPivot.position.x >= 0 ? 1 : -1;
+    const sideOutward = sideSign * 0.165;
     const stripeMesh = new THREE.Mesh(shared.stripeGeo, tireStripeMat);
     stripeMesh.position.set(sideOutward, 0, 0);
     stripeMesh.updateMatrix();
     stripeMesh.matrixAutoUpdate = false;
     wheelNode.add(stripeMesh);
+
+    if (tireSidewallMat) {
+      const sidewall = new THREE.Mesh(shared.sidewallDiscGeo, tireSidewallMat);
+      sidewall.position.set(sideSign * 0.172, 0, 0);
+      sidewall.updateMatrix();
+      sidewall.matrixAutoUpdate = false;
+      wheelNode.add(sidewall);
+      wheelHeroNodes.push(sidewall);
+    }
+
+    // 2022+ 18-inch F1 aerodynamic wheel cover disc
+    if (series === 'f1' && !useFastMobileMaterial) {
+      const cover = new THREE.Mesh(shared.wheelCoverGeo, shared.wheelCoverMat);
+      cover.position.set(sideSign * 0.135, 0, 0);
+      cover.updateMatrix();
+      cover.matrixAutoUpdate = false;
+      wheelNode.add(cover);
+      wheelHeroNodes.push(cover);
+    }
 
     parent.remove(wheelNode);
     steerPivot.add(wheelNode);
@@ -1090,21 +1624,23 @@ export function buildRealCarRig(
     });
   }
 
-  // Attach series-specific F4 / F3 / F2 / F1 aerodynamic signature package
-  attachSeriesAeroKit(
+  // Attach series-specific F4 / F3 / F2 / F1 aerodynamic signature package + mirrors + decals
+  const { kitGroup, heroDetailGroup } = attachSeriesAeroKit(
     model,
     series,
     shared,
     bodyMat ?? shared.carbonMat,
     secondaryMat ?? shared.carbonMat,
     accentMat ?? shared.carbonMat,
+    sponsorDecalMat,
+    numberPlateMat,
     wheels,
     shadowCastMeshes,
     canCastShadow,
     canReceiveShadow
   );
 
-  // Heat-reactive cherry-red HDR brake rotors tucked inside wheel hubs (emissiveIntensity > 1.5 under heavy braking)
+  // Heat-reactive cherry-red HDR brake rotors + team calipers + carbon brake ducts inside wheel hubs
   const brakeGlowMat = new THREE.MeshStandardMaterial({
     color: 0x26100c,
     emissive: 0xff1e08,
@@ -1114,12 +1650,28 @@ export function buildRealCarRig(
   });
   ownedDisposables.push(brakeGlowMat);
   for (let i = 0; i < wheels.length; i++) {
-    const rotor = new THREE.Mesh(shared.rotorGeo, brakeGlowMat);
     const sideInward = wheels[i].steerPivot.position.x > 0 ? -0.055 : 0.055;
+    const rotor = new THREE.Mesh(shared.rotorGeo, brakeGlowMat);
     rotor.position.set(sideInward, 0, 0);
     rotor.updateMatrix();
     rotor.matrixAutoUpdate = false;
     wheels[i].steerPivot.add(rotor);
+
+    if (!useFastMobileMaterial) {
+      const caliper = new THREE.Mesh(shared.caliperGeo, caliperMat);
+      caliper.position.set(sideInward * 1.15, -0.05, wheels[i].isFront ? -0.11 : 0.11);
+      caliper.updateMatrix();
+      caliper.matrixAutoUpdate = false;
+      wheels[i].steerPivot.add(caliper);
+      wheelHeroNodes.push(caliper);
+
+      const duct = new THREE.Mesh(shared.brakeDuctGeo, shared.carbonMat);
+      duct.position.set(sideInward * 2.0, 0.03, 0.02);
+      duct.updateMatrix();
+      duct.matrixAutoUpdate = false;
+      wheels[i].steerPivot.add(duct);
+      wheelHeroNodes.push(duct);
+    }
   }
 
   // FIA rear rain/ERS light on rear crash structure (-Z) tuned for HDR bloom
@@ -1193,43 +1745,74 @@ export function buildRealCarRig(
     ownedDisposables.push(vortexMat);
   }
 
-  // Animated 3D Driver Helmet inside cockpit if not already present in GLB
+  // Animated 3D Butterfly Steering Wheel with live RPM shift LEDs (mounted if GLB lacks one)
+  let rpmLedMats: THREE.MeshStandardMaterial[] = [];
+  if (!steeringWheel && !useFastMobileMaterial) {
+    const sw = buildButterflySteeringWheel(shared, ownedDisposables);
+    sw.group.position.set(0, 0.55 * spec.bodyScale[1], 0.34 * spec.bodyScale[2]);
+    sw.group.rotation.x = -0.32;
+    bodyGroup.add(sw.group);
+    steeringWheel = sw.group;
+    rpmLedMats = sw.rpmLedMats;
+  }
+
+  // Animated 3D Driver Helmet + HANS Collar + Racing Suit Shoulders inside cockpit
   let resolvedDriverHead: THREE.Object3D | null = driverHead;
   if (!resolvedDriverHead) {
+    const torso = new THREE.Mesh(shared.driverTorsoGeo, secondaryMat ?? shared.interiorMat);
+    torso.position.set(0, 0.44 * spec.bodyScale[1], -0.09 * spec.bodyScale[2]);
+    torso.updateMatrix();
+    torso.matrixAutoUpdate = false;
+    const hans = new THREE.Mesh(shared.hansCollarGeo, shared.carbonMat);
+    hans.position.set(0, 0.55 * spec.bodyScale[1], -0.09 * spec.bodyScale[2]);
+    hans.updateMatrix();
+    hans.matrixAutoUpdate = false;
+    bodyGroup.add(torso, hans);
+
     const helmetGroup = new THREE.Group();
-    helmetGroup.position.set(0, 0.64 * spec.bodyScale[1], -0.08 * spec.bodyScale[2]);
+    helmetGroup.position.set(0, 0.65 * spec.bodyScale[1], -0.08 * spec.bodyScale[2]);
     const shellMat = isSoftwareGl
       ? new THREE.MeshStandardMaterial({
-          color: livery.accentColor,
+          color: livery.helmetPrimary ?? livery.accentColor,
           roughness: 0.16,
           metalness: 0.35,
         })
       : new THREE.MeshPhysicalMaterial({
-          color: livery.accentColor,
-          roughness: 0.12,
+          color: livery.helmetPrimary ?? livery.accentColor,
+          roughness: 0.11,
           metalness: 0.38,
           clearcoat: 1.0,
           clearcoatRoughness: 0.05,
-          envMapIntensity: 1.6,
+          envMapIntensity: 1.65,
         });
+    const stripeMat = new THREE.MeshStandardMaterial({
+      color: livery.helmetAccent ?? livery.bodyColor,
+      roughness: 0.18,
+      metalness: 0.3,
+    });
     const shell = new THREE.Mesh(shared.helmetShellGeo, shellMat);
     shell.scale.set(0.92, 0.96, 1.08);
     shell.updateMatrix();
     shell.matrixAutoUpdate = false;
+    const hStripe = new THREE.Mesh(shared.helmetStripeGeo, stripeMat);
+    hStripe.position.set(0, 0.068, -0.01);
+    hStripe.updateMatrix();
+    hStripe.matrixAutoUpdate = false;
     const visor = new THREE.Mesh(shared.helmetVisorGeo, shared.visorMat);
     visor.position.set(0, 0.01, 0.02);
     visor.updateMatrix();
     visor.matrixAutoUpdate = false;
-    helmetGroup.add(shell, visor);
+    helmetGroup.add(shell, hStripe, visor);
     bodyGroup.add(helmetGroup);
     resolvedDriverHead = helmetGroup;
-    ownedDisposables.push(shellMat);
+    ownedDisposables.push(shellMat, stripeMat);
   }
 
   const shadowDisc = createContactShadowMesh(shared, series);
   root.add(shadowDisc);
 
   let currentCastShadow = canCastShadow;
+  let currentLod: 0 | 1 | 2 = 0;
 
   return {
     root,
@@ -1239,6 +1822,7 @@ export function buildRealCarRig(
     frontWing,
     driverHead: resolvedDriverHead,
     steeringWheel,
+    rpmLedMats,
     rainLightMat,
     brakeGlowMat,
     exhaustGlowMat,
@@ -1247,6 +1831,10 @@ export function buildRealCarRig(
     vortexGroup,
     vortexMat,
     tireStripeMat,
+    tireSidewallMat,
+    sponsorDecalMat,
+    numberPlateMat,
+    caliperMat,
     bodyMat,
     secondaryMat,
     accentMat,
@@ -1261,6 +1849,17 @@ export function buildRealCarRig(
       for (let i = 0; i < shadowCastMeshes.length; i++) {
         shadowCastMeshes[i].castShadow = next;
       }
+    },
+    setLodLevel: (level: 0 | 1 | 2) => {
+      if (level === currentLod) return;
+      currentLod = level;
+      const showHero = level === 0;
+      heroDetailGroup.visible = showHero;
+      for (let i = 0; i < wheelHeroNodes.length; i++) {
+        wheelHeroNodes[i].visible = showHero;
+      }
+      if (steeringWheel) steeringWheel.visible = showHero;
+      kitGroup.visible = level < 2;
     },
     dispose: () => {
       ownedDisposables.forEach((d) => d.dispose());
@@ -1282,31 +1881,32 @@ export function buildFallbackCarRig(
   root.add(bodyGroup);
 
   const spec = CAR_SERIES_SPECS[series];
+  const fin = resolveFinishParams(livery.finish ?? 'gloss');
   bodyGroup.scale.set(spec.bodyScale[0], spec.bodyScale[1], spec.bodyScale[2]);
 
   const paintMat = isSoftwareGl
     ? new THREE.MeshStandardMaterial({
         color: livery.bodyColor,
-        roughness: 0.24,
-        metalness: 0.38,
+        roughness: fin.roughness + 0.04,
+        metalness: fin.metalness,
       })
     : new THREE.MeshPhysicalMaterial({
         color: livery.bodyColor,
-        roughness: 0.2,
-        metalness: 0.4,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.08,
-        envMapIntensity: 1.6,
+        roughness: fin.roughness,
+        metalness: fin.metalness,
+        clearcoat: fin.clearcoat,
+        clearcoatRoughness: fin.clearcoatRoughness,
+        envMapIntensity: 1.45,
       });
   const secondaryMat = new THREE.MeshStandardMaterial({
     color: livery.secondaryColor,
-    roughness: 0.35,
-    metalness: 0.25,
+    roughness: 0.34,
+    metalness: 0.24,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: livery.accentColor,
-    roughness: 0.28,
-    metalness: 0.2,
+    roughness: 0.24,
+    metalness: 0.22,
   });
   const stripeHex = TIRE_COMPOUND_RING_HEX[tireCompound] ?? 0xef4444;
   const tireStripeMat = new THREE.MeshStandardMaterial({
@@ -1315,53 +1915,91 @@ export function buildFallbackCarRig(
     emissiveIntensity: 0.3,
     roughness: 0.45,
   });
+  const ownedDisposables: Array<{ dispose: () => void }> = [
+    paintMat,
+    secondaryMat,
+    accentMat,
+    tireStripeMat,
+  ];
+
+  const decalPair = getLiveryDecalTextures(livery);
+  const sponsorDecalMat = decalPair
+    ? new THREE.MeshStandardMaterial({ map: decalPair.sponsorTex, roughness: 0.28, side: THREE.DoubleSide })
+    : null;
+  const numberPlateMat = decalPair
+    ? new THREE.MeshStandardMaterial({ map: decalPair.numberTex, roughness: 0.30, side: THREE.DoubleSide })
+    : null;
+  if (sponsorDecalMat) ownedDisposables.push(sponsorDecalMat);
+  if (numberPlateMat) ownedDisposables.push(numberPlateMat);
 
   const canCast = castShadow && !isSoftwareGl;
   const canRecv = !isSoftwareGl;
   const shadowCastMeshes: THREE.Mesh[] = [];
 
-  const floor = new THREE.Mesh(shared.fbFloorGeo, shared.carbonMat);
-  floor.position.set(0, 0.16, 0.05);
-  floor.castShadow = canCast;
-  floor.receiveShadow = canRecv;
-  bodyGroup.add(floor);
-  shadowCastMeshes.push(floor);
+  const addMesh = (
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    x: number,
+    y: number,
+    z: number,
+    rx = 0,
+    ry = 0,
+    rz = 0,
+    parent: THREE.Object3D = bodyGroup
+  ) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    if (rx || ry || rz) m.rotation.set(rx, ry, rz);
+    m.castShadow = canCast;
+    m.receiveShadow = canRecv;
+    parent.add(m);
+    shadowCastMeshes.push(m);
+    return m;
+  };
 
-  const tub = new THREE.Mesh(shared.fbTubGeo, paintMat);
-  tub.position.set(0, 0.42, 0.2);
-  tub.castShadow = canCast;
-  tub.receiveShadow = canRecv;
-  bodyGroup.add(tub);
-  shadowCastMeshes.push(tub);
+  // Sculpted ground-effect floor, monocoque survival cell, tapered nosecone, undercut sidepods, engine cover
+  addMesh(shared.fbFloorGeo, shared.carbonMat, 0, 0.14, -0.05);
+  addMesh(shared.fbTubGeo, paintMat, 0, 0.42, 0.05);
+  addMesh(shared.fbNoseGeo, paintMat, 0, 0.32, 1.72, 0.09);
+  addMesh(shared.fbSidepodGeo, paintMat, -0.50, 0.41, -0.26, 0, 0.08, -0.06);
+  addMesh(shared.fbSidepodGeo, paintMat, 0.50, 0.41, -0.26, 0, -0.08, 0.06);
+  addMesh(shared.fbEngineCoverGeo, secondaryMat, 0, 0.70, -0.92, -0.14);
 
-  const nose = new THREE.Mesh(shared.fbNoseGeo, paintMat);
-  nose.position.set(0, 0.34, 1.85);
-  nose.rotation.x = 0.08;
-  bodyGroup.add(nose);
-  shadowCastMeshes.push(nose);
+  // Halo cockpit protection arch (F3/F2/F1)
+  if (spec.hasHalo) {
+    addMesh(shared.fbHaloArchGeo, shared.carbonMat, 0, 0.72, 0.05);
+    addMesh(shared.fbHaloPillarGeo, shared.carbonMat, 0, 0.62, 0.36, 0.48);
+  }
 
-  const frontWing = new THREE.Mesh(
-    series === 'f4' ? shared.fbFrontWingF4Geo : shared.fbFrontWingGeo,
-    accentMat
-  );
-  frontWing.position.set(0, 0.14, 2.45);
-  bodyGroup.add(frontWing);
-  shadowCastMeshes.push(frontWing);
+  // Multi-element front wing + endplates
+  const frontWingGroup = new THREE.Group();
+  frontWingGroup.position.set(0, 0.14, 2.42);
+  addMesh(series === 'f4' ? shared.fbFrontWingF4Geo : shared.fbFrontWingGeo, accentMat, 0, 0, 0, 0, 0, 0, frontWingGroup);
+  if (series !== 'f4') {
+    addMesh(shared.fbFrontFlapGeo, paintMat, 0, 0.065, -0.14, -0.24, 0, 0, frontWingGroup);
+  }
+  const fwHalf = series === 'f4' ? 0.74 : 0.96;
+  addMesh(shared.fbEndplateGeo, secondaryMat, -fwHalf, 0.16, -0.04, 0, 0, 0, frontWingGroup);
+  addMesh(shared.fbEndplateGeo, secondaryMat, fwHalf, 0.16, -0.04, 0, 0, 0, frontWingGroup);
+  bodyGroup.add(frontWingGroup);
 
-  const rearWing = new THREE.Mesh(
+  // Rear wing mainplane + DRS flap
+  const rearWing = addMesh(
     series === 'f4' ? shared.fbRearWingF4Geo : shared.fbRearWingGeo,
-    secondaryMat
+    secondaryMat,
+    0,
+    0.96,
+    -2.18
   );
-  rearWing.position.set(0, 0.96, -2.15);
-  bodyGroup.add(rearWing);
-  shadowCastMeshes.push(rearWing);
+  addMesh(shared.fbEndplateGeo, secondaryMat, -0.54, 0.80, -2.18);
+  addMesh(shared.fbEndplateGeo, secondaryMat, 0.54, 0.80, -2.18);
 
   const wheels: WheelRig[] = [];
   const wheelCoords: Array<[number, number, number, boolean]> = [
-    [-0.8, 0.35, 1.7, true],
-    [0.8, 0.35, 1.7, true],
-    [-0.75, 0.355, -1.7, false],
-    [0.75, 0.355, -1.7, false],
+    [-0.82, 0.355, 1.72, true],
+    [0.82, 0.355, 1.72, true],
+    [-0.78, 0.355, -1.70, false],
+    [0.78, 0.355, -1.70, false],
   ];
 
   wheelCoords.forEach(([wx, wy, wz, isFront], i) => {
@@ -1370,6 +2008,10 @@ export function buildFallbackCarRig(
     const spinNode = new THREE.Mesh(shared.fbTireGeo, shared.tireMat);
     spinNode.castShadow = canCast;
     shadowCastMeshes.push(spinNode);
+    const sideOut = wx >= 0 ? 0.172 : -0.172;
+    const stripe = new THREE.Mesh(shared.stripeGeo, tireStripeMat);
+    stripe.position.set(sideOut, 0, 0);
+    spinNode.add(stripe);
     steerPivot.add(spinNode);
     bodyGroup.add(steerPivot);
     wheels.push({
@@ -1377,37 +2019,56 @@ export function buildFallbackCarRig(
       spinNode,
       isFront,
       baseY: wy,
-      radius: 0.35,
+      radius: 0.355,
       phase: i * 1.57,
     });
   });
 
-  attachSeriesAeroKit(
+  const { kitGroup, heroDetailGroup } = attachSeriesAeroKit(
     bodyGroup,
     series,
     shared,
     paintMat,
     secondaryMat,
     accentMat,
+    sponsorDecalMat,
+    numberPlateMat,
     wheels,
     shadowCastMeshes,
     canCast,
     canRecv
   );
 
+  // Driver helmet in fallback rig
+  const helmetGroup = new THREE.Group();
+  helmetGroup.position.set(0, 0.65, -0.08);
+  const helmetMat = new THREE.MeshStandardMaterial({
+    color: livery.helmetPrimary ?? livery.accentColor,
+    roughness: 0.16,
+    metalness: 0.35,
+  });
+  ownedDisposables.push(helmetMat);
+  helmetGroup.add(new THREE.Mesh(shared.helmetShellGeo, helmetMat));
+  const visor = new THREE.Mesh(shared.helmetVisorGeo, shared.visorMat);
+  visor.position.set(0, 0.01, 0.02);
+  helmetGroup.add(visor);
+  bodyGroup.add(helmetGroup);
+
   const shadowDisc = createContactShadowMesh(shared, series);
   root.add(shadowDisc);
 
   let currentCastShadow = canCast;
+  let currentLod: 0 | 1 | 2 = 0;
 
   return {
     root,
     bodyGroup,
     wheels,
     rearFlap: spec.hasDrs ? rearWing : null,
-    frontWing,
-    driverHead: null,
+    frontWing: frontWingGroup,
+    driverHead: helmetGroup,
     steeringWheel: null,
+    rpmLedMats: [],
     rainLightMat: null,
     brakeGlowMat: null,
     exhaustGlowMat: null,
@@ -1416,6 +2077,10 @@ export function buildFallbackCarRig(
     vortexGroup: null,
     vortexMat: null,
     tireStripeMat,
+    tireSidewallMat: null,
+    sponsorDecalMat,
+    numberPlateMat,
+    caliperMat: null,
     bodyMat: paintMat,
     secondaryMat,
     accentMat,
@@ -1431,8 +2096,14 @@ export function buildFallbackCarRig(
         shadowCastMeshes[i].castShadow = next;
       }
     },
+    setLodLevel: (level: 0 | 1 | 2) => {
+      if (level === currentLod) return;
+      currentLod = level;
+      heroDetailGroup.visible = level === 0;
+      kitGroup.visible = level < 2;
+    },
     dispose: () => {
-      [paintMat, secondaryMat, accentMat, tireStripeMat].forEach((m) => m.dispose());
+      ownedDisposables.forEach((m) => m.dispose());
     },
   };
 }
@@ -1456,7 +2127,9 @@ export function updateCarRigAnimation(
   frontWingDetached = false,
   physPitch?: number,
   physRoll?: number,
-  groundClearance = 0
+  groundClearance = 0,
+  rpmNorm = 0.25,
+  wheelCompressions?: [number, number, number, number]
 ): void {
   const absSpeed = Math.abs(speedMs);
   const flDetached = detachedWheels?.[0] ?? false;
@@ -1477,9 +2150,11 @@ export function updateCarRigAnimation(
     const sideSign = w.steerPivot.position.x >= 0 ? 1 : -1;
     const rollDeflection = airborne
       ? 0
+      : wheelCompressions
+      ? Math.max(-0.024, Math.min(0.024, wheelCompressions[i] ?? 0))
       : Math.max(-0.016, Math.min(0.016, aLat * 0.00055 * sideSign));
     const aeroSquat = airborne
-      ? 0.028 // Wheels droop downward on rebound suspension when car launches airborne
+      ? 0.028
       : -Math.min(0.014, (absSpeed / 95) * (absSpeed / 95) * 0.014);
     const vib =
       (!airborne && roughSurface && absSpeed > 4) || impactJolt > 0.1
@@ -1535,6 +2210,13 @@ export function updateCarRigAnimation(
 
   if (rig.steeringWheel) {
     rig.steeringWheel.rotation.z = -steerAngle * 3.2;
+    if (rig.rpmLedMats.length === 5) {
+      const flash = rpmNorm > 0.94 ? (Math.sin(elapsed * 32) > 0 ? 3.2 : 0.2) : 2.2;
+      for (let i = 0; i < 5; i++) {
+        const thresh = 0.52 + i * 0.095;
+        rig.rpmLedMats[i].emissiveIntensity = rpmNorm >= thresh ? flash : 0;
+      }
+    }
   }
 
   if (rig.frontWing) {
@@ -1553,8 +2235,8 @@ export function updateCarRigAnimation(
   }
 
   if (rig.rearFlap) {
-    const targetFlap = drsActive ? -0.48 : 0;
-    rig.rearFlap.rotation.x += (targetFlap - rig.rearFlap.rotation.x) * Math.min(1, dt * 15);
+    const targetFlap = drsActive ? -0.52 : 0;
+    rig.rearFlap.rotation.x += (targetFlap - rig.rearFlap.rotation.x) * Math.min(1, dt * 16);
   }
 
   if (rig.rainLightMat) {
@@ -1566,14 +2248,13 @@ export function updateCarRigAnimation(
   }
 
   if (rig.brakeGlowMat) {
-    // Physically accurate carbon-carbon rotor blackbody thermal ramp: crimson -> cherry red -> blazing orange-gold
     const g = Math.max(0, Math.min(1, brakeGlow));
     rig.brakeGlowMat.emissive.setRGB(
       1.0,
       0.06 + g * g * 0.44,
       0.01 + Math.max(0, g - 0.55) * 0.28
     );
-    rig.brakeGlowMat.emissiveIntensity = g * 6.8;
+    rig.brakeGlowMat.emissiveIntensity = g * 7.2;
   }
 
   if (rig.exhaustGlowMat) {
