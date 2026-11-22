@@ -542,4 +542,159 @@ test('Fuel burns under throttle, sequential upshifts trigger shiftCutTimer, and 
   assert.ok(maxRollAbs > 0.008, `Expected dynamic 3D chassis roll response > 0.008 rad, got ${maxRollAbs}`);
 });
 
+test('Remastered 4-wheel model computes per-wheel loads, kerb contact patches, downforce ride compression, and inside-front trail-brake lockup', () => {
+  const s0 = sampleAt(0, TRACK);
+  const heading0 = Math.atan2(s0.tx, s0.tz);
+
+  // 1. Straddling the right edge of the track places FR/RR onto kerb while FL/RL stay on asphalt
+  const edgeLat = TRACK.halfWidth - 0.25;
+  const edgeCar = createInitialCarState(
+    s0.x + s0.rx * edgeLat,
+    s0.y,
+    s0.z + s0.rz * edgeLat,
+    heading0,
+    0,
+    0,
+    edgeLat
+  );
+  stepCarPhysics(edgeCar, { throttle: 0.5, brake: 0, steer: 0, ers: false }, TRACK, 'f1', 1 / 60, true);
+  assert.equal(edgeCar.wheels[0].surface, 'asphalt', 'Left-front wheel should remain on asphalt');
+  assert.equal(edgeCar.wheels[2].surface, 'asphalt', 'Left-rear wheel should remain on asphalt');
+  assert.equal(edgeCar.wheels[1].surface, 'kerb', 'Right-front wheel should detect kerb contact patch');
+  assert.equal(edgeCar.wheels[3].surface, 'kerb', 'Right-rear wheel should detect kerb contact patch');
+
+  // 2. High-speed left turn loads outside Right wheels (FR > FL, RR > RL) & compresses ground-effect ride height
+  const cornerCar = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  const initialRideMm = cornerCar.rideHeightMm;
+  for (let i = 0; i < 140; i++) {
+    stepCarPhysics(cornerCar, { throttle: 1, brake: 0, steer: 0, ers: true }, TRACK, 'f1', 1 / 60, true);
+  }
+  assert.ok(cornerCar.downforceN > 12000, `Expected substantial F1 downforce > 12kN, got ${cornerCar.downforceN}`);
+  assert.ok(
+    cornerCar.rideHeightMm < initialRideMm - 6,
+    `Expected high-speed downforce to compress ride height (${cornerCar.rideHeightMm}mm vs ${initialRideMm}mm)`
+  );
+
+  for (let i = 0; i < 18; i++) {
+    stepCarPhysics(cornerCar, { throttle: 0.8, brake: 0, steer: -0.7, ers: false }, TRACK, 'f1', 1 / 60, true);
+  }
+  assert.ok(
+    cornerCar.wheels[1].loadN > cornerCar.wheels[0].loadN * 1.12,
+    `Turning left must shift load onto outside FR (${cornerCar.wheels[1].loadN.toFixed(0)}N) > inside FL (${cornerCar.wheels[0].loadN.toFixed(0)}N)`
+  );
+  assert.ok(
+    cornerCar.wheels[3].loadN > cornerCar.wheels[2].loadN * 1.1,
+    `Turning left must shift load onto outside RR (${cornerCar.wheels[3].loadN.toFixed(0)}N) > inside RL (${cornerCar.wheels[2].loadN.toFixed(0)}N)`
+  );
+
+  // Trail braking while turning left unloads inside FL so FL locks before/harder than loaded outside FR
+  let sawDownshiftBlip = false;
+  for (let i = 0; i < 18; i++) {
+    stepCarPhysics(cornerCar, { throttle: 0, brake: 1, steer: -0.75, ers: false }, TRACK, 'f1', 1 / 60, true);
+    if (cornerCar.downshiftBlipTimer > 0) sawDownshiftBlip = true;
+  }
+  assert.ok(
+    cornerCar.wheels[0].slipRatio >= cornerCar.wheels[1].slipRatio,
+    'Unloaded inside front wheel should experience >= lockup slip than loaded outside front wheel'
+  );
+  assert.equal(sawDownshiftBlip, true, 'Sequential downshifting under hard braking must fire downshiftBlipTimer');
+});
+
+test('Track banking pulls cars down banked curves and fixed-timestep 240Hz physics is frame-rate independent (60Hz vs 120Hz)', () => {
+  // 1. Banking test: clone TRACK with 0.28 rad (~16 deg) banking (right side higher -> pulls car left / -rx)
+  const bankedTrack = {
+    ...TRACK,
+    samples: TRACK.samples.map((s) => ({ ...s, bank: 0.28 })),
+  };
+  const s0 = sampleAt(0, bankedTrack);
+  const heading0 = Math.atan2(s0.tx, s0.tz);
+
+  const flatCar = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  const bankedCar = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  for (let i = 0; i < 60; i++) {
+    stepCarPhysics(flatCar, { throttle: 0.8, brake: 0, steer: 0, ers: false }, TRACK, 'f1', 1 / 60, true);
+    stepCarPhysics(bankedCar, { throttle: 0.8, brake: 0, steer: 0, ers: false }, bankedTrack, 'f1', 1 / 60, true);
+  }
+  assert.ok(bankedCar.bankAngleRad > 0.25, 'Car must read local track banking angle');
+  assert.ok(
+    bankedCar.lateralOffset < flatCar.lateralOffset - 0.15,
+    `Positive banking (right edge higher) must pull car laterally left (${bankedCar.lateralOffset.toFixed(3)} vs ${flatCar.lateralOffset.toFixed(3)})`
+  );
+
+  // 2. Frame-rate independence: 60 steps @ 1/60s vs 120 steps @ 1/120s must match tightly
+  const car60 = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  const car120 = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  for (let i = 0; i < 60; i++) {
+    stepCarPhysics(car60, { throttle: 1, brake: 0, steer: -0.15, ers: true }, TRACK, 'f1', 1 / 60, true);
+  }
+  for (let i = 0; i < 120; i++) {
+    stepCarPhysics(car120, { throttle: 1, brake: 0, steer: -0.15, ers: true }, TRACK, 'f1', 1 / 120, true);
+  }
+  assert.ok(
+    Math.abs(car60.speedMs - car120.speedMs) < 0.001,
+    `60Hz (${car60.speedMs}) vs 120Hz (${car120.speedMs}) speed must match under 240Hz fixed stepping`
+  );
+  assert.ok(
+    Math.hypot(car60.x - car120.x, car60.z - car120.z) < 0.001,
+    '60Hz vs 120Hz world position must be virtually identical'
+  );
+  assert.equal(car60.gear, car120.gear, '60Hz vs 120Hz gear selection must match exactly');
+});
+
+test('Driving assists (ABS + Traction Control) dampen front lockup and corner-exit wheelspin', () => {
+  const s0 = sampleAt(0, TRACK);
+  const heading0 = Math.atan2(s0.tx, s0.tz);
+
+  // ABS comparison under max braking + turn-in
+  const rawBrake = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  const absBrake = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  for (let i = 0; i < 90; i++) {
+    stepCarPhysics(rawBrake, { throttle: 1, brake: 0, steer: 0, ers: true }, TRACK, 'f1', 1 / 60, true);
+    stepCarPhysics(absBrake, { throttle: 1, brake: 0, steer: 0, ers: true }, TRACK, 'f1', 1 / 60, true);
+  }
+  for (let i = 0; i < 8; i++) {
+    stepCarPhysics(rawBrake, { throttle: 0, brake: 1, steer: -0.8, ers: false }, TRACK, 'f1', 1 / 60, true);
+    stepCarPhysics(
+      absBrake,
+      { throttle: 0, brake: 1, steer: -0.8, ers: false, assists: { abs: 1.0 } },
+      TRACK,
+      'f1',
+      1 / 60,
+      true
+    );
+  }
+  assert.ok(
+    absBrake.brakeLockup < rawBrake.brakeLockup * 0.25,
+    `Full ABS (${absBrake.brakeLockup.toFixed(3)}) must heavily suppress lockup vs raw (${rawBrake.brakeLockup.toFixed(3)})`
+  );
+
+  // Traction control comparison under heavy slow-corner exit throttle on F2
+  const rawTc = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  const fullTc = createInitialCarState(s0.x, s0.y, s0.z, heading0, 0, 0, 0);
+  const fx = Math.sin(heading0);
+  const fz = Math.cos(heading0);
+  rawTc.vx = fx * 24;
+  rawTc.vz = fz * 24;
+  rawTc.speedMs = 24;
+  fullTc.vx = fx * 24;
+  fullTc.vz = fz * 24;
+  fullTc.speedMs = 24;
+  for (let i = 0; i < 12; i++) {
+    stepCarPhysics(rawTc, { throttle: 1, brake: 0, steer: -0.9, ers: false }, TRACK, 'f2', 1 / 60, true);
+    stepCarPhysics(
+      fullTc,
+      { throttle: 1, brake: 0, steer: -0.9, ers: false, assists: { tractionControl: 1.0 } },
+      TRACK,
+      'f2',
+      1 / 60,
+      true
+    );
+  }
+  assert.ok(
+    fullTc.powerOversteer < rawTc.powerOversteer * 0.3,
+    `Full TC (${fullTc.powerOversteer.toFixed(3)}) must curb F2 exit oversteer vs raw (${rawTc.powerOversteer.toFixed(3)})`
+  );
+});
+
+
 

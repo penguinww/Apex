@@ -273,6 +273,31 @@ export const SERIES_PHYSICS: Record<CarSeries, SeriesPhysicsSpec> = {
   },
 };
 
+export type WheelIndex = 0 | 1 | 2 | 3; // 0: FL, 1: FR, 2: RL, 3: RR
+
+export interface WheelTelemetry {
+  slipRatio: number; // 0..1 longitudinal/combined slip intensity (wheelspin / lockup)
+  slipAngle: number; // signed wheel slip angle (rad)
+  loadN: number; // instantaneous vertical normal load on tire contact patch (N)
+  surface: SurfaceType; // track surface directly beneath this wheel contact patch
+  temp: number; // 0..1 individual tire temperature
+  brakeTemp: number; // 0..1 individual brake rotor temperature
+  compression: number; // 0..1 suspension travel compression (0 = airborne/unloaded, 1 = bump stop)
+  locked: boolean; // true when this wheel is actively locking under braking
+}
+
+export interface DrivingAssists {
+  tractionControl: number; // 0 (off) .. 1 (full TC)
+  abs: number; // 0 (off) .. 1 (full ABS)
+  steeringAssist: number; // 0 (off) .. 1 (counter-steer & stability help)
+}
+
+export const ASSIST_PRESETS: Record<'off' | 'sport' | 'full', DrivingAssists> = {
+  off: { tractionControl: 0, abs: 0, steeringAssist: 0 },
+  sport: { tractionControl: 0.45, abs: 0.45, steeringAssist: 0.35 },
+  full: { tractionControl: 0.85, abs: 0.85, steeringAssist: 0.7 },
+};
+
 export interface ControlInputs {
   throttle: number; // 0..1
   brake: number; // 0..1
@@ -281,6 +306,8 @@ export interface ControlInputs {
   drsRequested?: boolean;
   slipstreamFactor?: number; // 0..1 aerodynamic tow behind an ahead rival
   currentLap?: number; // 1-based lap count for tire wear scaling
+  assists?: Partial<DrivingAssists>;
+  brakeBias?: number; // 0.50..0.64 front brake bias override (default 0.56)
 }
 
 export interface CarPhysicsState {
@@ -317,6 +344,13 @@ export interface CarPhysicsState {
   slipstreamActive: boolean;
   gear: number; // 0 = neutral, 1..8 = forward gears, -1 = reverse
   shiftCutTimer: number; // Brief sequential gearbox upshift torque cut (sec)
+  downshiftBlipTimer: number; // Brief sequential downshift auto-blip pulse (sec)
+  revLimiterActive: boolean; // True when bouncing off the rev limiter near redline
+  engineLoad: number; // 0..1 combustion torque load (for on-load vs off-load audio mix)
+  downforceN: number; // Instantaneous total aerodynamic downforce (N)
+  rideHeightMm: number; // Ground-effect plank ride height (mm)
+  bankAngleRad: number; // Track lateral banking angle under chassis (rad; >0 right side higher)
+  brakeBias: number; // Front brake balance fraction (0.50..0.64)
   fuelKg: number; // Remaining race fuel load (kg) affecting mass & braking
   rpmNorm: number; // 0..1 engine RPM bar
   ersBattery: number; // 0..100
@@ -324,6 +358,9 @@ export interface CarPhysicsState {
   inDrsZone: boolean;
   drsActive: boolean;
   surface: SurfaceType;
+  wheels: [WheelTelemetry, WheelTelemetry, WheelTelemetry, WheelTelemetry]; // [FL, FR, RL, RR]
+  substepAccum: number; // Fixed-timestep 240Hz physics accumulator (sec)
+  limiterPhase: number; // Internal phase for rhythmic rev-limiter cut
   wallImpact: number; // 0..1 impulse strength this step
   wallScrape: number; // 0..1 tangential barrier grinding intensity for continuous wall-scrape sparks
   wallContactX: number;
@@ -351,6 +388,19 @@ export interface CarPhysicsState {
   lateralOffset: number;
 }
 
+function createInitialWheelTelemetry(staticLoadN: number): WheelTelemetry {
+  return {
+    slipRatio: 0,
+    slipAngle: 0,
+    loadN: staticLoadN,
+    surface: 'asphalt',
+    temp: 0.68,
+    brakeTemp: 0,
+    compression: 0.35,
+    locked: false,
+  };
+}
+
 export function createInitialCarState(
   x: number,
   y: number,
@@ -361,6 +411,8 @@ export function createInitialCarState(
   lateralOffset: number,
   tireCompound: TireCompound = 'soft'
 ): CarPhysicsState {
+  const staticFrontN = 792 * 9.81 * 0.24;
+  const staticRearN = 792 * 9.81 * 0.26;
   return {
     x,
     y,
@@ -395,6 +447,13 @@ export function createInitialCarState(
     slipstreamActive: false,
     gear: 1,
     shiftCutTimer: 0,
+    downshiftBlipTimer: 0,
+    revLimiterActive: false,
+    engineLoad: 0,
+    downforceN: 0,
+    rideHeightMm: 34,
+    bankAngleRad: 0,
+    brakeBias: 0.56,
     fuelKg: 24,
     rpmNorm: 0.22,
     ersBattery: 100,
@@ -402,6 +461,14 @@ export function createInitialCarState(
     inDrsZone: false,
     drsActive: false,
     surface: 'asphalt',
+    wheels: [
+      createInitialWheelTelemetry(staticFrontN),
+      createInitialWheelTelemetry(staticFrontN),
+      createInitialWheelTelemetry(staticRearN),
+      createInitialWheelTelemetry(staticRearN),
+    ],
+    substepAccum: 0,
+    limiterPhase: 0,
     wallImpact: 0,
     wallScrape: 0,
     wallContactX: x,
@@ -448,24 +515,78 @@ export function isInsideDrsZone(u: number, track: TrackData): boolean {
 const GEAR_THRESHOLDS_8 = [0, 0.14, 0.26, 0.39, 0.52, 0.65, 0.78, 0.90, 1.25];
 const GEAR_THRESHOLDS_6 = [0, 0.19, 0.36, 0.53, 0.70, 0.87, 1.25];
 
-const scratchSurf: SurfaceLookupResult = {
-  idx: 0,
-  sample: {
-    u: 0,
-    x: 0,
-    y: 0,
-    z: 0,
-    tx: 0,
-    tz: 1,
-    rx: -1,
-    rz: 0,
-    curv: 0,
-    racingOffset: 0,
-  },
-  lateral: 0,
-  surface: 'asphalt',
-  grip: 1.56,
-};
+function makeScratchSurf(): SurfaceLookupResult {
+  return {
+    idx: 0,
+    sample: {
+      u: 0,
+      x: 0,
+      y: 0,
+      z: 0,
+      tx: 0,
+      tz: 1,
+      rx: -1,
+      rz: 0,
+      curv: 0,
+      racingOffset: 0,
+    },
+    lateral: 0,
+    surface: 'asphalt',
+    grip: 1.56,
+  };
+}
+
+const scratchSurf: SurfaceLookupResult = makeScratchSurf();
+const scratchWheelSurfs: [
+  SurfaceLookupResult,
+  SurfaceLookupResult,
+  SurfaceLookupResult,
+  SurfaceLookupResult
+] = [makeScratchSurf(), makeScratchSurf(), makeScratchSurf(), makeScratchSurf()];
+const scratchWheelLoads: [number, number, number, number] = [0, 0, 0, 0];
+const scratchWheelSurfNames: [SurfaceType, SurfaceType, SurfaceType, SurfaceType] = [
+  'asphalt',
+  'asphalt',
+  'asphalt',
+  'asphalt',
+];
+
+const FIXED_PHYSICS_DT = 1 / 240;
+
+function surfaceGripFactor(surface: SurfaceType): number {
+  if (surface === 'asphalt') return 1.0;
+  if (surface === 'kerb') return 0.92;
+  if (surface === 'gravel') return 0.48;
+  return 0.54;
+}
+
+function surfaceDragFactor(surface: SurfaceType): number {
+  if (surface === 'asphalt') return 0;
+  if (surface === 'kerb') return 0.45;
+  if (surface === 'gravel') return 10.5;
+  return 7.5;
+}
+
+function classifyLateralSurface(absLat: number, track: TrackData): SurfaceType {
+  if (absLat <= track.halfWidth) return 'asphalt';
+  if (absLat <= track.kerbOuter) return 'kerb';
+  if (absLat <= track.kerbOuter + 3.8) return 'gravel';
+  return 'grass';
+}
+
+function getSampleBankRad(track: TrackData, idx: number, frac: number): number {
+  const samples = track.samples;
+  const n = samples.length;
+  const s0 = samples[idx] as { bank?: number };
+  const b0 = s0.bank ?? 0;
+  if (frac === 0) return b0;
+  const nextIdx = frac >= 0 ? (idx + 1 < n ? idx + 1 : 0) : idx > 0 ? idx - 1 : n - 1;
+  const s1 = samples[nextIdx] as { bank?: number };
+  const b1 = s1.bank ?? 0;
+  if (b0 === 0 && b1 === 0) return 0;
+  const t = Math.min(1, Math.abs(frac));
+  return b0 + (b1 - b0) * t;
+}
 
 export function computeGearAndRpm(
   speedMs: number,
@@ -527,6 +648,7 @@ function pacejkaGripMultiplier(slipAngleAbs: number, peakAngle = 0.15): number {
 export interface PhysicsStepOptions {
   maxSubsteps?: number;
   isAi?: boolean;
+  assists?: Partial<DrivingAssists>;
 }
 
 export function stepCarPhysics(
@@ -540,19 +662,30 @@ export function stepCarPhysics(
 ): void {
   const spec = SERIES_PHYSICS[series];
   const isAi = options?.isAi === true;
-  const maxSubsteps = options?.maxSubsteps ?? 6;
+  const maxSubsteps = options?.maxSubsteps ?? 8;
   const throttle = state.retired ? 0 : Math.max(0, Math.min(1, inputs.throttle));
   const brake = state.retired ? 1 : Math.max(0, Math.min(1, inputs.brake));
   const steerInput = state.retired ? 0 : Math.max(-1, Math.min(1, inputs.steer));
   const slipstream = state.retired ? 0 : Math.max(0, Math.min(1, inputs.slipstreamFactor ?? 0));
   const currentLap = Math.max(1, inputs.currentLap ?? 1);
+  const tcAssist = Math.max(
+    0,
+    Math.min(1, inputs.assists?.tractionControl ?? options?.assists?.tractionControl ?? 0)
+  );
+  const absAssist = Math.max(
+    0,
+    Math.min(1, inputs.assists?.abs ?? options?.assists?.abs ?? 0)
+  );
+  const steerAssist = Math.max(
+    0,
+    Math.min(1, inputs.assists?.steeringAssist ?? options?.assists?.steeringAssist ?? 0)
+  );
+  if (inputs.brakeBias !== undefined) {
+    state.brakeBias = Math.max(0.5, Math.min(0.64, inputs.brakeBias));
+  }
 
   state.wallImpact = 0;
   state.wallScrape = 0;
-  state.impactJolt = Math.max(0, state.impactJolt - dt * 3.8);
-  if (state.retired) {
-    state.retiredTimer += dt;
-  }
 
   if (!canMove) {
     state.vx = 0;
@@ -573,96 +706,75 @@ export function stepCarPhysics(
     state.slipstreamActive = false;
     state.ersActive = false;
     state.drsActive = false;
+    state.downforceN = 0;
+    state.rideHeightMm = series === 'f1' ? 34 : series === 'f2' ? 38 : 44;
+    state.bankAngleRad = 0;
     state.gear = 1;
     const targetRpm = 0.2 + throttle * 0.78;
     state.rpmNorm += (targetRpm - state.rpmNorm) * Math.min(1, dt * 10);
+    state.revLimiterActive = state.rpmNorm > 0.95 && throttle > 0.85;
+    state.engineLoad = throttle;
     const targetVisSteer = -steerInput * 0.34;
     state.steerAngle += (targetVisSteer - state.steerAngle) * Math.min(1, dt * 12);
+    const totalWeightN = (spec.massKg + state.fuelKg) * 9.81;
+    for (let w = 0; w < 4; w++) {
+      const wt = state.wheels[w];
+      wt.loadN = totalWeightN * (w < 2 ? 0.24 : 0.26);
+      wt.slipRatio = 0;
+      wt.slipAngle = 0;
+      wt.surface = state.surface;
+      wt.locked = false;
+      wt.compression = 0.34;
+      wt.brakeTemp = Math.max(0, wt.brakeTemp - dt * 0.4);
+    }
     return;
   }
 
-  const substeps = Math.max(1, Math.min(maxSubsteps, Math.ceil(dt * 240)));
-  const h = dt / substeps;
+  // True 240Hz fixed-timestep accumulator for player car (frame-rate independent 60Hz/120Hz/144Hz);
+  // AI cars run single-step at frame dt for zero-overhead 22-car 60fps simulation.
+  let substeps = 1;
+  let h = dt;
+  if (!isAi && maxSubsteps > 1) {
+    state.substepAccum = Math.min(0.05, state.substepAccum + Math.max(0, dt));
+    substeps = Math.floor((state.substepAccum + 1e-7) / FIXED_PHYSICS_DT);
+    if (substeps > maxSubsteps) {
+      substeps = maxSubsteps;
+      state.substepAccum = 0;
+    } else {
+      state.substepAccum = Math.max(0, state.substepAccum - substeps * FIXED_PHYSICS_DT);
+    }
+    if (substeps <= 0) {
+      return;
+    }
+    h = FIXED_PHYSICS_DT;
+  }
 
   let accumALong = 0;
   let accumALat = 0;
   let maxImpact = 0;
   let maxScrape = 0;
 
-  // ERS / MGU-K Override state update (scaled by series regen & deployment characteristics)
-  const wantsErs =
-    !state.retired && inputs.ers && throttle > 0.2 && state.speedMs > 5 && state.ersBattery > 1.5;
-  state.ersActive = wantsErs;
-  if (wantsErs) {
-    state.ersBattery = Math.max(0, state.ersBattery - dt * 12.5);
-  } else if (!state.retired) {
-    const regenRate =
-      brake > 0.2 && state.speedMs > 12
-        ? 10.2 * brake * spec.ersRegenMult
-        : 2.0 * spec.ersRegenMult;
-    state.ersBattery = Math.min(100, state.ersBattery + dt * regenRate);
-  }
-
-  state.slipstreamActive = !state.retired && slipstream > 0.14 && state.speedMs > 25;
-
-  // Tire temperature warms through high-load cornering/braking toward optimal 0.75..0.86 window
-  const workHeat =
-    (Math.abs(state.aLat) / 28 +
-      brake * 0.45 +
-      state.slipRatio * 0.8 +
-      state.brakeLockup * 0.65 +
-      Math.abs(state.speedMs) / 140) *
-    0.11;
-  const ambientCool = (state.tireTemp - 0.58) * 0.045;
-  state.tireTemp = Math.max(0.45, Math.min(1.0, state.tireTemp + (workHeat - ambientCool) * dt));
-  const tireThermalMult =
-    state.tireTemp < 0.65
-      ? 0.92 + (state.tireTemp - 0.45) * 0.4
-      : state.tireTemp <= 0.90
-      ? 1.0 + (0.90 - Math.abs(state.tireTemp - 0.78)) * 0.12
-      : 1.0 - (state.tireTemp - 0.90) * 0.5;
-
-  // Dynamic fuel mass burn (lightens chassis progressively as race distance unfolds)
-  if (!state.retired && throttle > 0.1 && Math.abs(state.speedMs) > 5) {
-    state.fuelKg = Math.max(2, state.fuelKg - dt * 0.032 * (0.4 + 0.6 * throttle));
-  }
-  if (state.shiftCutTimer > 0) {
-    state.shiftCutTimer = Math.max(0, state.shiftCutTimer - dt);
-  }
-  const massFactor = (spec.massKg + 24) / (spec.massKg + state.fuelKg);
-
-  // Strategic Tire Wear multiplier from health & compound
-  const tireWearGripMult = computeTireWearGripMultiplier(state.tireHealth, state.tireCompound);
-
-  // Structural/aero damage penalty (damaged/detached front wing causes authentic high-speed understeer; floor damage cuts ground-effect downforce)
-  const damageNorm = Math.max(0, Math.min(1, state.damage / 100));
-  const wingDamageNorm = state.frontWingDetached ? 1.0 : Math.max(0, Math.min(1, state.frontWingDamage));
-  const floorDamageNorm = Math.max(0, Math.min(1, state.floorDamage));
-  const aeroHealthMult = Math.max(
-    0.58,
-    1 - wingDamageNorm * 0.18 - floorDamageNorm * 0.22 - damageNorm * 0.06
-  );
-  const topSpeedDamageMult = 1 - damageNorm * 0.048 - (state.frontWingDetached ? 0.025 : 0);
-
-  // Progressive speed-sensitive steering input filtering + bent track-rod suspension pull
-  const absCurrentSpeed = Math.abs(state.speedMs);
-  const effectiveSteerInput = Math.max(
-    -1,
-    Math.min(1, steerInput + state.suspensionBias * (0.09 * Math.min(1, absCurrentSpeed / 35)))
-  );
-  const centeringFast = Math.abs(effectiveSteerInput) < Math.abs(state.steerFiltered);
-  const steerResponseRate = centeringFast
-    ? 22.0
-    : 18.0 - Math.min(6.5, (absCurrentSpeed / Math.max(55, spec.maxSpeedMs)) * 6.5);
-  state.steerFiltered +=
-    (effectiveSteerInput - state.steerFiltered) * Math.min(1, dt * steerResponseRate);
-
   const nSeg = track.samples.length;
   const segLen = Math.max(1, track.trackLength / nSeg);
   const invSegLen = 1 / segLen;
   const invNSeg = 1 / nSeg;
+  const halfWheelbase = spec.wheelbase * 0.5;
+  const halfTrackFront = series === 'f4' ? 0.78 : 0.92;
+  const halfTrackRear = series === 'f4' ? 0.76 : 0.9;
+  const baseRideHeightMm = series === 'f1' ? 34 : series === 'f2' ? 38 : series === 'f3' ? 42 : 48;
 
   for (let step = 0; step < substeps; step++) {
+    state.impactJolt = Math.max(0, state.impactJolt - h * 3.8);
+    if (state.retired) {
+      state.retiredTimer += h;
+    }
+    if (state.shiftCutTimer > 0) {
+      state.shiftCutTimer = Math.max(0, state.shiftCutTimer - h);
+    }
+    if (state.downshiftBlipTimer > 0) {
+      state.downshiftBlipTimer = Math.max(0, state.downshiftBlipTimer - h);
+    }
+
     const fx = Math.sin(state.heading);
     const fz = Math.cos(state.heading);
     const rx = -fz;
@@ -670,7 +782,76 @@ export function stepCarPhysics(
 
     let vForward = state.vx * fx + state.vz * fz;
     let vRight = state.vx * rx + state.vz * rz;
+    const absCurrentSpeed = Math.abs(vForward);
 
+    // ERS / MGU-K Override state update (scaled by series regen & deployment characteristics)
+    const wantsErs =
+      !state.retired && inputs.ers && throttle > 0.2 && vForward > 5 && state.ersBattery > 1.5;
+    state.ersActive = wantsErs;
+    if (wantsErs) {
+      state.ersBattery = Math.max(0, state.ersBattery - h * 12.5);
+    } else if (!state.retired) {
+      const regenRate =
+        brake > 0.2 && vForward > 12
+          ? 10.2 * brake * spec.ersRegenMult
+          : 2.0 * spec.ersRegenMult;
+      state.ersBattery = Math.min(100, state.ersBattery + h * regenRate);
+    }
+
+    state.slipstreamActive = !state.retired && slipstream > 0.14 && vForward > 25;
+
+    // Tire temperature warms through high-load cornering/braking toward optimal 0.75..0.86 window
+    const workHeat =
+      (Math.abs(state.aLat) / 28 +
+        brake * 0.45 +
+        state.slipRatio * 0.8 +
+        state.brakeLockup * 0.65 +
+        absCurrentSpeed / 140) *
+      0.11;
+    const ambientCool = (state.tireTemp - 0.58) * 0.045;
+    state.tireTemp = Math.max(0.45, Math.min(1.0, state.tireTemp + (workHeat - ambientCool) * h));
+    const tireThermalMult =
+      state.tireTemp < 0.65
+        ? 0.92 + (state.tireTemp - 0.45) * 0.4
+        : state.tireTemp <= 0.9
+        ? 1.0 + (0.9 - Math.abs(state.tireTemp - 0.78)) * 0.12
+        : 1.0 - (state.tireTemp - 0.9) * 0.5;
+
+    // Dynamic fuel mass burn (lightens chassis progressively as race distance unfolds)
+    if (!state.retired && throttle > 0.1 && absCurrentSpeed > 5) {
+      state.fuelKg = Math.max(2, state.fuelKg - h * 0.032 * (0.4 + 0.6 * throttle));
+    }
+    const totalMassKg = spec.massKg + state.fuelKg;
+    const massFactor = (spec.massKg + 24) / totalMassKg;
+
+    // Strategic Tire Wear multiplier from health & compound
+    const tireWearGripMult = computeTireWearGripMultiplier(state.tireHealth, state.tireCompound);
+
+    // Structural/aero damage penalty (damaged/detached front wing causes authentic high-speed understeer; floor damage cuts ground-effect downforce)
+    const damageNorm = Math.max(0, Math.min(1, state.damage / 100));
+    const wingDamageNorm = state.frontWingDetached
+      ? 1.0
+      : Math.max(0, Math.min(1, state.frontWingDamage));
+    const floorDamageNorm = Math.max(0, Math.min(1, state.floorDamage));
+    const aeroHealthMult = Math.max(
+      0.58,
+      1 - wingDamageNorm * 0.18 - floorDamageNorm * 0.22 - damageNorm * 0.06
+    );
+    const topSpeedDamageMult = 1 - damageNorm * 0.048 - (state.frontWingDetached ? 0.025 : 0);
+
+    // Progressive speed-sensitive steering input filtering + bent track-rod suspension pull
+    const effectiveSteerInput = Math.max(
+      -1,
+      Math.min(1, steerInput + state.suspensionBias * (0.09 * Math.min(1, absCurrentSpeed / 35)))
+    );
+    const centeringFast = Math.abs(effectiveSteerInput) < Math.abs(state.steerFiltered);
+    const steerResponseRate = centeringFast
+      ? 22.0
+      : 18.0 - Math.min(6.5, (absCurrentSpeed / Math.max(55, spec.maxSpeedMs)) * 6.5);
+    state.steerFiltered +=
+      (effectiveSteerInput - state.steerFiltered) * Math.min(1, h * steerResponseRate);
+
+    // Chassis center track lookup
     const surf = getSurfaceAtInto(state.x, state.z, state.trackIdx, track, scratchSurf);
     state.trackIdx = surf.idx;
     state.surface = surf.surface;
@@ -678,7 +859,58 @@ export function stepCarPhysics(
 
     const sA = surf.sample;
     const dAlong = (state.x - sA.x) * sA.tx + (state.z - sA.z) * sA.tz;
-    state.u = wrapU((surf.idx + dAlong * invSegLen) * invNSeg);
+    const segFrac = dAlong * invSegLen;
+    state.u = wrapU((surf.idx + segFrac) * invNSeg);
+
+    // Track lateral banking angle (rad; >0 right side higher, <0 left side higher)
+    const bankRad = getSampleBankRad(track, surf.idx, segFrac);
+    state.bankAngleRad = bankRad;
+
+    // Per-wheel contact patch surface lookup:
+    // Full world-space 4-corner query for player; fast analytical lateral projection for 22 AI rivals.
+    let surfFL: SurfaceType;
+    let surfFR: SurfaceType;
+    let surfRL: SurfaceType;
+    let surfRR: SurfaceType;
+    if (!isAi) {
+      const flX = state.x + fx * halfWheelbase - rx * halfTrackFront;
+      const flZ = state.z + fz * halfWheelbase - rz * halfTrackFront;
+      const frX = state.x + fx * halfWheelbase + rx * halfTrackFront;
+      const frZ = state.z + fz * halfWheelbase + rz * halfTrackFront;
+      const rlX = state.x - fx * halfWheelbase - rx * halfTrackRear;
+      const rlZ = state.z - fz * halfWheelbase - rz * halfTrackRear;
+      const rrX = state.x - fx * halfWheelbase + rx * halfTrackRear;
+      const rrZ = state.z - fz * halfWheelbase + rz * halfTrackRear;
+
+      surfFL = getSurfaceAtInto(flX, flZ, surf.idx, track, scratchWheelSurfs[0]).surface;
+      surfFR = getSurfaceAtInto(frX, frZ, surf.idx, track, scratchWheelSurfs[1]).surface;
+      surfRL = getSurfaceAtInto(rlX, rlZ, surf.idx, track, scratchWheelSurfs[2]).surface;
+      surfRR = getSurfaceAtInto(rrX, rrZ, surf.idx, track, scratchWheelSurfs[3]).surface;
+    } else {
+      const latAlign = rx * sA.rx + rz * sA.rz;
+      const fwdAlign = fx * sA.rx + fz * sA.rz;
+      const dLatFwd = fwdAlign * halfWheelbase;
+      const dLatFront = latAlign * halfTrackFront;
+      const dLatRear = latAlign * halfTrackRear;
+      surfFL = classifyLateralSurface(Math.abs(surf.lateral + dLatFwd - dLatFront), track);
+      surfFR = classifyLateralSurface(Math.abs(surf.lateral + dLatFwd + dLatFront), track);
+      surfRL = classifyLateralSurface(Math.abs(surf.lateral - dLatFwd - dLatRear), track);
+      surfRR = classifyLateralSurface(Math.abs(surf.lateral - dLatFwd + dLatRear), track);
+    }
+
+    const gFL = surfaceGripFactor(surfFL);
+    const gFR = surfaceGripFactor(surfFR);
+    const gRL = surfaceGripFactor(surfRL);
+    const gRR = surfaceGripFactor(surfRR);
+    const frontSurfaceGrip = 0.5 * (gFL + gFR);
+    const rearSurfaceGrip = 0.5 * (gRL + gRR);
+    const surfaceGripMult = 0.48 * frontSurfaceGrip + 0.52 * rearSurfaceGrip;
+    const surfaceDrag =
+      0.25 *
+      (surfaceDragFactor(surfFL) +
+        surfaceDragFactor(surfFR) +
+        surfaceDragFactor(surfRL) +
+        surfaceDragFactor(surfRR));
 
     state.inDrsZone = !state.retired && spec.hasDrs && isInsideDrsZone(state.u, track);
     state.drsActive =
@@ -686,27 +918,9 @@ export function stepCarPhysics(
       state.inDrsZone &&
       throttle > 0.5 &&
       brake < 0.1 &&
-      state.speedMs > 30 &&
+      vForward > 30 &&
       Math.abs(state.steerFiltered) < 0.48 &&
       (inputs.drsRequested ?? true);
-
-    const surfaceGripMult =
-      surf.surface === 'asphalt'
-        ? 1.0
-        : surf.surface === 'kerb'
-        ? 0.92
-        : surf.surface === 'gravel'
-        ? 0.48
-        : 0.54;
-
-    const surfaceDrag =
-      surf.surface === 'asphalt'
-        ? 0
-        : surf.surface === 'kerb'
-        ? 0.45
-        : surf.surface === 'gravel'
-        ? 10.5
-        : 7.5;
 
     const towTopBonus = slipstream * (series === 'f1' ? 5.8 : series === 'f2' ? 4.4 : 3.6);
     const topSpeed =
@@ -720,42 +934,79 @@ export function stepCarPhysics(
     let aLong = 0;
     const speedAbs = Math.abs(vForward);
     const speedRatio = Math.max(0, vForward) / Math.max(1, topSpeed);
+    const airborneFactor =
+      state.groundClearance > 0.03 ? Math.max(0.08, 1 - state.groundClearance * 2.4) : 1.0;
+
+    // Aerodynamic ground-effect downforce & ride-height compression
+    const dirtyAirDownforce = 1 - slipstream * spec.dirtyAirLoss;
+    const drsAeroMult = state.drsActive ? 0.86 : 1.0;
+    const rawDownforceAccel =
+      spec.downforceGrip * speedAbs * speedAbs * dirtyAirDownforce * aeroHealthMult * drsAeroMult;
+    const downforceN = totalMassKg * rawDownforceAccel * airborneFactor;
+    state.downforceN = downforceN;
+
+    const rideCompressionMm = Math.min(baseRideHeightMm - 8, (downforceN / 26000) * 23);
+    const kerbCompMm =
+      surfFL === 'kerb' || surfFR === 'kerb' || surfRL === 'kerb' || surfRR === 'kerb' ? 3.5 : 0;
+    state.rideHeightMm = Math.max(
+      7,
+      baseRideHeightMm - rideCompressionMm - kerbCompMm + state.groundClearance * 1000
+    );
 
     // Real-world Kamm's friction circle: cornering lateral load consumes available tire traction
     const approxMaxLat = Math.max(
       10,
-      (spec.baseLateralGrip + spec.downforceGrip * speedAbs * speedAbs) * surfaceGripMult
+      (spec.baseLateralGrip + rawDownforceAccel) * surfaceGripMult
     );
     const latLoadUtilization = Math.min(1, Math.abs(vForward * state.yawRate) / approxMaxLat);
-    // Aero-bleed braking threshold: high downforce pins the front tires at 260+ km/h;
-    // as speed bleeds off, keeping 100% brake + turn-in locks the inside front!
-    const aeroLockupBuffer = Math.min(0.24, (spec.downforceGrip * speedAbs * speedAbs) / 140);
-    const lockupThreshold = Math.min(0.90, 0.74 + aeroLockupBuffer * 0.35 - latLoadUtilization * 0.14);
 
-    const lockupDemand =
+    // Aero-bleed braking threshold + ABS modulation + front brake bias influence
+    const aeroLockupBuffer = Math.min(0.24, rawDownforceAccel / 140);
+    const biasLockShift = (state.brakeBias - 0.56) * 0.45;
+    const lockupThreshold = Math.min(
+      0.94,
+      0.74 + aeroLockupBuffer * 0.35 - latLoadUtilization * 0.14 - biasLockShift + absAssist * 0.14
+    );
+
+    const rawLockupDemand =
       brake > lockupThreshold && vForward > 14
         ? (brake - lockupThreshold) *
           2.5 *
           (0.42 +
             Math.abs(state.steerFiltered) * 0.95 +
             latLoadUtilization * 0.55 +
-            (1 - surfaceGripMult))
+            (1 - frontSurfaceGrip))
         : 0;
-    state.brakeLockup = Math.max(0, Math.min(1, lockupDemand));
+    state.brakeLockup = Math.max(0, Math.min(1, rawLockupDemand * (1 - absAssist * 0.88)));
 
-    // Rear power-oversteer demand scaled by category torque characteristics (planted F4 vs snappy F2/F1)
-    const powerSlipDemand =
-      throttle > 0.74 && vForward > 4 && vForward < 58 && (Math.abs(state.steerFiltered) > 0.34 || latLoadUtilization > 0.45)
+    // Rear power-oversteer demand scaled by category torque characteristics & Traction Control assist
+    const rawPowerSlip =
+      throttle > 0.74 &&
+      vForward > 4 &&
+      vForward < 58 &&
+      (Math.abs(state.steerFiltered) > 0.34 || latLoadUtilization > 0.45)
         ? (throttle - 0.72) *
           1.75 *
           spec.powerOversteerGain *
           (Math.abs(state.steerFiltered) + latLoadUtilization * 0.5) *
           (1.28 - Math.min(0.62, vForward / 72)) *
-          (2.0 - surfaceGripMult * tireWearGripMult)
+          (2.0 - rearSurfaceGrip * tireWearGripMult)
         : 0;
-    state.powerOversteer = Math.max(0, Math.min(1, powerSlipDemand));
+    state.powerOversteer = Math.max(0, Math.min(1, rawPowerSlip * (1 - tcAssist * 0.86)));
 
-    const airborneFactor = state.groundClearance > 0.03 ? Math.max(0.08, 1 - state.groundClearance * 2.4) : 1.0;
+    // Rev limiter bounce near top gear redline / peak speed
+    const atRedline =
+      !state.retired &&
+      throttle > 0.55 &&
+      state.gear === spec.gearCount &&
+      (state.rpmNorm >= 0.975 || speedRatio >= 0.995);
+    state.revLimiterActive = atRedline;
+    if (atRedline) {
+      state.limiterPhase += h * 95;
+    } else {
+      state.limiterPhase = 0;
+    }
+    const limiterCutMult = atRedline && Math.sin(state.limiterPhase) > 0 ? 0.52 : 1.0;
 
     if (throttle > 0 && !state.retired) {
       // Category-specific torque curve: punchy low/mid-speed turbo surge on F2 vs linear NA on F4/F3
@@ -768,13 +1019,17 @@ export function stepCarPhysics(
       const towBoost = 1 + slipstream * 0.15;
       const lowSpeedCap = vForward < 15 ? 0.88 + (vForward / 15) * 0.12 : 1.0;
       const shiftCutMult = state.shiftCutTimer > 0 ? (series === 'f1' ? 0.88 : 0.76) : 1.0;
+      const tcTorqueTrim = tcAssist > 0 && rawPowerSlip > 0.15 ? 1 - tcAssist * Math.min(0.26, rawPowerSlip * 0.32) : 1.0;
       // Combined-slip traction budget: heavy mid-corner load trims excess exit wheelspin acceleration
-      const combinedSlipTraction = 1 - latLoadUtilization * latLoadUtilization * 0.12 - state.powerOversteer * 0.15;
+      const combinedSlipTraction =
+        1 - latLoadUtilization * latLoadUtilization * 0.12 - state.powerOversteer * 0.15;
       aLong +=
         throttle *
         spec.accelForce *
         massFactor *
         shiftCutMult *
+        limiterCutMult *
+        tcTorqueTrim *
         airborneFactor *
         torqueCurve *
         ersBoost *
@@ -782,7 +1037,7 @@ export function stepCarPhysics(
         towBoost *
         lowSpeedCap *
         Math.max(0.65, combinedSlipTraction) *
-        Math.min(1.06, surfaceGripMult * tireThermalMult * tireWearGripMult + 0.08);
+        Math.min(1.06, rearSurfaceGrip * tireThermalMult * tireWearGripMult + 0.08);
     } else if (!state.retired && vForward > 3 && brake < 0.05) {
       // Authentic throttle-off engine braking + MGU-K harvest drag
       aLong -= spec.engineBraking * (0.4 + 0.6 * state.rpmNorm) * airborneFactor;
@@ -808,14 +1063,14 @@ export function stepCarPhysics(
           airborneFactor *
           aeroBrakeBonus *
           Math.max(0.62, lockupPenalty) *
-          Math.min(1.06, surfaceGripMult * tireThermalMult * tireWearGripMult + 0.06);
+          Math.min(1.06, frontSurfaceGrip * tireThermalMult * tireWearGripMult + 0.06);
       } else {
         aLong -= brake * 8.5 * airborneFactor;
       }
     }
 
     const aeroDragFactor =
-      (state.drsActive ? 0.80 : 1.0) *
+      (state.drsActive ? 0.8 : 1.0) *
       (1 - slipstream * 0.26) *
       (1 + damageNorm * 0.08 + floorDamageNorm * 0.06);
     const drag =
@@ -827,40 +1082,81 @@ export function stepCarPhysics(
     // Gravitational longitudinal grade acceleration on hills (Spa Eau Rouge/Raidillon, COTA T1, Austria)
     const trackGrade = elevationSlopeAt(surf.idx, track);
     if (trackGrade !== 0) {
-      // Align grade with the car's heading relative to track forward tangent
       const headingAlongTrack = fx * sA.tx + fz * sA.tz;
       aLong -= 9.81 * trackGrade * headingAlongTrack;
+    }
+
+    // Track lateral banking gravity vector (Zandvoort Hugenholtz/Luyendyk, Madring Monumental, Spa camber)
+    let bankARight = 0;
+    if (bankRad !== 0) {
+      const gravMag = -9.81 * Math.sin(bankRad);
+      const gravTrackX = gravMag * sA.rx;
+      const gravTrackZ = gravMag * sA.rz;
+      aLong += (gravTrackX * fx + gravTrackZ * fz) * airborneFactor;
+      bankARight = (gravTrackX * rx + gravTrackZ * rz) * airborneFactor;
     }
 
     // Dynamic longitudinal weight transfer: braking shifts load forward (up to 65%), accel rearward (down to 36%)
     const targetFrontLoad = Math.max(0.36, Math.min(0.65, 0.48 - aLong * 0.0038));
     state.frontLoadRatio += (targetFrontLoad - state.frontLoadRatio) * Math.min(1, h * 26);
 
-    const maxSteerAngle = 0.43 / (1 + Math.pow(speedAbs / 35, 1.30));
+    const maxSteerAngle = 0.43 / (1 + Math.pow(speedAbs / 35, 1.3));
     const wheelAngle = -state.steerFiltered * maxSteerAngle;
 
     const slipAngleRad = speedAbs > 1.5 ? Math.atan2(vRight, speedAbs) : 0;
     const pacejkaMult = pacejkaGripMultiplier(Math.abs(slipAngleRad), spec.slipPeakRad);
 
+    // 4-wheel vertical normal force distribution (static + longitudinal pitch + lateral roll + aero + banking)
+    const staticWeightN = totalMassKg * 9.81 * Math.cos(bankRad);
+    const rawLatAccel = vForward * state.yawRate;
+    const bankNormalAddN = totalMassKg * Math.abs(rawLatAccel) * Math.abs(Math.sin(bankRad));
+    const totalVerticalN = Math.max(
+      1200,
+      staticWeightN * airborneFactor + downforceN + bankNormalAddN * airborneFactor
+    );
+    const frontAxleN = totalVerticalN * state.frontLoadRatio;
+    const rearAxleN = totalVerticalN * (1 - state.frontLoadRatio);
+    // Positive rawLatAccel = turning left -> centrifugal weight transfers onto Right wheels (FR, RR)
+    const effLatForRoll = rawLatAccel + bankARight;
+    const latTransferFrac = Math.max(-0.36, Math.min(0.36, (effLatForRoll / 42) * 0.34));
+    const loadFL = Math.max(200, frontAxleN * (0.5 - latTransferFrac * 1.06));
+    const loadFR = Math.max(200, frontAxleN * (0.5 + latTransferFrac * 1.06));
+    const loadRL = Math.max(200, rearAxleN * (0.5 - latTransferFrac * 0.94));
+    const loadRR = Math.max(200, rearAxleN * (0.5 + latTransferFrac * 0.94));
+
+    // Tire load sensitivity: excessive lateral transfer slightly reduces net axle grip (~0.97..1.0)
+    const loadBalancePenalty = 1 - Math.abs(latTransferFrac) * 0.08;
+
     // Trail-braking front bite bonus vs front-lockup & wing-damage understeer penalty
     const trailBrakeBite =
-      state.frontLoadRatio > 0.50
-        ? 1 + (state.frontLoadRatio - 0.50) * 0.88 * (1 - state.brakeLockup * 1.45)
-        : 1 - (0.50 - state.frontLoadRatio) * 0.22;
+      state.frontLoadRatio > 0.5
+        ? 1 + (state.frontLoadRatio - 0.5) * 0.88 * (1 - state.brakeLockup * 1.45)
+        : 1 - (0.5 - state.frontLoadRatio) * 0.22;
     const wingUndersteerMult =
       1 - wingDamageNorm * (state.frontWingDetached ? 0.22 : 0.11) * Math.min(1, speedAbs / 55);
-    const dirtyAirDownforce = 1 - slipstream * spec.dirtyAirLoss;
 
-    const maxLatAccel =
-      (spec.baseLateralGrip +
-        spec.downforceGrip * speedAbs * speedAbs * dirtyAirDownforce * aeroHealthMult) *
-      airborneFactor *
-      surfaceGripMult *
-      tireThermalMult *
-      tireWearGripMult *
-      trailBrakeBite *
-      wingUndersteerMult *
-      pacejkaMult;
+    // Banking cornering grip bonus (positive when banking leans into the turn; penalty if off-camber)
+    let bankCornerAssist = 0;
+    if (bankARight !== 0 && Math.abs(wheelAngle) > 0.004) {
+      const assistsTurn = Math.sign(wheelAngle) * bankARight < 0;
+      bankCornerAssist = assistsTurn
+        ? Math.abs(bankARight) * 1.15
+        : -Math.abs(bankARight) * 0.45;
+    }
+
+    const maxLatAccel = Math.max(
+      4,
+      (spec.baseLateralGrip + rawDownforceAccel) *
+        airborneFactor *
+        surfaceGripMult *
+        tireThermalMult *
+        tireWearGripMult *
+        trailBrakeBite *
+        wingUndersteerMult *
+        loadBalancePenalty *
+        pacejkaMult +
+        bankCornerAssist
+    );
 
     let desiredYawRate = 0;
     if (!state.retired && speedAbs > 0.4 && airborneFactor > 0.2) {
@@ -870,7 +1166,9 @@ export function stepCarPhysics(
       // Counter-steering into an oversteer slide delivers authentic stabilization bite
       const isCounterSteering =
         Math.abs(slipAngleRad) > 0.06 && Math.sign(wheelAngle) === Math.sign(slipAngleRad);
-      const selfAlignGain = isCounterSteering ? 0.28 : 0.16;
+      const selfAlignGain =
+        (isCounterSteering ? 0.28 : 0.16) +
+        (Math.abs(slipAngleRad) > 0.05 ? steerAssist * 0.24 : 0);
       const selfAlignYaw = -slipAngleRad * Math.min(2.8, speedAbs * 0.048);
       const oversteerYaw =
         Math.sign(wheelAngle) *
@@ -879,7 +1177,6 @@ export function stepCarPhysics(
         Math.min(1, speedAbs / 24);
       desiredYawRate = clampedYaw + selfAlignYaw * selfAlignGain + oversteerYaw;
     } else if (state.retired || airborneFactor <= 0.2) {
-      // Preserve crash angular momentum while airborne or skidding on 3 wheels
       desiredYawRate = 0;
       state.yawRate *= Math.max(0, 1 - h * (airborneFactor <= 0.2 ? 0.45 : 2.2));
     } else {
@@ -904,13 +1201,27 @@ export function stepCarPhysics(
       (spec.maxSpeedMs + spec.drsBonusMs + spec.ersBonusMs + 8.0) * 1.06;
     vForward = Math.max(-18, Math.min(absoluteMaxSpeed, vForward));
 
-    // Kerb strike lateral pull + subtle vertical serrated-kerb suspension kick at high speed
-    if (surf.surface === 'kerb' && speedAbs > 22 && state.groundClearance <= 0.02) {
-      const kerbPull = Math.sign(surf.lateral) * 1.65 * h;
-      vRight += kerbPull;
-      if (speedAbs > 52) {
+    // Apply banking lateral gravitational pull into the banked slope
+    if (bankARight !== 0) {
+      vRight += bankARight * h;
+    }
+
+    // Per-wheel kerb strike lateral tug + serrated-kerb suspension kick at high speed
+    const leftOnKerb = surfFL === 'kerb' || surfRL === 'kerb';
+    const rightOnKerb = surfFR === 'kerb' || surfRR === 'kerb';
+    const anyKerb = surf.surface === 'kerb' || leftOnKerb || rightOnKerb;
+    if (anyKerb && speedAbs > 22 && state.groundClearance <= 0.02) {
+      const kerbDir =
+        leftOnKerb && !rightOnKerb
+          ? -1
+          : rightOnKerb && !leftOnKerb
+          ? 1
+          : Math.sign(surf.lateral) || 1;
+      const kerbStrength = surf.surface === 'kerb' ? 1.65 : 0.72;
+      vRight += kerbDir * kerbStrength * h;
+      if (speedAbs > 52 && surf.surface === 'kerb') {
         state.vy = Math.max(state.vy, 0.32 + Math.min(0.45, (speedAbs - 52) * 0.015));
-        state.rollVel += Math.sign(surf.lateral) * 0.45 * h * 60;
+        state.rollVel += kerbDir * 0.45 * h * 60;
       }
     }
 
@@ -960,7 +1271,6 @@ export function stepCarPhysics(
         const landingSpeed = Math.abs(state.vy);
         state.groundClearance = 0;
         if (landingSpeed > 2.2) {
-          // Hard crash landing bounce + chassis bottoming shock & floor damage
           state.vy = landingSpeed * 0.26;
           const landJolt = Math.min(1, landingSpeed / 9.5);
           state.impactJolt = Math.max(state.impactJolt, landJolt * 0.85);
@@ -972,9 +1282,12 @@ export function stepCarPhysics(
       }
     }
 
-    // Dynamic 3D spring-damper pitch & roll integration (reacts to braking dive, cornering roll & crash shocks)
+    // Dynamic 3D spring-damper pitch & roll integration (reacts to braking dive, cornering roll, banking & crash shocks)
     const targetPitch = Math.max(-0.055, Math.min(0.055, -aLong * 0.00165));
-    const targetRoll = Math.max(-0.065, Math.min(0.065, -(vForward * state.yawRate) * 0.0016));
+    const targetRoll = Math.max(
+      -0.065,
+      Math.min(0.065, -(vForward * state.yawRate + bankARight) * 0.0016)
+    );
     state.pitchVel += ((targetPitch - state.pitchAngle) * 58 - state.pitchVel * 9.5) * h;
     state.rollVel += ((targetRoll - state.rollAngle) * 64 - state.rollVel * 10.2) * h;
     state.pitchAngle = Math.max(-0.32, Math.min(0.32, state.pitchAngle + state.pitchVel * h));
@@ -1017,7 +1330,6 @@ export function stepCarPhysics(
         const isTightConcreteWall = track.barrierOffset - track.kerbOuter < 3.0;
         const restitution = isTightConcreteWall ? 0.38 : 0.26;
         const deltaVN = normalSpeedMs * (1 + restitution);
-        // FIA accelerometer G-force estimate over ~0.075s (concrete) to ~0.115s (TecPro) crush pulse
         const pulseDur = isTightConcreteWall ? 0.075 : 0.115;
         const impactG = Math.round((deltaVN / (pulseDur * 9.81)) * 10) / 10;
 
@@ -1029,7 +1341,7 @@ export function stepCarPhysics(
         }
 
         const newVN = -vDotN * restitution;
-        const wallFriction = Math.max(0.64, 0.90 - impactStrength * 0.24);
+        const wallFriction = Math.max(0.64, 0.9 - impactStrength * 0.24);
         const newVT = vDotT * wallFriction;
         state.vx = bs.tx * newVT + bs.rx * newVN;
         state.vz = bs.tz * newVT + bs.rz * newVN;
@@ -1045,7 +1357,6 @@ export function stepCarPhysics(
         state.heading += diff * Math.min(0.55, h * 16 + impactStrength * 0.22);
         state.impactJolt = Math.max(state.impactJolt, impactStrength);
 
-        // Dynamic crash pitch/roll jolt & airborne hop on heavy oblique/frontal wall impacts
         state.rollVel += -sign * impactStrength * 2.8;
         state.pitchVel += impactAngleAbs * impactStrength * 2.2;
         if (normalSpeedMs > 11.5) {
@@ -1083,7 +1394,6 @@ export function stepCarPhysics(
           const dmgGain = ((normalSpeedMs - 5.5) / 24) * (10 + impactAngleAbs * 15);
           state.damage = Math.min(100, state.damage + dmgGain);
           state.floorDamage = Math.min(1, state.floorDamage + impactStrength * 0.14);
-          // Hard single-sided wall hits slightly bend that corner's steering track rod
           if (normalSpeedMs > 8.5) {
             state.suspensionBias = Math.max(
               -1,
@@ -1108,9 +1418,118 @@ export function stepCarPhysics(
     const newSegFrac = wrapU(
       (barrierIdx + ((state.x - bs.x) * bs.tx + (state.z - bs.z) * bs.tz) * invSegLen) * invNSeg
     );
-    state.y = elevationAtU(newSegFrac, track);
+    const clampedLat = Math.max(-wallLimit, Math.min(wallLimit, lat));
+    state.y = elevationAtU(newSegFrac, track) + clampedLat * Math.sin(bankRad);
     state.u = newSegFrac;
-    state.lateralOffset = Math.max(-wallLimit, Math.min(wallLimit, lat));
+    state.lateralOffset = clampedLat;
+
+    // Update tire wear, brake rotor heat, steering angle, gearbox, and 4-wheel telemetry per fixed substep
+    const stepFx = Math.sin(state.heading);
+    const stepFz = Math.cos(state.heading);
+    const stepSpeedMs = state.vx * stepFx + state.vz * stepFz;
+    const stepAbsSpeed = Math.abs(stepSpeedMs);
+
+    if (!state.retired) {
+      state.tireHealth = computeTireWearStep(
+        state.tireHealth,
+        state.surface,
+        currentLap,
+        stepSpeedMs,
+        slipRatio,
+        state.tireCompound,
+        h
+      );
+      state.tireStatus = getTireHealthStatus(state.tireHealth);
+    }
+
+    const brakeHeatInput =
+      brake > 0.18 && stepSpeedMs > 12
+        ? brake * Math.min(1.4, stepSpeedMs / 55) * h * 2.8 * spec.brakeGlowRate
+        : 0;
+    const brakeAirCool = (0.35 + stepAbsSpeed / 70) * h * 0.95;
+    state.brakeGlow = Math.max(0, Math.min(1, state.brakeGlow + brakeHeatInput - brakeAirCool));
+
+    const targetVisSteer = (-state.steerFiltered * 0.34) / (1 + stepAbsSpeed / 55);
+    state.steerAngle += (targetVisSteer - state.steerAngle) * Math.min(1, h * 16);
+
+    const prevGear = state.gear;
+    const gearInfo = computeGearAndRpm(stepSpeedMs, throttle, spec.maxSpeedMs, spec.gearCount);
+    const nextGear = state.retired ? 0 : gearInfo.gear;
+    if (!state.retired && nextGear > prevGear && prevGear >= 1) {
+      state.shiftCutTimer = series === 'f1' ? 0.032 : 0.068;
+    } else if (!state.retired && nextGear < prevGear && nextGear >= 1) {
+      state.downshiftBlipTimer = 0.075;
+    }
+    state.gear = nextGear;
+    state.rpmNorm = state.retired ? Math.max(0, state.rpmNorm - h * 1.8) : gearInfo.rpmNorm;
+    state.engineLoad = state.retired
+      ? 0
+      : Math.max(
+          0,
+          Math.min(
+            1,
+            throttle * (state.shiftCutTimer > 0 ? 0.2 : limiterCutMult) +
+              (state.downshiftBlipTimer > 0 ? 0.42 : 0)
+          )
+        );
+
+    // Update individual 4-wheel telemetry in-place (zero allocation!)
+    const refWheelLoadN = Math.max(1500, (totalMassKg * 9.81) * 0.45);
+    scratchWheelLoads[0] = loadFL;
+    scratchWheelLoads[1] = loadFR;
+    scratchWheelLoads[2] = loadRL;
+    scratchWheelLoads[3] = loadRR;
+    scratchWheelSurfNames[0] = surfFL;
+    scratchWheelSurfNames[1] = surfFR;
+    scratchWheelSurfNames[2] = surfRL;
+    scratchWheelSurfNames[3] = surfRR;
+    // Inside front wheel unloads first under trail braking, so it locks earlier than the outside front!
+    const flUnloadBias = loadFR > loadFL ? 1.28 : 0.78;
+    const frUnloadBias = loadFL > loadFR ? 1.28 : 0.78;
+    const rearBiasRatio = (1 - state.brakeBias) / Math.max(0.1, state.brakeBias);
+
+    for (let w = 0; w < 4; w++) {
+      const wt = state.wheels[w];
+      const wLoad = scratchWheelLoads[w];
+      const wSurf = scratchWheelSurfNames[w];
+      const isFront = w < 2;
+      wt.loadN = wLoad;
+      wt.surface = wSurf;
+
+      const wLockIntensity = isFront
+        ? Math.min(1, state.brakeLockup * (w === 0 ? flUnloadBias : frUnloadBias))
+        : Math.min(1, state.brakeLockup * rearBiasRatio * 0.45);
+      wt.locked = !state.retired && wLockIntensity > 0.22 && stepSpeedMs > 12;
+
+      const wRearSpin = !isFront ? state.powerOversteer : 0;
+      wt.slipRatio = Math.min(
+        1,
+        Math.max(slipSpeed / Math.max(8, stepAbsSpeed), wLockIntensity, wRearSpin)
+      );
+      wt.slipAngle = isFront ? slipAngleRad - wheelAngle * 0.45 : slipAngleRad;
+
+      // Per-wheel thermal evolution (loaded outside tires & locking/spinning tires heat faster)
+      const loadHeatRatio = Math.min(2.2, wLoad / Math.max(1200, totalMassKg * 2.45));
+      const wHeat =
+        (loadHeatRatio * (Math.abs(rawLatAccel) / 34) + wt.slipRatio * 0.95 + brake * 0.35) * 0.1;
+      const wCool = (wt.temp - 0.58) * 0.05;
+      wt.temp = Math.max(0.45, Math.min(1.0, wt.temp + (wHeat - wCool) * h));
+
+      const wBrakeShare = isFront ? state.brakeBias * 1.85 : (1 - state.brakeBias) * 1.7;
+      const wBrakeHeat =
+        brake > 0.18 && stepSpeedMs > 12
+          ? brake * wBrakeShare * Math.min(1.4, stepSpeedMs / 55) * h * 2.5 * spec.brakeGlowRate
+          : 0;
+      wt.brakeTemp = Math.max(0, Math.min(1, wt.brakeTemp + wBrakeHeat - brakeAirCool));
+
+      // Suspension travel compression (0 = airborne/unloaded, 1 = full bump stop)
+      const kerbBump = wSurf === 'kerb' && stepAbsSpeed > 18 ? 0.16 : 0;
+      const targetComp =
+        state.groundClearance > 0.04
+          ? 0
+          : Math.max(0.05, Math.min(1, (wLoad / (refWheelLoadN * 1.9)) + kerbBump));
+      wt.compression += (targetComp - wt.compression) * Math.min(1, h * 34);
+    }
 
     accumALong += aLong;
     accumALat += vForward * state.yawRate;
@@ -1127,46 +1546,15 @@ export function stepCarPhysics(
   state.wallImpact = maxImpact;
   state.wallScrape = maxScrape;
 
-  // Update tire wear based on lap count & surface type
-  if (!state.retired) {
-    state.tireHealth = computeTireWearStep(
-      state.tireHealth,
-      state.surface,
-      currentLap,
-      state.speedMs,
-      state.slipRatio,
-      state.tireCompound,
-      dt
-    );
-    state.tireStatus = getTireHealthStatus(state.tireHealth);
-  }
-
-  // Brake disc thermal glow buildup (carbon-carbon rotors on F1/F2 glow fiercely; steel F4 discs subtly)
-  const brakeHeatInput =
-    brake > 0.18 && state.speedMs > 12
-      ? brake * Math.min(1.4, state.speedMs / 55) * dt * 2.8 * spec.brakeGlowRate
-      : 0;
-  const brakeAirCool = (0.35 + Math.abs(state.speedMs) / 70) * dt * 0.95;
-  state.brakeGlow = Math.max(0, Math.min(1, state.brakeGlow + brakeHeatInput - brakeAirCool));
-
   // Ground-effect plank bottoming intensity (triggers titanium skid sparks — series-dependent ride height!)
   const highSpeedComp = Math.max(0, (Math.abs(state.speedMs) - spec.bottomingSpeedMs) / 26);
-  const kerbBumpSpark =
-    state.surface === 'kerb' && Math.abs(state.speedMs) > 34 ? 0.58 : 0;
+  const rideBottom = Math.max(0, (13.5 - state.rideHeightMm) / 6.5);
+  const kerbBumpSpark = state.surface === 'kerb' && Math.abs(state.speedMs) > 34 ? 0.58 : 0;
   const detachedScrape =
     state.retired && state.totalSpeedMs > 2.5 && state.groundClearance <= 0.05 ? 1.0 : 0;
   const landingSpark = state.groundClearance === 0 && state.impactJolt > 0.35 ? 0.85 : 0;
-  state.bottoming = Math.min(1, Math.max(highSpeedComp, kerbBumpSpark, detachedScrape, landingSpark));
-
-  const targetVisSteer = (-state.steerFiltered * 0.34) / (1 + Math.abs(state.speedMs) / 55);
-  state.steerAngle += (targetVisSteer - state.steerAngle) * Math.min(1, dt * 16);
-
-  const prevGear = state.gear;
-  const gearInfo = computeGearAndRpm(state.speedMs, throttle, spec.maxSpeedMs, spec.gearCount);
-  const nextGear = state.retired ? 0 : gearInfo.gear;
-  if (!state.retired && nextGear > prevGear && prevGear >= 1) {
-    state.shiftCutTimer = series === 'f1' ? 0.032 : 0.068;
-  }
-  state.gear = nextGear;
-  state.rpmNorm = state.retired ? Math.max(0, state.rpmNorm - dt * 1.8) : gearInfo.rpmNorm;
+  state.bottoming = Math.min(
+    1,
+    Math.max(highSpeedComp, rideBottom, kerbBumpSpark, detachedScrape, landingSpark)
+  );
 }
