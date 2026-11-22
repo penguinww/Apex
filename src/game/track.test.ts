@@ -130,3 +130,68 @@ test('All 25 circuits build dedicated real-life hero landmarks and universal FIA
   }
   tex.dispose();
 });
+
+test('Remastered 25 circuits expose banking/camber, authentic widths, sectors, kerb masks, runoff styles, and 2x subdivision', async () => {
+  const { bankAngleAtU, subdivideTrackSamples } = await import('./track');
+
+  let monacoHalfW = 0;
+  let bahrainHalfW = 0;
+  let zandvoortMaxBankDeg = 0;
+  let spaElevSpan = 0;
+
+  for (const entry of TRACK_CATALOG) {
+    const filePath = path.join(process.cwd(), 'public', 'assets', 'tracks', `${entry.slug}.json`);
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Partial<TrackData>;
+    const track = normalizeTrackData(raw, entry.slug);
+
+    assert.ok(track.halfWidth >= 6.4 && track.halfWidth <= 8.6, `${entry.slug} halfWidth out of FIA range`);
+    assert.ok(track.kerbOuter > track.halfWidth && track.barrierOffset > track.kerbOuter, `${entry.slug} boundary ordering invalid`);
+    assert.ok((track.kerbColors?.length ?? 0) >= 2, `${entry.slug} needs regional kerbColors`);
+    assert.ok(Boolean(track.runoffStyle), `${entry.slug} needs runoffStyle`);
+    assert.ok(
+      track.sectors && track.sectors[0] > 0.2 && track.sectors[1] > track.sectors[0] + 0.15 && track.sectors[1] < 0.85,
+      `${entry.slug} sectors invalid`
+    );
+
+    // Closed loop continuity check (last sample -> first sample step near avg ds)
+    const first = track.samples[0];
+    const last = track.samples[track.samples.length - 1];
+    const avgDs = track.trackLength / track.samples.length;
+    const closeDist = Math.hypot(first.x - last.x, first.z - last.z);
+    assert.ok(
+      Math.abs(closeDist - avgDs) < avgDs * 0.35,
+      `${entry.slug} loop seam mismatch (${closeDist.toFixed(2)}m vs ${avgDs.toFixed(2)}m)`
+    );
+
+    let maxBankRad = 0;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let kerbCount = 0;
+    for (const s of track.samples) {
+      const b = Math.abs(s.bank ?? 0);
+      if (b > maxBankRad) maxBankRad = b;
+      if (s.y < minY) minY = s.y;
+      if (s.y > maxY) maxY = s.y;
+      if ((s.kerbL ?? 0) > 0 || (s.kerbR ?? 0) > 0) kerbCount++;
+    }
+    assert.ok(maxBankRad <= 0.35, `${entry.slug} banking exceeded 20 deg safety cap`);
+    assert.ok(kerbCount > 40, `${entry.slug} expected painted apex/exit kerbs across corners`);
+
+    if (entry.slug === 'monaco') monacoHalfW = track.halfWidth;
+    if (entry.slug === 'bahrain') bahrainHalfW = track.halfWidth;
+    if (entry.slug === 'zandvoort') {
+      zandvoortMaxBankDeg = (maxBankRad * 180) / Math.PI;
+      assert.ok(Math.abs(bankAngleAtU(0.925, track)) > 0.18, 'Zandvoort Luyendykbocht must be strongly banked');
+    }
+    if (entry.slug === 'spa') spaElevSpan = maxY - minY;
+  }
+
+  assert.ok(monacoHalfW < bahrainHalfW - 1.5, `Monaco (${monacoHalfW}m) must be noticeably narrower than Bahrain (${bahrainHalfW}m)`);
+  assert.ok(zandvoortMaxBankDeg >= 13, `Expected Zandvoort banking >= 13 deg, got ${zandvoortMaxBankDeg.toFixed(1)}`);
+  assert.ok(spaElevSpan >= 28, `Expected Spa elevation span >= 28m, got ${spaElevSpan.toFixed(1)}m`);
+
+  const sub = subdivideTrackSamples(TRACK, 2);
+  assert.equal(sub.length, TRACK.samples.length * 2, '2x subdivision must double mesh sample count');
+  assert.equal(sub[0].x, TRACK.samples[0].x, 'Subdivision must preserve original anchor points');
+});
+

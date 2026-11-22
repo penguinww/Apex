@@ -616,29 +616,196 @@ TRACK_SPECS: List[Dict] = [
 ]
 
 
-def catmull_rom(p0: Tuple[float, float], p1: Tuple[float, float],
-                p2: Tuple[float, float], p3: Tuple[float, float],
-                t: float, tension: float = 0.5) -> Tuple[float, float]:
-    t2 = t * t
-    t3 = t2 * t
-    s = tension
-    m1x = s * (p2[0] - p0[0])
-    m1z = s * (p2[1] - p0[1])
-    m2x = s * (p3[0] - p1[0])
-    m2z = s * (p3[1] - p1[1])
+# Circuit-specific authentic FIA widths (halfWidth, kerbOuter, barrierOffset),
+# regional kerb color palettes, run-off style, and Sector 1 / Sector 2 splits.
+CIRCUIT_METADATA: Dict[str, Dict] = {
+    "melbourne": {
+        "widths": (7.6, 9.1, 12.6),
+        "kerbColors": ["#eab308", "#16a34a", "#f8fafc"],
+        "runoffStyle": "fia_blue",
+        "sectors": [0.31, 0.66],
+    },
+    "shanghai": {
+        "widths": (8.5, 10.1, 14.6),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "fia_red",
+        "sectors": [0.33, 0.65],
+    },
+    "suzuka": {
+        "widths": (7.6, 9.2, 13.4),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "gravel",
+        "sectors": [0.34, 0.68],
+    },
+    "bahrain": {
+        "widths": (8.5, 10.1, 14.6),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "fia_red",
+        "sectors": [0.31, 0.67],
+    },
+    "jeddah": {
+        "widths": (7.3, 8.6, 10.8),
+        "kerbColors": ["#15803d", "#f8fafc"],
+        "runoffStyle": "street_concrete",
+        "sectors": [0.34, 0.69],
+    },
+    "miami": {
+        "widths": (7.6, 9.0, 11.8),
+        "kerbColors": ["#06b6d4", "#ec4899", "#f8fafc"],
+        "runoffStyle": "fia_teal",
+        "sectors": [0.32, 0.66],
+    },
+    "montreal": {
+        "widths": (7.4, 8.8, 11.4),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "street_concrete",
+        "sectors": [0.30, 0.64],
+    },
+    "monaco": {
+        "widths": (6.5, 7.5, 9.2),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "street_concrete",
+        "sectors": [0.34, 0.69],
+    },
+    "barcelona": {
+        "widths": (8.0, 9.6, 13.8),
+        "kerbColors": ["#dc2626", "#facc15"],
+        "runoffStyle": "gravel",
+        "sectors": [0.31, 0.67],
+    },
+    "red-bull-ring": {
+        "widths": (8.0, 9.6, 13.8),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "fia_red",
+        "sectors": [0.31, 0.66],
+    },
+    "silverstone": {
+        "widths": (8.0, 9.6, 13.6),
+        "kerbColors": ["#111827", "#f8fafc"],
+        "runoffStyle": "gravel",
+        "sectors": [0.31, 0.68],
+    },
+    "spa": {
+        "widths": (8.0, 9.6, 13.8),
+        "kerbColors": ["#dc2626", "#facc15"],
+        "runoffStyle": "gravel",
+        "sectors": [0.32, 0.72],
+    },
+    "hungaroring": {
+        "widths": (7.5, 9.0, 13.2),
+        "kerbColors": ["#dc2626", "#f8fafc", "#16a34a"],
+        "runoffStyle": "gravel",
+        "sectors": [0.33, 0.68],
+    },
+    "zandvoort": {
+        "widths": (7.3, 8.8, 12.8),
+        "kerbColors": ["#f97316", "#f8fafc"],
+        "runoffStyle": "gravel",
+        "sectors": [0.34, 0.68],
+    },
+    "monza": {
+        "widths": (7.9, 9.5, 13.8),
+        "kerbColors": ["#16a34a", "#f8fafc", "#dc2626"],
+        "runoffStyle": "gravel",
+        "sectors": [0.33, 0.67],
+    },
+    "madring": {
+        "widths": (8.0, 9.6, 13.8),
+        "kerbColors": ["#dc2626", "#facc15"],
+        "runoffStyle": "fia_blue",
+        "sectors": [0.32, 0.66],
+    },
+    "baku": {
+        "widths": (6.9, 8.0, 10.2),
+        "kerbColors": ["#0ea5e9", "#f8fafc"],
+        "runoffStyle": "street_concrete",
+        "sectors": [0.34, 0.68],
+    },
+    "singapore": {
+        "widths": (7.0, 8.2, 10.4),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "street_concrete",
+        "sectors": [0.33, 0.67],
+    },
+    "cota": {
+        "widths": (8.5, 10.1, 14.6),
+        "kerbColors": ["#1d4ed8", "#f8fafc", "#dc2626"],
+        "runoffStyle": "fia_blue",
+        "sectors": [0.32, 0.68],
+    },
+    "mexico-city": {
+        "widths": (8.0, 9.6, 13.8),
+        "kerbColors": ["#16a34a", "#f8fafc", "#dc2626"],
+        "runoffStyle": "fia_blue",
+        "sectors": [0.33, 0.67],
+    },
+    "interlagos": {
+        "widths": (7.6, 9.2, 13.4),
+        "kerbColors": ["#16a34a", "#facc15", "#f8fafc"],
+        "runoffStyle": "gravel",
+        "sectors": [0.29, 0.72],
+    },
+    "las-vegas": {
+        "widths": (7.5, 8.8, 11.2),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "street_concrete",
+        "sectors": [0.33, 0.68],
+    },
+    "lusail": {
+        "widths": (8.5, 10.1, 14.6),
+        "kerbColors": ["#881337", "#f8fafc"],
+        "runoffStyle": "fia_teal",
+        "sectors": [0.34, 0.68],
+    },
+    "yas-marina": {
+        "widths": (8.5, 10.1, 14.6),
+        "kerbColors": ["#0284c7", "#f8fafc"],
+        "runoffStyle": "fia_teal",
+        "sectors": [0.31, 0.67],
+    },
+    "sepang": {
+        "widths": (8.5, 10.1, 14.6),
+        "kerbColors": ["#dc2626", "#f8fafc"],
+        "runoffStyle": "gravel",
+        "sectors": [0.33, 0.68],
+    },
+}
 
-    h00 = 2 * t3 - 3 * t2 + 1
-    h10 = t3 - 2 * t2 + t
-    h01 = -2 * t3 + 3 * t2
-    h11 = t3 - t2
 
-    return (
-        h00 * p1[0] + h10 * m1x + h01 * p2[0] + h11 * m2x,
-        h00 * p1[1] + h10 * m1z + h01 * p2[1] + h11 * m2z,
-    )
+def centripetal_catmull_rom(
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    p3: Tuple[float, float],
+    u_local: float,
+    alpha: float = 0.5,
+) -> Tuple[float, float]:
+    """Centripetal Catmull-Rom (alpha=0.5) guarantees C1 continuity with zero cusps or self-intersections."""
+    def knot_delta(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        return max(1e-4, d) ** alpha
+
+    t0 = 0.0
+    t1 = t0 + knot_delta(p0, p1)
+    t2 = t1 + knot_delta(p1, p2)
+    t3 = t2 + knot_delta(p2, p3)
+    t = t1 + u_local * (t2 - t1)
+
+    def lerp2(a: Tuple[float, float], b: Tuple[float, float], ta: float, tb: float) -> Tuple[float, float]:
+        denom = max(1e-7, tb - ta)
+        w1 = (tb - t) / denom
+        w2 = (t - ta) / denom
+        return (a[0] * w1 + b[0] * w2, a[1] * w1 + b[1] * w2)
+
+    a1 = lerp2(p0, p1, t0, t1)
+    a2 = lerp2(p1, p2, t1, t2)
+    a3 = lerp2(p2, p3, t2, t3)
+    b1 = lerp2(a1, a2, t0, t2)
+    b2 = lerp2(a2, a3, t1, t3)
+    return lerp2(b1, b2, t1, t2)
 
 
-def compute_elevation(u: float, mode: str) -> float:
+def compute_elevation(u: float, mode: str, slug: str = "") -> float:
     if mode == "flat":
         return 0.0
 
@@ -647,53 +814,120 @@ def compute_elevation(u: float, mode: str) -> float:
     flat_blend = flat_blend * flat_blend * (3 - 2 * flat_blend)
 
     if mode == "suzuka_bridge":
-        # Suzuka crossover: underpass dip around u ~ 0.44, overpass bridge around u ~ 0.84
-        under = -3.4 * math.exp(-((u - 0.44) / 0.045) ** 2)
-        over = 5.4 * math.exp(-((u - 0.84) / 0.055) ** 2)
+        # Suzuka crossover: crisp underpass dip at u ~ 0.44, overpass deck at u ~ 0.84, climbing Esses
+        under = -3.8 * math.exp(-((u - 0.44) / 0.044) ** 2)
+        over = 5.8 * math.exp(-((u - 0.84) / 0.054) ** 2)
+        esses = 3.2 * math.exp(-((u - 0.24) / 0.085) ** 2)
         gentle = 1.6 * math.sin(u * 2 * math.pi * 2.0 + 0.3)
-        return (gentle * flat_blend) + under + over
+        return ((gentle + esses) * flat_blend) + under + over
 
     if mode == "spa_ardennes":
-        # Big climb up Eau Rouge -> Kemmel -> Les Combes, plunge into Pouhon, back up to Bus Stop
-        y = 11.5 * math.sin(u * 2 * math.pi - 0.55) + 4.2 * math.sin(u * 2 * math.pi * 2.0 + 0.2)
-        return y * flat_blend
+        # Authentic Ardennes elevation: dip to Eau Rouge (0.10), steep Raidillon climb to Kemmel (0.24, +24m),
+        # plunge down through Pouhon (0.56), steady climb back through Blanchimont
+        eau_rouge_dip = -4.5 * math.exp(-((u - 0.095) / 0.032) ** 2)
+        raidillon_plateau = 22.0 * math.exp(-((u - 0.26) / 0.14) ** 2)
+        pouhon_valley = -7.5 * math.exp(-((u - 0.62) / 0.13) ** 2)
+        base_wave = 5.0 * math.sin(u * 2 * math.pi - 0.55)
+        return (eau_rouge_dip + raidillon_plateau + pouhon_valley + base_wave) * flat_blend
 
     if mode == "austria_hills":
-        y = 9.0 * math.sin(u * 2 * math.pi - 0.4) + 3.0 * math.cos(u * 2 * math.pi * 2.0)
-        return y * flat_blend
+        # Red Bull Ring Styrian Alps: steep T1->Remus T3 climb (+17m peak at u ~ 0.30), fast downhill Rauch/Wurth
+        remus_peak = 16.5 * math.exp(-((u - 0.30) / 0.15) ** 2)
+        undulation = 3.6 * math.sin(u * 2 * math.pi - 0.35) + 2.0 * math.cos(u * 2 * math.pi * 2.0)
+        return (remus_peak + undulation) * flat_blend
 
     if mode == "cota_hill":
-        # Iconic Turn 1 steep climb at u ~ 0.13
-        t1_climb = 14.5 * math.exp(-((u - 0.13) / 0.075) ** 2)
-        wave = 3.2 * math.sin(u * 2 * math.pi * 2.0)
-        return (t1_climb + wave) * flat_blend
+        # Iconic steep Turn 1 "Big Red" climb (+21m at u ~ 0.13), flowing descent through Esses
+        t1_climb = 20.5 * math.exp(-((u - 0.13) / 0.072) ** 2)
+        back_hill = 5.2 * math.exp(-((u - 0.72) / 0.11) ** 2)
+        wave = 2.6 * math.sin(u * 2 * math.pi * 2.0)
+        return (t1_climb + back_hill + wave) * flat_blend
 
     if mode == "monaco_hill":
-        # Climb to Casino Square (u ~ 0.24), descend to Hairpin/Portier, flat harbor tunnel/swimming pool
-        climb = 8.5 * math.exp(-((u - 0.24) / 0.13) ** 2)
+        # Climb Beau Rivage up to Casino Square (+13.5m at u ~ 0.24), descend Mirabeau/Hairpin to flat sea-level Harbor Tunnel/Piscine
+        climb = 13.5 * math.exp(-((u - 0.24) / 0.12) ** 2)
         return climb * flat_blend
 
     if mode == "baku_castle":
-        climb = 5.8 * math.exp(-((u - 0.58) / 0.12) ** 2)
+        # Medieval Icherisheher Castle hill climb (+9.2m at u ~ 0.58)
+        climb = 9.2 * math.exp(-((u - 0.58) / 0.115) ** 2)
         return climb * flat_blend
 
+    if slug == "interlagos":
+        # Interlagos authentic bowl: downhill Senna S -> low lake valley at Ferradura -> steep Subida dos Boxes climb
+        valley = -9.5 * math.exp(-((u - 0.48) / 0.24) ** 2)
+        senna_drop = -3.8 * math.exp(-((u - 0.18) / 0.09) ** 2)
+        return (valley + senna_drop) * flat_blend
+
     if mode == "hills":
-        y = 3.8 * math.sin(u * 2 * math.pi * 2.0 + 0.4) + 1.9 * math.cos(u * 2 * math.pi * 3.0 - 0.7)
+        y = 5.2 * math.sin(u * 2 * math.pi * 2.0 + 0.4) + 2.4 * math.cos(u * 2 * math.pi * 3.0 - 0.7)
         return y * flat_blend
 
     if mode in ("dunes", "desert_dunes"):
-        y = 2.4 * math.sin(u * 2 * math.pi * 2.0 + 0.6) + 1.2 * math.cos(u * 2 * math.pi * 4.0)
+        y = 3.2 * math.sin(u * 2 * math.pi * 2.0 + 0.6) + 1.5 * math.cos(u * 2 * math.pi * 4.0)
         return y * flat_blend
 
     # "gentle" (Silverstone, Melbourne, Madring)
-    y = 1.15 * math.sin(u * 2 * math.pi * 2.0 + 0.4) + 0.75 * math.cos(u * 2 * math.pi * 3.0 - 0.8)
+    y = 1.45 * math.sin(u * 2 * math.pi * 2.0 + 0.4) + 0.85 * math.cos(u * 2 * math.pi * 3.0 - 0.8)
     return y * flat_blend
+
+
+def compute_banking_rad(u: float, curv: float, slug: str) -> float:
+    """
+    Computes authentic lateral road banking / camber in radians.
+    Sign convention matches physics.ts:
+      bank > 0 => right edge (+rx) elevated -> assists LEFT turns (curv < 0)
+      bank < 0 => left edge (-rx) elevated -> assists RIGHT turns (curv > 0)
+    So positive-camber banking assisting the corner has sign(bank) = -sign(curv).
+    """
+    # Keep start/finish straight completely level (Zandvoort Luyendykbocht tapers cleanly before u=0.97)
+    start_window = min(1.0, min(u, 1.0 - u) / 0.032)
+    start_window = start_window * start_window * (3 - 2 * start_window)
+    turn_sign = -1.0 if curv > 0 else (1.0 if curv < 0 else 0.0)
+
+    # Base gentle positive camber on corners (~1.5 to 3.5 degrees)
+    base_camber = turn_sign * min(0.055, abs(curv) * 4.2)
+
+    extra = 0.0
+    if slug == "zandvoort":
+        # Iconic Zandvoort 16-deg Hugenholtzbocht (T3, u ~ 0.26) and 18-deg Arie Luyendykbocht (T14, u ~ 0.92)
+        hugen = 0.25 * math.exp(-((u - 0.26) / 0.048) ** 2)
+        luyendyk = 0.29 * math.exp(-((u - 0.925) / 0.042) ** 2)
+        tarzan = 0.08 * math.exp(-((u - 0.14) / 0.04) ** 2)
+        # Both Hugenholtz and Luyendyk are clockwise right-handers (left outer wall high => negative bank)
+        extra = -(hugen + luyendyk + tarzan)
+    elif slug == "madring":
+        # La Monumental banked bowl curve (u ~ 0.28, ~14 degrees)
+        monumental = 0.22 * math.exp(-((u - 0.28) / 0.058) ** 2)
+        extra = (turn_sign if turn_sign != 0 else -1.0) * monumental
+    elif slug == "spa":
+        # Eau Rouge/Raidillon compression camber & Pouhon bowl camber
+        extra = turn_sign * (
+            0.065 * math.exp(-((u - 0.14) / 0.045) ** 2)
+            + 0.055 * math.exp(-((u - 0.55) / 0.055) ** 2)
+        )
+    elif slug == "interlagos":
+        # Natural bowl camber at Curva do Sol & Juncao
+        extra = turn_sign * (
+            0.05 * math.exp(-((u - 0.24) / 0.05) ** 2)
+            + 0.06 * math.exp(-((u - 0.90) / 0.045) ** 2)
+        )
+    elif slug == "suzuka":
+        # Spoon Curve & 130R subtle positive camber
+        extra = turn_sign * (
+            0.05 * math.exp(-((u - 0.66) / 0.055) ** 2)
+            + 0.045 * math.exp(-((u - 0.81) / 0.04) ** 2)
+        )
+
+    bank = (base_camber + extra) * start_window
+    return max(-0.33, min(0.33, bank))
 
 
 def build_track_samples(
     ctrl: List[Tuple[float, float]],
     target_length_m: float,
     elev_mode: str,
+    slug: str,
     n_samples: int = 440,
 ):
     n = len(ctrl)
@@ -707,7 +941,7 @@ def build_track_samples(
         p1 = ctrl[seg]
         p2 = ctrl[(seg + 1) % n]
         p3 = ctrl[(seg + 2) % n]
-        dense_pts.append(catmull_rom(p0, p1, p2, p3, t, tension=0.5))
+        dense_pts.append(centripetal_catmull_rom(p0, p1, p2, p3, t, alpha=0.5))
 
     # Measure raw closed loop length, then uniformly scale around centroid to exact target_length_m
     raw_len = 0.0
@@ -735,11 +969,11 @@ def build_track_samples(
         while j < dense_steps - 1 and cum_len[j + 1] < target:
             j += 1
         seg_len = max(1e-9, cum_len[j + 1] - cum_len[j])
-        alpha = (target - cum_len[j]) / seg_len
+        alpha_seg = (target - cum_len[j]) / seg_len
         ax, az = scaled_pts[j]
         bx, bz = scaled_pts[(j + 1) % dense_steps]
-        x = ax + (bx - ax) * alpha
-        z = az + (bz - az) * alpha
+        x = ax + (bx - ax) * alpha_seg
+        z = az + (bz - az) * alpha_seg
         samples_xz.append([round(x, 3), round(z, 3)])
 
     ds = total_len / n_samples
@@ -766,7 +1000,8 @@ def build_track_samples(
         curv = ang / (8 * ds)
 
         u = i / n_samples
-        y = compute_elevation(u, elev_mode)
+        y = compute_elevation(u, elev_mode, slug)
+        bank = compute_banking_rad(u, curv, slug)
 
         enriched.append({
             "u": round(u, 6),
@@ -778,9 +1013,23 @@ def build_track_samples(
             "rx": round(rx, 5),
             "rz": round(rz, 5),
             "curv": round(curv, 6),
+            "bank": round(bank, 4),
         })
 
-    # Smooth racing line target lateral offset
+    # Smooth banking slightly so roll transitions feel fluid at 330 km/h
+    raw_banks = [s["bank"] for s in enriched]
+    for _ in range(3):
+        sm_banks = []
+        for i in range(n_samples):
+            acc = 0.0
+            for k in range(-2, 3):
+                acc += raw_banks[(i + k) % n_samples]
+            sm_banks.append(acc / 5.0)
+        raw_banks = sm_banks
+    for i in range(n_samples):
+        enriched[i]["bank"] = round(raw_banks[i], 4)
+
+    # Smooth racing line target lateral offset + authentic apex/exit kerb masks (0=none, 1=flat, 2=sawtooth, 3=sausage)
     raw_rl = []
     for i in range(n_samples):
         c_sum = 0.0
@@ -801,16 +1050,55 @@ def build_track_samples(
 
     for i in range(n_samples):
         enriched[i]["racingOffset"] = round(raw_rl[i], 3)
+        c_now = enriched[i]["curv"]
+        c_prev = enriched[(i - 5) % n_samples]["curv"]
+        abs_c = abs(c_now)
+        # Right turn (curv > 0): right kerb is inside apex, left kerb is corner exit!
+        kerb_l = 0
+        kerb_r = 0
+        if abs_c > 0.0088:
+            if c_now > 0:
+                kerb_r = 3  # Inside apex sausage kerb
+                kerb_l = 2  # Outside entry/exit sawtooth kerb
+            else:
+                kerb_l = 3
+                kerb_r = 2
+        elif abs_c > 0.0034:
+            if c_now > 0:
+                kerb_r = 2
+                kerb_l = 1
+            else:
+                kerb_l = 2
+                kerb_r = 1
+        elif abs_c > 0.0018:
+            if c_now > 0:
+                kerb_r = 1
+            else:
+                kerb_l = 1
+        elif abs(c_prev) > 0.0036:
+            # Corner exit run-out kerb on the outside edge
+            if c_prev > 0:
+                kerb_l = 2
+            else:
+                kerb_r = 2
+        enriched[i]["kerbL"] = kerb_l
+        enriched[i]["kerbR"] = kerb_r
 
     return total_len, enriched
 
 
-def build_pit_lane(samples, pit_entry_u: float = 0.945, pit_exit_u: float = 0.055):
+def build_pit_lane(
+    samples,
+    pit_entry_u: float = 0.945,
+    pit_exit_u: float = 0.055,
+    barrier_offset: float = 13.6,
+):
     """Build pit lane parallel to main straight on the right/inside (+rx, +rz)."""
     n = len(samples)
     pit_pts = []
     span = (1.0 - pit_entry_u) + pit_exit_u
     steps = 44
+    pit_lat = barrier_offset + 4.9
     for i in range(steps + 1):
         t = i / steps
         u = (pit_entry_u + t * span) % 1.0
@@ -818,12 +1106,12 @@ def build_pit_lane(samples, pit_entry_u: float = 0.945, pit_exit_u: float = 0.05
         s = samples[idx]
         if t < 0.2:
             blend = t / 0.2
-            lat = 18.5 * (blend * blend * (3 - 2 * blend))
+            lat = pit_lat * (blend * blend * (3 - 2 * blend))
         elif t > 0.8:
             blend = (1.0 - t) / 0.2
-            lat = 18.5 * (blend * blend * (3 - 2 * blend))
+            lat = pit_lat * (blend * blend * (3 - 2 * blend))
         else:
-            lat = 18.5
+            lat = pit_lat
         pit_pts.append({
             "x": round(s["x"] + s["rx"] * lat, 3),
             "y": round(s["y"], 3),
@@ -842,16 +1130,16 @@ def check_min_clearance(samples, allow_bridge: bool = False) -> float:
     min_d = 1e9
     for i in range(n):
         si = samples[i]
-        for j in range(i + 18, n - 18):
+        for j in range(i + 20, n - 20):
             sj = samples[j]
             dx = si["x"] - sj["x"]
             dz = si["z"] - sj["z"]
             dy = si["y"] - sj["y"]
-            d2d = math.hypot(dx, dz)
+            d3d = math.hypot(dx, dy * 4.0, dz)
             if allow_bridge and abs(dy) > 4.5:
                 continue
-            if d2d < min_d:
-                min_d = d2d
+            if d3d < min_d:
+                min_d = d3d
     return min_d
 
 
@@ -860,17 +1148,22 @@ def main():
     os.makedirs(tracks_dir, exist_ok=True)
 
     for spec in TRACK_SPECS:
+        slug = spec["slug"]
+        meta = CIRCUIT_METADATA[slug]
+        half_w, kerb_outer, barrier_off = meta["widths"]
+
         target_m = round(spec["lengthKm"] * 1000.0, 1)
         total_len, samples = build_track_samples(
             spec["ctrl"],
             target_length_m=target_m,
             elev_mode=spec["elev"],
+            slug=slug,
             n_samples=440,
         )
-        min_clear = check_min_clearance(samples, allow_bridge=(spec["slug"] == "suzuka"))
+        min_clear = check_min_clearance(samples, allow_bridge=(slug == "suzuka"))
         pit_entry_u = 0.945
         pit_exit_u = 0.055
-        pit_lane = build_pit_lane(samples, pit_entry_u, pit_exit_u)
+        pit_lane = build_pit_lane(samples, pit_entry_u, pit_exit_u, barrier_off)
 
         # Braking boards placed before major corner entries
         braking_zones = []
@@ -891,7 +1184,7 @@ def main():
         ]
 
         out = {
-            "slug": spec["slug"],
+            "slug": slug,
             "round": spec["round"],
             "grandPrix": spec["grandPrix"],
             "circuitName": spec["circuitName"],
@@ -900,9 +1193,12 @@ def main():
             "lengthKm": spec["lengthKm"],
             "laps": spec["laps"],
             "trackLength": round(total_len, 1),
-            "halfWidth": 8.0,
-            "kerbOuter": 9.6,
-            "barrierOffset": 13.6,
+            "halfWidth": half_w,
+            "kerbOuter": kerb_outer,
+            "barrierOffset": barrier_off,
+            "kerbColors": meta["kerbColors"],
+            "runoffStyle": meta["runoffStyle"],
+            "sectors": meta["sectors"],
             "sampleCount": len(samples),
             "startLineU": 0.0,
             "pitEntryU": pit_entry_u,
@@ -915,20 +1211,23 @@ def main():
             "samples": samples,
         }
 
-        out_path = os.path.join(tracks_dir, f"{spec['slug']}.json")
+        out_path = os.path.join(tracks_dir, f"{slug}.json")
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(out, f, separators=(",", ":"))
 
-        if spec["slug"] == "silverstone":
+        if slug == "silverstone":
             default_path = os.path.join("src", "game", "trackData.generated.json")
             with open(default_path, "w", encoding="utf-8") as f:
                 json.dump(out, f, separators=(",", ":"))
 
+        max_bank_deg = max(abs(s["bank"]) for s in samples) * 180.0 / math.pi
+        elev_span = max(s["y"] for s in samples) - min(s["y"] for s in samples)
         print(
-            f"[{spec['round']:2d}] {spec['slug']:15s} | len={total_len:7.1f}m "
-            f"(target={target_m:7.1f}m) | samples={len(samples)} | minClear={min_clear:6.1f}m"
+            f"[{spec['round']:2d}] {slug:15s} | len={total_len:7.1f}m | w={half_w*2:4.1f}m | "
+            f"elev={elev_span:4.1f}m | maxBank={max_bank_deg:4.1f}deg | minClear={min_clear:5.1f}m"
         )
 
 
 if __name__ == "__main__":
     main()
+

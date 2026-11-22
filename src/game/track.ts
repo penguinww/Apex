@@ -12,7 +12,15 @@ export interface TrackSample {
   rz: number;
   curv: number;
   racingOffset: number;
+  /** Lateral banking / camber angle in radians (>0 right edge higher, <0 left edge higher) */
+  bank?: number;
+  /** Left-edge kerb style: 0=none, 1=flat, 2=sawtooth, 3=sausage apex */
+  kerbL?: number;
+  /** Right-edge kerb style: 0=none, 1=flat, 2=sawtooth, 3=sausage apex */
+  kerbR?: number;
 }
+
+export type RunoffStyle = 'gravel' | 'fia_blue' | 'fia_red' | 'fia_teal' | 'street_concrete';
 
 export interface CornerMarker {
   u: number;
@@ -55,6 +63,12 @@ export interface TrackData {
   halfWidth: number;
   kerbOuter: number;
   barrierOffset: number;
+  /** Regional painted kerb stripe palette (2 or 3 hex colors) */
+  kerbColors?: string[];
+  /** Circuit run-off surface theme (classic gravel trap, FIA painted high-friction stripes, or street concrete) */
+  runoffStyle?: RunoffStyle;
+  /** Official Sector 1 end u and Sector 2 end u */
+  sectors?: [number, number];
   sampleCount: number;
   startLineU?: number;
   pitEntryU?: number;
@@ -85,6 +99,9 @@ export interface SamplePoint {
   rz: number;
   curv: number;
   racingOffset: number;
+  bank?: number;
+  kerbL?: number;
+  kerbR?: number;
 }
 
 export interface TrackBounds {
@@ -144,6 +161,11 @@ export function sampleAtInto(
   out.rz = ntx;
   out.curv = a.curv + (b.curv - a.curv) * t;
   out.racingOffset = a.racingOffset + (b.racingOffset - a.racingOffset) * t;
+  const ba = a.bank ?? 0;
+  const bb = b.bank ?? 0;
+  out.bank = ba + (bb - ba) * t;
+  out.kerbL = t < 0.5 ? a.kerbL ?? 0 : b.kerbL ?? 0;
+  out.kerbR = t < 0.5 ? a.kerbR ?? 0 : b.kerbR ?? 0;
   return out;
 }
 
@@ -159,6 +181,9 @@ export function sampleAt(u: number, track: TrackData = TRACK): SamplePoint {
     rz: 0,
     curv: 0,
     racingOffset: 0,
+    bank: 0,
+    kerbL: 0,
+    kerbR: 0,
   });
 }
 
@@ -172,6 +197,103 @@ export function elevationAtU(u: number, track: TrackData): number {
   const i1 = i0 + 1 < n ? i0 + 1 : 0;
   const t = f - fl;
   return samples[i0].y + (samples[i1].y - samples[i0].y) * t;
+}
+
+/**
+ * Returns smoothly interpolated lateral banking angle (radians) at track parameter u.
+ */
+export function bankAngleAtU(u: number, track: TrackData = TRACK): number {
+  const samples = track.samples;
+  const n = samples.length;
+  if (n < 2) return 0;
+  const uw = wrapU(u);
+  const f = uw * n;
+  const fl = Math.floor(f);
+  const i0 = fl % n;
+  const i1 = i0 + 1 < n ? i0 + 1 : 0;
+  const t = f - fl;
+  const b0 = samples[i0].bank ?? 0;
+  const b1 = samples[i1].bank ?? 0;
+  return b0 + (b1 - b0) * t;
+}
+
+/**
+ * Smoothly subdivides a track's 440 centerline samples by `factor` (e.g. 2x -> 880)
+ * using Catmull-Rom interpolation for ultra-smooth 3D road, kerb, and barrier geometry
+ * without altering the core 440-sample physics/JSON array.
+ */
+export function subdivideTrackSamples(track: TrackData, factor = 2): TrackSample[] {
+  const src = track.samples;
+  const n = src.length;
+  const mult = Math.max(1, Math.min(4, Math.round(factor)));
+  if (mult === 1 || n < 4) return src;
+
+  const total = n * mult;
+  const out: TrackSample[] = new Array(total);
+  const cr = (p0: number, p1: number, p2: number, p3: number, t: number): number => {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    return (
+      0.5 *
+      (2 * p1 +
+        (-p0 + p2) * t +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+    );
+  };
+
+  for (let i = 0; i < n; i++) {
+    const p0 = src[(i - 1 + n) % n];
+    const p1 = src[i];
+    const p2 = src[(i + 1) % n];
+    const p3 = src[(i + 2) % n];
+
+    for (let k = 0; k < mult; k++) {
+      const idx = i * mult + k;
+      if (k === 0) {
+        out[idx] = p1;
+        continue;
+      }
+      const t = k / mult;
+      const x = cr(p0.x, p1.x, p2.x, p3.x, t);
+      const y = cr(p0.y, p1.y, p2.y, p3.y, t);
+      const z = cr(p0.z, p1.z, p2.z, p3.z, t);
+      const bank = cr(p0.bank ?? 0, p1.bank ?? 0, p2.bank ?? 0, p3.bank ?? 0, t);
+      out[idx] = {
+        u: idx / total,
+        x,
+        y,
+        z,
+        tx: p1.tx,
+        tz: p1.tz,
+        rx: p1.rx,
+        rz: p1.rz,
+        curv: p1.curv + (p2.curv - p1.curv) * t,
+        racingOffset: p1.racingOffset + (p2.racingOffset - p1.racingOffset) * t,
+        bank,
+        kerbL: t < 0.5 ? p1.kerbL ?? 0 : p2.kerbL ?? 0,
+        kerbR: t < 0.5 ? p1.kerbR ?? 0 : p2.kerbR ?? 0,
+      };
+    }
+  }
+
+  // Recompute smooth unit tangents and right normals on the subdivided ring
+  for (let i = 0; i < total; i++) {
+    const prev = out[(i - 1 + total) % total];
+    const next = out[(i + 1) % total];
+    const dx = next.x - prev.x;
+    const dz = next.z - prev.z;
+    const len = Math.hypot(dx, dz) || 1;
+    const tx = dx / len;
+    const tz = dz / len;
+    if (i % mult !== 0) {
+      out[i].tx = tx;
+      out[i].tz = tz;
+      out[i].rx = -tz;
+      out[i].rz = tx;
+    }
+  }
+  return out;
 }
 
 /**
@@ -464,6 +586,9 @@ export function normalizeTrackData(rawInput: Partial<TrackData>, slug: string): 
       rz,
       curv: pt.curv ?? 0,
       racingOffset: pt.racingOffset ?? 0,
+      bank: pt.bank ?? 0,
+      kerbL: pt.kerbL ?? 0,
+      kerbR: pt.kerbR ?? 0,
     };
   });
 
@@ -480,6 +605,9 @@ export function normalizeTrackData(rawInput: Partial<TrackData>, slug: string): 
     halfWidth: rawInput.halfWidth ?? 8.0,
     kerbOuter: rawInput.kerbOuter ?? 9.6,
     barrierOffset: rawInput.barrierOffset ?? 13.6,
+    kerbColors: rawInput.kerbColors ?? ['#dc2626', '#f8fafc'],
+    runoffStyle: rawInput.runoffStyle ?? 'gravel',
+    sectors: rawInput.sectors ?? [0.33, 0.67],
     sampleCount: samples.length,
     startLineU: rawInput.startLineU ?? 0,
     pitEntryU: rawInput.pitEntryU ?? 0.945,
