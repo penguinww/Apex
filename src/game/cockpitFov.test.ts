@@ -68,7 +68,7 @@ test('5-camera acoustic profiles differentiate cockpit, helmet, tcam, nose, and 
   audio.dispose();
 });
 
-test('Live player cockpit rig attaches 15-LED sequential RPM strip, 3D gloved hands, and hides player helmet in cockpit POV', () => {
+test('Live player cockpit rig attaches realistic survival cell, 15-LED PCU-8D wheel, sculpted gloves, Pitot probes, and hides player helmet in cockpit POV', () => {
   const tex = new THREE.Texture();
   const mockTextures = {
     contactShadow: tex,
@@ -82,11 +82,26 @@ test('Live player cockpit rig attaches 15-LED sequential RPM strip, 3D gloved ha
   const rig = buildFallbackCarRig(DEFAULT_LIVERY, mockTextures, false, true, 'f1', 'soft', true);
   try {
     assert.ok(rig.steeringWheel, 'Player cockpit rig must mount butterfly steering wheel');
+    assert.equal(rig.steeringWheel.name, 'RealisticF1SteeringWheel');
     assert.equal(rig.rpmLedMats.length, 15, 'Live cockpit wheel must have 15 sequential shift LEDs');
+
+    // Verify full hyper-realistic cockpit interior hierarchy
     assert.ok(
-      rig.steeringWheel.getObjectByName('DriverGloves'),
-      'Live cockpit wheel must mount 3D DriverGloves that steer with the wheel'
+      rig.bodyGroup.getObjectByName('RealisticF1CockpitInterior'),
+      'Player cockpit rig must mount RealisticF1CockpitInterior'
     );
+    assert.ok(
+      rig.bodyGroup.getObjectByName('CockpitSurvivalCell'),
+      'Player cockpit rig must mount carbon CockpitSurvivalCell tub & FIA headrest'
+    );
+    assert.ok(
+      rig.bodyGroup.getObjectByName('NoseconePitotArray'),
+      'Player cockpit rig must mount twin stainless-steel NoseconePitotArray sensors'
+    );
+    const gloves = rig.steeringWheel.getObjectByName('DriverGloves');
+    assert.ok(gloves, 'Live cockpit wheel must mount 3D DriverGloves that steer with the wheel');
+    assert.ok(gloves.getObjectByName('DriverGloveLeft'), 'DriverGloves must include sculpted DriverGloveLeft');
+    assert.ok(gloves.getObjectByName('DriverGloveRight'), 'DriverGloves must include sculpted DriverGloveRight');
 
     // Helmet visible externally, hidden in first-person cockpit POV so it never clips camera
     assert.equal(rig.driverHead?.visible, true);
@@ -95,23 +110,58 @@ test('Live player cockpit rig attaches 15-LED sequential RPM strip, 3D gloved ha
     rig.setCockpitView(false, false);
     assert.equal(rig.driverHead?.visible, true);
 
-    // High RPM activates sequential shift LEDs and OLED/mirror methods run safely
+    // High RPM activates sequential shift LEDs and OLED/FIA-LED/paddle/mirror updates run safely
     updateCarRigAnimation(rig, 82, 0.18, 4, 12, true, false, false, 0.016, 1.5, 0.4, 0, 0, undefined, true, false, 0, 0, 0, 0.96);
     assert.ok(rig.rpmLedMats[0].emissiveIntensity > 0);
     assert.ok(rig.rpmLedMats[14].emissiveIntensity > 0);
 
-    rig.updateSteeringWheelOled({
-      speedKmh: 312,
-      gear: 8,
-      rpmNorm: 0.92,
-      ersBattery: 0.78,
-      ersActive: true,
-      drsActive: true,
-      inDrsZone: true,
-      tireCompound: 'soft',
-      tireHealth: 0.88,
-      lapTimeSec: 74.2,
-    });
+    // Gear shift transition (7 -> 8) triggers magnetic shift paddle pull and full PCU-8D OLED + FIA side LED update
+    rig.updateSteeringWheelOled(
+      {
+        speedKmh: 294,
+        gear: 7,
+        rpmNorm: 0.94,
+        ersBattery: 0.82,
+        ersActive: true,
+        drsActive: false,
+        inDrsZone: true,
+        tireCompound: 'soft',
+        tireHealth: 0.9,
+        tireTempC: 98,
+        lapTimeSec: 73.1,
+        bestLapSec: 72.8,
+        currentLap: 2,
+        totalLaps: 5,
+        brakeGlow: 0.1,
+        surface: 'track',
+        damage: 0.04,
+      },
+      0.033,
+      10.0
+    );
+    rig.updateSteeringWheelOled(
+      {
+        speedKmh: 318,
+        gear: 8,
+        rpmNorm: 0.91,
+        ersBattery: 0.78,
+        ersActive: true,
+        drsActive: true,
+        inDrsZone: true,
+        tireCompound: 'soft',
+        tireHealth: 0.88,
+        tireTempC: 101,
+        lapTimeSec: 74.2,
+        bestLapSec: 72.8,
+        currentLap: 2,
+        totalLaps: 5,
+        brakeGlow: 0.65,
+        surface: 'kerb',
+        damage: 0.04,
+      },
+      0.033,
+      10.033
+    );
     rig.setMirrorTexture(tex);
     rig.setMirrorTexture(null);
   } finally {

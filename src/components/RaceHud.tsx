@@ -113,39 +113,63 @@ export function RaceHud({
           : 'p-2 sm:p-3.5'
       }`}
     >
-      {/* Ultra-Immersive F1 Helmet Visor Frame (active strictly in HELMET POV) */}
+      {/* Real-Life FIA 8860 Carbon F1 Helmet Visor Aperture (active strictly in HELMET POV) */}
       {isHelmetCam && (
         <div
           data-testid="helmet-visor-overlay"
           aria-hidden="true"
           className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
         >
-          {/* Peripheral carbon helmet aperture & chin-bar shadow */}
+          {/* Peripheral carbon helmet eyeport aperture & cheek-pad shadow */}
           <div
             className="absolute inset-0"
             style={{
               background:
-                'radial-gradient(ellipse 84% 72% at 50% 48%, transparent 56%, rgba(5, 8, 14, 0.42) 82%, rgba(3, 5, 10, 0.94) 100%)',
+                'radial-gradient(ellipse 80% 66% at 50% 47%, transparent 58%, rgba(5, 8, 13, 0.50) 81%, rgba(3, 5, 9, 0.96) 100%)',
             }}
           />
-          {/* Top tinted polycarbonate brow sun-strip */}
+          {/* Sculpted FIA Zylon ballistic upper brow band + subtle carbon weave */}
           <div
-            className="absolute inset-x-0 top-0 h-[11%]"
+            className="absolute inset-x-0 top-0 h-[10.5%]"
             style={{
               background:
-                'linear-gradient(180deg, rgba(6, 10, 18, 0.88) 0%, rgba(10, 22, 40, 0.32) 62%, transparent 100%)',
+                'linear-gradient(180deg, rgba(6, 9, 14, 0.96) 0%, rgba(10, 16, 26, 0.72) 48%, rgba(12, 26, 46, 0.22) 78%, transparent 100%)',
+              borderBottom: '1px solid rgba(255,255,255,0.06)',
+              borderBottomLeftRadius: '45% 28%',
+              borderBottomRightRadius: '45% 28%',
             }}
           />
-          {/* Subtle angled visor tear-off specular sheen */}
+          {/* Subtle carbon chin-bar & lower breath-deflector silhouette at very bottom */}
           <div
-            className="absolute -top-10 -left-16 h-40 w-[55%] -rotate-6 opacity-35"
+            className="absolute inset-x-0 bottom-0 h-[8.5%]"
             style={{
               background:
-                'linear-gradient(115deg, transparent 10%, rgba(255,255,255,0.16) 46%, rgba(180,225,255,0.08) 54%, transparent 80%)',
+                'radial-gradient(ellipse 68% 100% at 50% 115%, rgba(5, 7, 12, 0.92) 0%, rgba(6, 9, 14, 0.62) 55%, transparent 100%)',
             }}
           />
-          {/* Curved visor edge gasket line */}
-          <div className="absolute inset-[1.5%] rounded-[38px] border border-white/[0.06] shadow-[inset_0_0_50px_rgba(0,0,0,0.65)]" />
+          {/* Curved polycarbonate visor diagonal anti-glare sheen */}
+          <div
+            className="absolute -top-12 -left-20 h-44 w-[58%] -rotate-6 opacity-30"
+            style={{
+              background:
+                'linear-gradient(112deg, transparent 14%, rgba(255,255,255,0.18) 46%, rgba(165,220,255,0.09) 54%, transparent 78%)',
+            }}
+          />
+          {/* Left & right miniature visor tear-off pull-tabs + pivot posts */}
+          <div
+            className="absolute left-[1.6%] top-[44%] flex flex-col items-start gap-1 opacity-75"
+          >
+            <div className="h-3 w-3 rounded-full border border-white/25 bg-[#12161e] shadow-inner" />
+            <div className="h-5 w-2.5 rounded-r border border-white/20 bg-white/10 backdrop-blur-[1px]" />
+          </div>
+          <div
+            className="absolute right-[1.6%] top-[44%] flex flex-col items-end gap-1 opacity-75"
+          >
+            <div className="h-3 w-3 rounded-full border border-white/25 bg-[#12161e] shadow-inner" />
+            <div className="h-5 w-2.5 rounded-l border border-white/20 bg-white/10 backdrop-blur-[1px]" />
+          </div>
+          {/* Inner neoprene visor seal gasket line */}
+          <div className="absolute inset-[1.2%] rounded-[44px] border-2 border-black/55 shadow-[inset_0_0_54px_rgba(0,0,0,0.72)]" />
         </div>
       )}
 

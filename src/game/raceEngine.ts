@@ -566,7 +566,7 @@ export class ApexRaceEngine {
     this.scene.fog = new THREE.Fog(0xb8d8f8, 70, 280);
 
     const aspect = initW / initH;
-    this.camera = new THREE.PerspectiveCamera(60, aspect, 0.12, 7600);
+    this.camera = new THREE.PerspectiveCamera(60, aspect, 0.035, 7600);
     this.scene.add(this.camera);
 
     this.hemiLight = new THREE.HemisphereLight(0xd2e7ff, 0x3b542a, 0.78);
@@ -1018,7 +1018,7 @@ export class ApexRaceEngine {
     }
 
     if (!this.rearMirrorTarget) {
-      this.rearMirrorTarget = new THREE.WebGLRenderTarget(256, 128, {
+      this.rearMirrorTarget = new THREE.WebGLRenderTarget(512, 256, {
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
         depthBuffer: true,
@@ -1070,10 +1070,11 @@ export class ApexRaceEngine {
     this.smoothBrakeFov = 0;
 
     if (this.cameraMode === 'cockpit' || this.cameraMode === 'helmet') {
-      const eyeY = (this.cameraMode === 'helmet' ? 0.715 : 0.745) * sy;
-      const eyeZ = (this.cameraMode === 'helmet' ? -0.055 : -0.025) * sz;
+      const isHelmet = this.cameraMode === 'helmet';
+      const eyeY = (isHelmet ? 0.715 : 0.735) * sy;
+      const eyeZ = (isHelmet ? -0.065 : -0.045) * sz;
       this.smoothCamPos.set(p.x + fx * eyeZ, p.y + eyeY, p.z + fz * eyeZ);
-      this.smoothLookTarget.set(p.x + fx * 34, p.y + eyeY - 1.55, p.z + fz * 34);
+      this.smoothLookTarget.set(p.x + fx * 34, p.y + eyeY - (isHelmet ? 1.50 : 1.45), p.z + fz * 34);
     } else if (this.cameraMode === 'tcam') {
       this.smoothCamPos.set(p.x - fx * 0.24, p.y + 1.18 * sy, p.z - fz * 0.24);
       this.smoothLookTarget.set(p.x + fx * 28, p.y + 0.86, p.z + fz * 28);
@@ -1163,9 +1164,14 @@ export class ApexRaceEngine {
 
     if (this.cameraMode === 'cockpit' || this.cameraMode === 'helmet') {
       const isHelmet = this.cameraMode === 'helmet';
-      const eyeY = (isHelmet ? 0.715 : 0.745) * sy;
-      const eyeZ = (isHelmet ? -0.055 : -0.025) * sz + this.smoothHeadLong * (isHelmet ? 1.25 : 1.0);
-      const eyeLat = this.smoothHeadLat * (isHelmet ? 1.3 : 1.0);
+      const eyeY = (isHelmet ? 0.715 : 0.735) * sy;
+      const eyeZ = (isHelmet ? -0.065 : -0.045) * sz + this.smoothHeadLong * (isHelmet ? 1.2 : 0.95);
+      const eyeLat = this.smoothHeadLat * (isHelmet ? 1.25 : 1.0);
+      // Subtle high-RPM V6 hybrid chassis vibration felt through the carbon monocoque
+      const rpmBuzz =
+        this.session.phase === 'racing'
+          ? Math.sin(this.elapsed * 95) * p.rpmNorm * p.rpmNorm * (isHelmet ? 0.0018 : 0.0012)
+          : 0;
 
       // Rotate forward gaze smoothly into apexes (+-8 deg)
       const gazeHeading = p.heading + this.smoothLookApexYaw;
@@ -1175,12 +1181,12 @@ export class ApexRaceEngine {
 
       this.scratchCamGoal.set(
         p.x + fx * eyeZ + rx * eyeLat,
-        baseCarY + eyeY - p.pitchAngle * 0.14,
+        baseCarY + eyeY - p.pitchAngle * 0.14 + rpmBuzz,
         p.z + fz * eyeZ + rz * eyeLat
       );
       this.scratchLookGoal.set(
         this.scratchCamGoal.x + gfx * lookDist,
-        this.scratchCamGoal.y - 1.55 - p.pitchAngle * 14,
+        this.scratchCamGoal.y - (isHelmet ? 1.50 : 1.45) - p.pitchAngle * 14,
         this.scratchCamGoal.z + gfz * lookDist
       );
       // Rigid-fast cockpit attachment with subtle G-force suspension absorption (no lag behind Halo/wheel!)
@@ -1967,11 +1973,11 @@ export class ApexRaceEngine {
       this.showroomTargetLookZ = 1.25;
       this.showroomTargetLookY = 0.36;
     } else if (focus === 'cockpit') {
-      this.showroomTargetYaw = 2.48;
-      this.showroomTargetPitch = 0.54;
-      this.showroomTargetDist = 3.5;
-      this.showroomTargetLookZ = 0.15;
-      this.showroomTargetLookY = 0.68;
+      this.showroomTargetYaw = 2.52;
+      this.showroomTargetPitch = 0.44;
+      this.showroomTargetDist = 2.05;
+      this.showroomTargetLookZ = 0.25;
+      this.showroomTargetLookY = 0.62;
     } else if (focus === 'grid') {
       this.showroomTargetYaw = 2.86;
       this.showroomTargetPitch = 0.34;
@@ -3363,24 +3369,41 @@ export class ApexRaceEngine {
       this.updateCamera(dt);
       this.particles.update(dt, this.camera.position);
 
-      // Update live 3D steering wheel OLED display at ~20Hz inside Cockpit/Helmet POV
-      if (this.session.phase === 'countdown' || this.session.phase === 'racing') {
+      // Update live 512x256 PCU-8D steering wheel OLED, FIA side LEDs & magnetic shift paddles at ~30Hz
+      if (
+        this.session.phase === 'countdown' ||
+        this.session.phase === 'racing' ||
+        this.session.phase === 'title'
+      ) {
+        const oledInterval = this.session.phase === 'title' ? 0.2 : 0.033;
         this.oledUpdateAccum += dt;
-        if (this.oledUpdateAccum >= 0.05) {
+        if (this.oledUpdateAccum >= oledInterval) {
+          const stepDt = this.oledUpdateAccum;
           this.oledUpdateAccum = 0;
           const p = this.playerPhysics;
-          this.playerRig.updateSteeringWheelOled({
-            speedKmh: Math.abs(p.speedMs) * 3.6,
-            gear: p.gear,
-            rpmNorm: p.rpmNorm,
-            ersBattery: p.ersBattery / 100,
-            ersActive: p.ersActive,
-            drsActive: p.drsActive,
-            inDrsZone: p.inDrsZone,
-            tireCompound: p.tireCompound,
-            tireHealth: p.tireHealth / 100,
-            lapTimeSec: this.session.currentLapTimeSec,
-          });
+          this.playerRig.updateSteeringWheelOled(
+            {
+              speedKmh: Math.abs(p.speedMs) * 3.6,
+              gear: p.gear,
+              rpmNorm: p.rpmNorm,
+              ersBattery: p.ersBattery / 100,
+              ersActive: p.ersActive,
+              drsActive: p.drsActive,
+              inDrsZone: p.inDrsZone,
+              tireCompound: p.tireCompound,
+              tireHealth: p.tireHealth / 100,
+              tireTempC: Math.round(65 + p.tireTemp * 55),
+              lapTimeSec: this.session.currentLapTimeSec,
+              bestLapSec: this.session.bestLapTimeSec,
+              currentLap: this.session.currentLap,
+              totalLaps: this.session.totalLaps,
+              brakeGlow: p.brakeGlow,
+              surface: p.surface,
+              damage: p.damage,
+            },
+            stepDt,
+            this.elapsed
+          );
         }
       }
 

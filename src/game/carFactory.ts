@@ -5,6 +5,10 @@ import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { CarLivery } from './liveries';
 import type { TireCompound } from './physics';
 import {
+  buildRealisticCockpitInterior,
+  type CockpitOledTelemetry,
+} from './cockpitInterior';
+import {
   createExhaustFlameMaterial,
   enhanceAutomotivePaintMaterial,
   enhanceCarbonWeaveMaterial,
@@ -99,18 +103,7 @@ export interface WheelRig {
   phase: number;
 }
 
-export interface SteeringWheelTelemetry {
-  speedKmh: number;
-  gear: number;
-  rpmNorm: number;
-  ersBattery: number;
-  ersActive: boolean;
-  drsActive: boolean;
-  inDrsZone: boolean;
-  tireCompound: TireCompound;
-  tireHealth: number;
-  lapTimeSec: number;
-}
+export type SteeringWheelTelemetry = CockpitOledTelemetry;
 
 export interface CarRig {
   root: THREE.Group;
@@ -144,7 +137,7 @@ export interface CarRig {
   setLodLevel: (level: 0 | 1 | 2) => void;
   setCockpitView: (inCockpit: boolean, transparentHalo?: boolean) => void;
   setMirrorTexture: (tex: THREE.Texture | null) => void;
-  updateSteeringWheelOled: (telemetry: SteeringWheelTelemetry) => void;
+  updateSteeringWheelOled: (telemetry: SteeringWheelTelemetry, dt?: number, elapsed?: number) => void;
   dispose: () => void;
 }
 
@@ -623,10 +616,10 @@ function getSharedCarResources(
   const steerLcdGeo = new THREE.PlaneGeometry(0.115, 0.058);
   const steerLedGeo = new THREE.BoxGeometry(0.018, 0.012, 0.012);
 
-  // Aerodynamic twin wing mirrors + glass lenses
-  const mirrorStalkGeo = new THREE.BoxGeometry(0.22, 0.022, 0.065);
-  const mirrorHousingGeo = new THREE.BoxGeometry(0.16, 0.072, 0.125);
-  const mirrorLensGeo = new THREE.PlaneGeometry(0.135, 0.052);
+  // Aerodynamic twin wing mirrors + wide cockpit-visible glass lenses
+  const mirrorStalkGeo = new THREE.BoxGeometry(0.24, 0.024, 0.068);
+  const mirrorHousingGeo = new THREE.BoxGeometry(0.185, 0.082, 0.13);
+  const mirrorLensGeo = new THREE.PlaneGeometry(0.16, 0.064);
 
   // Underfloor rear Venturi diffuser strake fins
   const diffuserStrakeGeo = new THREE.BoxGeometry(0.024, 0.20, 0.56);
@@ -1249,19 +1242,19 @@ function attachSeriesAeroKit(
     return m;
   };
 
-  // Universal twin aerodynamic sidepod wing mirrors (placed in heroDetailGroup for LOD)
+  // Universal twin aerodynamic sidepod wing mirrors angled toward driver's cockpit eye (visible across 55-105 deg FOV!)
   const resolvedMirrorMat = mirrorMatOverride ?? shared.mirrorGlassMat;
   for (const side of [-1, 1]) {
-    addPart(shared.mirrorStalkGeo, shared.carbonMat, side * 0.44, 0.62, 0.42, 0, 0, side * 0.18, heroDetailGroup, false);
-    addPart(shared.mirrorHousingGeo, bodyMat, side * 0.56, 0.66, 0.41, 0, side * 0.14, 0, heroDetailGroup, false);
+    addPart(shared.mirrorStalkGeo, shared.carbonMat, side * 0.43, 0.605, 0.63, 0, 0, side * 0.22, heroDetailGroup, false);
+    addPart(shared.mirrorHousingGeo, bodyMat, side * 0.545, 0.652, 0.635, 0, side * 0.26, 0, heroDetailGroup, false);
     addPart(
       shared.mirrorLensGeo,
       resolvedMirrorMat,
-      side * 0.56,
-      0.66,
-      0.345,
+      side * 0.532,
+      0.652,
+      0.568,
       0,
-      Math.PI + side * 0.14,
+      Math.PI + side * 0.26,
       0,
       heroDetailGroup,
       false
@@ -2026,11 +2019,33 @@ export function buildRealCarRig(
     ownedDisposables.push(vortexMat);
   }
 
-  // Animated 3D Butterfly Steering Wheel with live OLED telemetry, 15 shift LEDs & gloved hands
+  // Hyper-Realistic F1 Cockpit Interior (Player Car) or Lightweight Steering Wheel (AI Rivals)
   let rpmLedMats: THREE.MeshStandardMaterial[] = [];
-  let updateSteeringWheelOledFn: (telemetry: SteeringWheelTelemetry) => void = () => {};
-  if (!steeringWheel && (enableLiveCockpit || !useFastMobileMaterial)) {
-    const sw = buildButterflySteeringWheel(shared, livery, ownedDisposables, enableLiveCockpit);
+  let updateSteeringWheelOledFn: (
+    telemetry: SteeringWheelTelemetry,
+    dt?: number,
+    elapsed?: number
+  ) => void = () => {};
+
+  if (enableLiveCockpit) {
+    // Hide legacy static dash glass/markings & flat mirror glass inside f1_car.glb so our live cockpit has zero z-fighting
+    for (const legacyName of ['Cockpit_glass', 'Cockpit_marking', 'Sidepods_glass']) {
+      const legacyNode = model.getObjectByName(legacyName);
+      if (legacyNode) legacyNode.visible = false;
+    }
+    const realisticCockpit = buildRealisticCockpitInterior(
+      livery,
+      spec,
+      shared.carbonMat,
+      isSoftwareGl
+    );
+    bodyGroup.add(realisticCockpit.cockpitGroup);
+    steeringWheel = realisticCockpit.steeringWheel;
+    rpmLedMats = realisticCockpit.rpmLedMats;
+    updateSteeringWheelOledFn = realisticCockpit.updateTelemetry;
+    ownedDisposables.push(realisticCockpit);
+  } else if (!steeringWheel && !useFastMobileMaterial) {
+    const sw = buildButterflySteeringWheel(shared, livery, ownedDisposables, false);
     sw.group.position.set(0, 0.55 * spec.bodyScale[1], 0.34 * spec.bodyScale[2]);
     sw.group.rotation.x = -0.32;
     bodyGroup.add(sw.group);
@@ -2399,11 +2414,37 @@ export function buildFallbackCarRig(
     playerMirrorMat
   );
 
-  // Butterfly steering wheel with live OLED + 15 shift LEDs + gloved hands in fallback rig
-  const fbWheel = buildButterflySteeringWheel(shared, livery, ownedDisposables, enableLiveCockpit);
-  fbWheel.group.position.set(0, 0.55, 0.34);
-  fbWheel.group.rotation.x = -0.32;
-  bodyGroup.add(fbWheel.group);
+  // Hyper-realistic survival cell + butterfly steering wheel + sculpted gloved hands for player;
+  // lightweight butterfly wheel for non-player AI fallback cars
+  let steeringWheel: THREE.Group;
+  let rpmLedMats: THREE.MeshStandardMaterial[];
+  let updateSteeringWheelOledFn: (
+    telemetry: SteeringWheelTelemetry,
+    dt?: number,
+    elapsed?: number
+  ) => void;
+
+  if (enableLiveCockpit) {
+    const realisticCockpit = buildRealisticCockpitInterior(
+      livery,
+      { ...spec, bodyScale: [1, 1, 1] },
+      shared.carbonMat,
+      isSoftwareGl
+    );
+    bodyGroup.add(realisticCockpit.cockpitGroup);
+    steeringWheel = realisticCockpit.steeringWheel;
+    rpmLedMats = realisticCockpit.rpmLedMats;
+    updateSteeringWheelOledFn = realisticCockpit.updateTelemetry;
+    ownedDisposables.push(realisticCockpit);
+  } else {
+    const fbWheel = buildButterflySteeringWheel(shared, livery, ownedDisposables, false);
+    fbWheel.group.position.set(0, 0.55, 0.34);
+    fbWheel.group.rotation.x = -0.32;
+    bodyGroup.add(fbWheel.group);
+    steeringWheel = fbWheel.group;
+    rpmLedMats = fbWheel.rpmLedMats;
+    updateSteeringWheelOledFn = fbWheel.updateOled;
+  }
 
   // Driver helmet in fallback rig
   const helmetGroup = new THREE.Group();
@@ -2434,8 +2475,8 @@ export function buildFallbackCarRig(
     rearFlap: spec.hasDrs ? rearWing : null,
     frontWing: frontWingGroup,
     driverHead: helmetGroup,
-    steeringWheel: fbWheel.group,
-    rpmLedMats: fbWheel.rpmLedMats,
+    steeringWheel,
+    rpmLedMats,
     rainLightMat: null,
     brakeGlowMat: null,
     exhaustGlowMat: null,
@@ -2475,7 +2516,7 @@ export function buildFallbackCarRig(
       if (inCockpit) {
         heroDetailGroup.visible = true;
         kitGroup.visible = true;
-        fbWheel.group.visible = true;
+        steeringWheel.visible = true;
       }
     },
     setMirrorTexture: (tex: THREE.Texture | null) => {
@@ -2500,7 +2541,7 @@ export function buildFallbackCarRig(
       }
       playerMirrorMat.needsUpdate = true;
     },
-    updateSteeringWheelOled: fbWheel.updateOled,
+    updateSteeringWheelOled: updateSteeringWheelOledFn,
     dispose: () => {
       ownedDisposables.forEach((m) => m.dispose());
     },
