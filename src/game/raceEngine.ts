@@ -1,5 +1,9 @@
 import * as THREE from 'three';
-import { F1AudioEngine } from './audio';
+import {
+  F1AudioEngine,
+  type EngineAudioTelemetry,
+  type SpatialRivalVoiceInput,
+} from './audio';
 import {
   CAR_SERIES_SPECS,
   applyLiveryToCarRig,
@@ -399,6 +403,23 @@ export class ApexRaceEngine {
   private scratchRemoteStandings: RemoteStandingInput[] = [];
   private scratchSunWorld = new THREE.Vector3();
   private scratchCamFwd = new THREE.Vector3();
+  private scratchWheelSurfaces: [string, string, string, string] = [
+    'asphalt',
+    'asphalt',
+    'asphalt',
+    'asphalt',
+  ];
+  private scratchWheelComp: [number, number, number, number] = [0.35, 0.35, 0.35, 0.35];
+  private scratchAudioTelemetry: EngineAudioTelemetry = {
+    brake: 0,
+    brakeGlow: 0,
+    brakeLockup: 0,
+    revLimiterActive: false,
+    engineLoad: 0,
+    downshiftBlip: false,
+    wheelSurfaces: ['asphalt', 'asphalt', 'asphalt', 'asphalt'],
+  };
+  private scratchRivalAudio: SpatialRivalVoiceInput[] = [];
   private dynamicResScale = 1.0;
   private frameTimeEmaMs = 16.6;
   private lastAdaptiveCheck = 0;
@@ -499,6 +520,9 @@ export class ApexRaceEngine {
     this.scene.add(this.skyDome.mesh);
     this.speedOverlay = createSpeedShaderOverlay(this.camera);
 
+    this.audio.setLowPowerMode(this.isMobileGpu);
+    this.audio.setCameraMode(this.cameraMode);
+
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createProceduralTextures(maxAniso, this.isMobileGpu);
     this.scenery = buildTrackScenery(
@@ -510,6 +534,8 @@ export class ApexRaceEngine {
       {
         sceneryShadows: gfxCfg.sceneryShadows,
         volumetricFloodCones: gfxCfg.volumetricFloodCones,
+        quality: this.graphicsQuality,
+        isMobile: this.isMobileGpu,
       }
     );
     this.particles = createRaceParticleSystem(
@@ -797,14 +823,20 @@ export class ApexRaceEngine {
       this.playerPhysics.y + this.playerPhysics.groundClearance,
       this.playerPhysics.z
     );
-    this.playerRig.root.rotation.set(0, this.playerPhysics.heading, 0);
+    this.playerRig.root.rotation.order = 'YXZ';
+    this.playerRig.root.rotation.set(
+      0,
+      this.playerPhysics.heading,
+      -this.playerPhysics.bankAngleRad
+    );
 
     for (let i = 0; i < this.rivals.length; i++) {
       const r = this.rivals[i];
       const rig = this.rivalRigs[i];
       if (!rig) continue;
       rig.root.position.set(r.x, r.y + r.phys.groundClearance, r.z);
-      rig.root.rotation.set(0, r.heading, 0);
+      rig.root.rotation.order = 'YXZ';
+      rig.root.rotation.set(0, r.heading, -r.phys.bankAngleRad);
     }
 
     for (const remote of this.remoteHumans.values()) {
@@ -853,6 +885,7 @@ export class ApexRaceEngine {
       );
     }
     this.camera.position.copy(this.smoothCamPos);
+    this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.smoothLookTarget);
     this.camInitialized = true;
   }
@@ -884,6 +917,7 @@ export class ApexRaceEngine {
       this.camInitialized = true;
 
       this.camera.position.copy(this.smoothCamPos);
+      this.camera.up.set(0, 1, 0);
       this.camera.lookAt(this.smoothLookTarget);
       if (Math.abs(this.camera.fov - 54) > 0.1) {
         this.camera.fov = 54;
@@ -950,6 +984,15 @@ export class ApexRaceEngine {
       this.camera.position.y += Math.cos(this.elapsed * 63) * totalShake * 0.7;
     }
 
+    // Tilt camera horizon gently on banked corners (e.g., Zandvoort Hugenholtz/Luyendyk, Madring Monumental)
+    const camBank = p.bankAngleRad * (this.cameraMode === 'tcam' ? 0.8 : 0.48);
+    if (Math.abs(camBank) > 0.002) {
+      const sinB = Math.sin(camBank);
+      const cosB = Math.cos(camBank);
+      this.scratchUp.set(-rx * sinB, cosB, -rz * sinB);
+    } else {
+      this.scratchUp.set(0, 1, 0);
+    }
     this.camera.up.copy(this.scratchUp);
     this.camera.lookAt(this.smoothLookTarget);
 
@@ -1553,6 +1596,7 @@ export class ApexRaceEngine {
 
   public toggleCameraMode(): void {
     this.cameraMode = this.cameraMode === 'chase' ? 'tcam' : 'chase';
+    this.audio.setCameraMode(this.cameraMode);
     if (this.session.phase !== 'title') {
       this.snapCameraImmediate();
     }
@@ -1629,8 +1673,11 @@ export class ApexRaceEngine {
       {
         sceneryShadows: cfg.sceneryShadows,
         volumetricFloodCones: cfg.volumetricFloodCones,
+        quality: this.graphicsQuality,
+        isMobile: this.isMobileGpu,
       }
     );
+    this.scenery.setTrackWetness(this.graphicsTuning.trackWetness ?? 0);
     this.particles.dispose();
     this.particles = createRaceParticleSystem(
       this.scene,
@@ -1670,6 +1717,7 @@ export class ApexRaceEngine {
       exposure: undefined,
       bloomIntensity: undefined,
     });
+    this.scenery.setTrackWetness(0);
     this.updateCarClearcoatAndEnv(DEFAULT_GRAPHICS_TUNING.envMapIntensity, DEFAULT_GRAPHICS_TUNING.clearcoatRoughness);
     this.applyLighting(this.lighting);
     this.postFx.render();
@@ -1699,6 +1747,7 @@ export class ApexRaceEngine {
     this.renderer.toneMappingExposure = t.exposure;
     this.scene.environmentIntensity = t.envMapIntensity * 0.85;
     this.updateCarClearcoatAndEnv(t.envMapIntensity, t.clearcoatRoughness);
+    this.scenery.setTrackWetness(t.trackWetness ?? 0);
     if (this.scene.fog instanceof THREE.Fog) {
       const fogScale = Math.max(0.15, t.fogDensity);
       this.scene.fog.near = 70 / fogScale;
@@ -1766,8 +1815,11 @@ export class ApexRaceEngine {
         {
           sceneryShadows: gfxCfg.sceneryShadows,
           volumetricFloodCones: gfxCfg.volumetricFloodCones,
+          quality: this.graphicsQuality,
+          isMobile: this.isMobileGpu,
         }
       );
+      this.scenery.setTrackWetness(this.graphicsTuning.trackWetness ?? 0);
 
       this.applyLighting(nextCatalog.defaultLighting);
       this.resetGridState(this.session.phase === 'title' ? 'title' : 'countdown');
@@ -2476,34 +2528,89 @@ export class ApexRaceEngine {
 
         const engineActive =
           (phase === 'countdown' || phase === 'racing') && !this.playerPhysics.retired;
+        const pAudio = this.playerPhysics;
+        for (let w = 0; w < 4; w++) {
+          this.scratchWheelSurfaces[w] = pAudio.wheels[w].surface;
+        }
+        this.scratchAudioTelemetry.brake = inputs.brake;
+        this.scratchAudioTelemetry.brakeGlow = pAudio.brakeGlow;
+        this.scratchAudioTelemetry.brakeLockup = pAudio.brakeLockup;
+        this.scratchAudioTelemetry.revLimiterActive = pAudio.revLimiterActive;
+        this.scratchAudioTelemetry.engineLoad = pAudio.engineLoad;
+        this.scratchAudioTelemetry.downshiftBlip = pAudio.downshiftBlipTimer > 0;
+        this.scratchAudioTelemetry.wheelSurfaces = this.scratchWheelSurfaces;
+
+        // Environment acoustics: Monaco Fairmont Tunnel echo -> street canyon walls -> pit wall -> open plains
+        const inMonacoTunnel =
+          this.activeCatalog.slug === 'monaco' && pAudio.u > 0.56 && pAudio.u < 0.68;
+        const nearPitComplex = pAudio.u > 0.96 || pAudio.u < 0.04;
+        const wallProximity =
+          this.activeCatalog.hasStreetWalls
+            ? 0.36
+            : nearPitComplex
+            ? 0.22
+            : 0.06;
+        this.audio.setEnvironmentReverb(inMonacoTunnel ? 0.88 : wallProximity);
+
         this.audio.updateEngine(
-          this.playerPhysics.rpmNorm,
+          pAudio.rpmNorm,
           inputs.throttle,
-          this.playerPhysics.gear,
-          this.playerPhysics.speedMs,
-          this.playerPhysics.slipRatio,
-          this.playerPhysics.surface,
-          this.playerPhysics.ersActive,
-          engineActive
+          pAudio.gear,
+          pAudio.speedMs,
+          pAudio.slipRatio,
+          pAudio.surface,
+          pAudio.ersActive,
+          engineActive,
+          this.scratchAudioTelemetry
         );
         this.audio.updateScrape(
-          engineActive ? this.playerPhysics.wallScrape : 0,
-          this.playerPhysics.speedMs
+          engineActive ? pAudio.wallScrape : 0,
+          pAudio.speedMs
         );
 
-        // Stereo rival F1 pass-by / overtake flyby sound when closely passing or being passed at high speed delta
-        if (phase === 'racing' && !this.playerPhysics.retired) {
-          const p = this.playerPhysics;
+        // Pooled continuous 3D Doppler rival engine audio + close pass-by Ferrari flyby burst
+        if (this.scratchRivalAudio.length !== this.rivals.length) {
+          this.scratchRivalAudio = this.rivals.map((rv) => ({
+            x: rv.x,
+            z: rv.z,
+            vx: rv.phys.vx,
+            vz: rv.phys.vz,
+            speedMs: rv.speedMs,
+            active: !rv.phys.retired,
+          }));
+        } else {
           for (let i = 0; i < this.rivals.length; i++) {
             const rv = this.rivals[i];
-            const dx = rv.x - p.x;
-            const dz = rv.z - p.z;
+            const dst = this.scratchRivalAudio[i];
+            dst.x = rv.x;
+            dst.z = rv.z;
+            dst.vx = rv.phys.vx;
+            dst.vz = rv.phys.vz;
+            dst.speedMs = rv.speedMs;
+            dst.active = !rv.phys.retired;
+          }
+        }
+        this.audio.updateRivalsAudio(
+          pAudio.x,
+          pAudio.z,
+          pAudio.vx,
+          pAudio.vz,
+          pAudio.heading,
+          this.scratchRivalAudio,
+          phase === 'racing' && !pAudio.retired
+        );
+
+        if (phase === 'racing' && !pAudio.retired) {
+          for (let i = 0; i < this.rivals.length; i++) {
+            const rv = this.rivals[i];
+            const dx = rv.x - pAudio.x;
+            const dz = rv.z - pAudio.z;
             const distSq = dx * dx + dz * dz;
             if (distSq < 85) {
-              const relSpd = Math.abs(p.speedMs - rv.speedMs);
+              const relSpd = Math.abs(pAudio.speedMs - rv.speedMs);
               if (relSpd > 14) {
-                const rx = -Math.cos(p.heading);
-                const rz = Math.sin(p.heading);
+                const rx = -Math.cos(pAudio.heading);
+                const rz = Math.sin(pAudio.heading);
                 const latSide = (dx * rx + dz * rz) / Math.max(1, Math.sqrt(distSq));
                 this.audio.playRivalFlyby(relSpd, Math.max(-1, Math.min(1, latSide)));
                 break;
@@ -2515,12 +2622,16 @@ export class ApexRaceEngine {
         this.audio.silenceEngine();
       }
 
-      // Sync visual 3D cars & animations
+      // Sync visual 3D cars, per-wheel suspension travel, steering wheel RPM LEDs & distance LODs
       this.syncCarMeshes();
       const rough =
         this.playerPhysics.surface === 'kerb' ||
         this.playerPhysics.surface === 'gravel' ||
         this.playerPhysics.surface === 'grass';
+      for (let w = 0; w < 4; w++) {
+        this.scratchWheelComp[w] = this.playerPhysics.wheels[w].compression;
+      }
+      this.playerRig.setLodLevel(0);
       updateCarRigAnimation(
         this.playerRig,
         this.playerPhysics.speedMs,
@@ -2540,14 +2651,18 @@ export class ApexRaceEngine {
         this.playerPhysics.frontWingDetached,
         this.playerPhysics.pitchAngle,
         this.playerPhysics.rollAngle,
-        this.playerPhysics.groundClearance
+        this.playerPhysics.groundClearance,
+        this.playerPhysics.rpmNorm,
+        this.scratchWheelComp
       );
 
-      // Distance-culled rival rig animation & shadow-pass culling for fast 23-car performance without visual loss
+      // Distance-culled rival rig LOD, animation & shadow-pass culling for fast 23-car performance
       const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
       const rivalCastShadow = gfxCfg.rivalShadows && gfxCfg.shadowsEnabled && !this.isSoftwareGl;
       const shadowCullRadius = gfxCfg.shadowFrustumHalf + 28;
       const shadowCullDistSq = shadowCullRadius * shadowCullRadius;
+      const lod0DistSq = this.isMobileGpu ? 34 * 34 : 52 * 52;
+      const lod1DistSq = this.isMobileGpu ? 88 * 88 : 132 * 132;
       const px = this.playerPhysics.x;
       const pz = this.playerPhysics.z;
       const maxAnimDistSq = 210 * 210;
@@ -2556,6 +2671,7 @@ export class ApexRaceEngine {
         const rig = this.rivalRigs[i];
         if (!rig) continue;
         const dSq = (r.x - px) * (r.x - px) + (r.z - pz) * (r.z - pz);
+        rig.setLodLevel(dSq < lod0DistSq ? 0 : dSq < lod1DistSq ? 1 : 2);
         rig.setCastShadow(rivalCastShadow && dSq < shadowCullDistSq);
         if (dSq > maxAnimDistSq) continue;
         updateCarRigAnimation(
@@ -2577,11 +2693,12 @@ export class ApexRaceEngine {
           r.phys.frontWingDetached,
           r.phys.pitchAngle,
           r.phys.rollAngle,
-          r.phys.groundClearance
+          r.phys.groundClearance,
+          r.phys.rpmNorm
         );
       }
 
-      // Pooled Zero-GC particle effects: titanium floor sparks + volumetric tire smoke + crash smoke + skid marks
+      // Pooled Zero-GC particle effects: titanium floor sparks + volumetric tire smoke + crash smoke + per-wheel skid marks
       this.carLightFlash = Math.max(0, this.carLightFlash - dt * 6.5);
       if (phase === 'racing') {
         const p = this.playerPhysics;
@@ -2601,24 +2718,26 @@ export class ApexRaceEngine {
           highDownforceCompression ||
           crashLandingBounce
         ) {
-          const sparkCount = p.wallImpact > 0.12 || crashLandingBounce ? 5 : 2;
+          const sparkIntensity = Math.min(
+            1,
+            Math.max(p.bottoming, p.wallImpact, crashLandingBounce ? 0.9 : 0.45)
+          );
           this.carLightFlash = Math.max(
             this.carLightFlash,
             p.wallImpact > 0.12 || crashLandingBounce ? 1.0 : 0.65
           );
-          for (let sp = 0; sp < sparkCount; sp++) {
-            const side = (Math.random() - 0.5) * 0.7;
-            this.particles.emitSpark(
-              p.x - fx * 1.45 + rx * side,
-              p.y + p.groundClearance + 0.12,
-              p.z - fz * 1.45 + rz * side,
-              -fx * (14 + Math.random() * 10) + (Math.random() - 0.5) * 3,
-              1.6 + Math.random() * 2.8,
-              -fz * (14 + Math.random() * 10) + (Math.random() - 0.5) * 3,
-              p.heading,
-              0.85 + Math.random() * 0.65
-            );
-          }
+          this.particles.emitFloorSparks(
+            p.x - fx * 1.45,
+            p.y + p.groundClearance + 0.11,
+            p.z - fz * 1.45,
+            fx,
+            fz,
+            rx,
+            rz,
+            p.heading,
+            p.speedMs,
+            sparkIntensity
+          );
         }
         if (onGround && (p.surface === 'gravel' || p.surface === 'grass') && absSpd > 6) {
           const dustCol = p.surface === 'gravel' ? 0xc2ab87 : 0x5c7544;
@@ -2633,30 +2752,47 @@ export class ApexRaceEngine {
             dustCol,
             1.35
           );
-        } else if (onGround && p.brakeLockup > 0.22 && absSpd > 14) {
-          // Front tire brake lockup white smoke plume
-          const frontSide = Math.random() > 0.5 ? 0.82 : -0.82;
-          this.particles.emitDust(
-            p.x + fx * 1.45 + rx * frontSide,
-            p.y + 0.22,
-            p.z + fz * 1.45 + rz * frontSide,
-            (Math.random() - 0.5) * 1.4,
-            0.85 + Math.random() * 0.75,
-            (Math.random() - 0.5) * 1.4,
-            0xf1f5f9,
-            1.18
-          );
-        } else if (onGround && (p.slipRatio > 0.22 || p.powerOversteer > 0.24) && absSpd > 10) {
-          const side = p.aLat >= 0 ? -0.75 : 0.75;
-          this.particles.emitDust(
-            p.x - fx * 1.6 + rx * side,
-            p.y + 0.22,
-            p.z - fz * 1.6 + rz * side,
-            (Math.random() - 0.5) * 1.2,
-            0.95 + Math.random() * 0.8,
-            (Math.random() - 0.5) * 1.2,
-            0xe2e8f0,
-            1.08
+        } else if (onGround && p.brakeLockup > 0.2 && absSpd > 14) {
+          // Per-wheel billowing white tyre smoke plume from actively locking front tire(s)!
+          const lockFL = p.wheels[0].locked || (!p.wheels[1].locked && p.brakeLockup > 0.24);
+          const lockFR = p.wheels[1].locked;
+          if (lockFL) {
+            this.particles.emitTireSmoke(
+              p.x + fx * 1.52 - rx * 0.84,
+              p.y + 0.2,
+              p.z + fz * 1.52 - rz * 0.84,
+              p.vx * 0.15,
+              0.75 + Math.random() * 0.55,
+              p.vz * 0.15,
+              Math.min(1, p.brakeLockup * 1.15),
+              0xf1f5f9
+            );
+          }
+          if (lockFR) {
+            this.particles.emitTireSmoke(
+              p.x + fx * 1.52 + rx * 0.84,
+              p.y + 0.2,
+              p.z + fz * 1.52 + rz * 0.84,
+              p.vx * 0.15,
+              0.75 + Math.random() * 0.55,
+              p.vz * 0.15,
+              Math.min(1, p.brakeLockup * 1.15),
+              0xf1f5f9
+            );
+          }
+        } else if (onGround && (p.slipRatio > 0.22 || p.powerOversteer > 0.22) && absSpd > 10) {
+          // Billowing rear tyre smoke under heavy corner-exit wheelspin or drift
+          const smokeIntensity = Math.min(1, Math.max(p.slipRatio, p.powerOversteer));
+          const side = p.aLat >= 0 ? -0.8 : 0.8;
+          this.particles.emitTireSmoke(
+            p.x - fx * 1.62 + rx * side,
+            p.y + 0.2,
+            p.z - fz * 1.62 + rz * side,
+            p.vx * 0.18,
+            0.85 + Math.random() * 0.65,
+            p.vz * 0.18,
+            smokeIntensity,
+            0xe2e8f0
           );
         }
 
@@ -2695,7 +2831,7 @@ export class ApexRaceEngine {
           }
         }
 
-        // Persistent 3D rubber tire skid marks on asphalt during lockups, drifts, or power oversteer
+        // Persistent 3D rubber tire skid marks per locking/spinning wheel on asphalt
         if (gfxCfg.skidMarks && onGround && p.surface === 'asphalt' && absSpd > 9) {
           const lockingFront = p.brakeLockup > 0.22;
           const slidingRear = p.slipRatio > 0.24 || p.powerOversteer > 0.22;
@@ -2705,29 +2841,53 @@ export class ApexRaceEngine {
               const segLen = Math.min(2.8, this.skidMarkAccum + 0.28);
               this.skidMarkAccum = 0;
               const velYaw = Math.hypot(p.vx, p.vz) > 1 ? Math.atan2(p.vx, p.vz) : p.heading;
-              const axleOff = lockingFront ? 1.58 : -1.58;
-              const halfTrack = 0.78;
-              const intensity = lockingFront
-                ? Math.min(1, p.brakeLockup * 1.25)
-                : Math.min(1, Math.max(p.slipRatio, p.powerOversteer) * 1.15);
-              this.particles.emitSkidMark(
-                p.x + fx * axleOff - rx * halfTrack,
-                p.y,
-                p.z + fz * axleOff - rz * halfTrack,
-                velYaw,
-                segLen,
-                0.31,
-                intensity
-              );
-              this.particles.emitSkidMark(
-                p.x + fx * axleOff + rx * halfTrack,
-                p.y,
-                p.z + fz * axleOff + rz * halfTrack,
-                velYaw,
-                segLen,
-                0.31,
-                intensity
-              );
+              const halfTrack = 0.8;
+              if (lockingFront) {
+                const intensity = Math.min(1, p.brakeLockup * 1.25);
+                if (p.wheels[0].locked || !p.wheels[1].locked) {
+                  this.particles.emitSkidMark(
+                    p.x + fx * 1.58 - rx * halfTrack,
+                    p.y,
+                    p.z + fz * 1.58 - rz * halfTrack,
+                    velYaw,
+                    segLen,
+                    0.31,
+                    intensity
+                  );
+                }
+                if (p.wheels[1].locked || !p.wheels[0].locked) {
+                  this.particles.emitSkidMark(
+                    p.x + fx * 1.58 + rx * halfTrack,
+                    p.y,
+                    p.z + fz * 1.58 + rz * halfTrack,
+                    velYaw,
+                    segLen,
+                    0.31,
+                    intensity
+                  );
+                }
+              }
+              if (slidingRear) {
+                const intensity = Math.min(1, Math.max(p.slipRatio, p.powerOversteer) * 1.15);
+                this.particles.emitSkidMark(
+                  p.x - fx * 1.58 - rx * halfTrack,
+                  p.y,
+                  p.z - fz * 1.58 - rz * halfTrack,
+                  velYaw,
+                  segLen,
+                  0.34,
+                  intensity
+                );
+                this.particles.emitSkidMark(
+                  p.x - fx * 1.58 + rx * halfTrack,
+                  p.y,
+                  p.z - fz * 1.58 + rz * halfTrack,
+                  velYaw,
+                  segLen,
+                  0.34,
+                  intensity
+                );
+              }
             }
           } else {
             this.skidMarkAccum = 0;
