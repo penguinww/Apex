@@ -47,7 +47,95 @@ export const DOWNLOADED_AUDIO_MANIFEST: Record<AudioSampleKey, string> = {
   f1Flyby: '/audio/f1_ferrari_f60_flyby.wav',
 };
 
-export type AudioCameraMode = 'chase' | 'tcam';
+export type AudioCameraMode = 'cockpit' | 'helmet' | 'tcam' | 'nose' | 'chase';
+
+export interface AudioCameraProfile {
+  engineMult: number;
+  turboMult: number;
+  mgukMult: number;
+  windMult: number;
+  reverbMult: number;
+  overrunMult: number;
+  flutterMult: number;
+  filterBaseHz: number;
+  formantBaseHz: number;
+  formantSpanHz: number;
+  formantQ: number;
+  lowpassBaseHz: number;
+}
+
+export const AUDIO_CAMERA_PROFILES: Record<AudioCameraMode, AudioCameraProfile> = {
+  cockpit: {
+    engineMult: 0.96,
+    turboMult: 1.32,
+    mgukMult: 1.38,
+    windMult: 0.94,
+    reverbMult: 0.68,
+    overrunMult: 0.84,
+    flutterMult: 1.28,
+    filterBaseHz: 1240,
+    formantBaseHz: 440,
+    formantSpanHz: 660,
+    formantQ: 2.0,
+    lowpassBaseHz: 820,
+  },
+  helmet: {
+    engineMult: 0.92,
+    turboMult: 1.24,
+    mgukMult: 1.46,
+    windMult: 1.08,
+    reverbMult: 0.56,
+    overrunMult: 0.72,
+    flutterMult: 1.18,
+    filterBaseHz: 980,
+    formantBaseHz: 360,
+    formantSpanHz: 520,
+    formantQ: 2.2,
+    lowpassBaseHz: 660,
+  },
+  tcam: {
+    engineMult: 0.86,
+    turboMult: 1.4,
+    mgukMult: 1.42,
+    windMult: 0.84,
+    reverbMult: 0.74,
+    overrunMult: 0.76,
+    flutterMult: 1.35,
+    filterBaseHz: 1480,
+    formantBaseHz: 520,
+    formantSpanHz: 760,
+    formantQ: 2.4,
+    lowpassBaseHz: 900,
+  },
+  nose: {
+    engineMult: 0.78,
+    turboMult: 1.04,
+    mgukMult: 0.92,
+    windMult: 1.65,
+    reverbMult: 0.92,
+    overrunMult: 0.68,
+    flutterMult: 0.96,
+    filterBaseHz: 1380,
+    formantBaseHz: 460,
+    formantSpanHz: 680,
+    formantQ: 1.7,
+    lowpassBaseHz: 860,
+  },
+  chase: {
+    engineMult: 1.1,
+    turboMult: 0.88,
+    mgukMult: 0.85,
+    windMult: 1.2,
+    reverbMult: 1.25,
+    overrunMult: 1.25,
+    flutterMult: 0.85,
+    filterBaseHz: 1120,
+    formantBaseHz: 340,
+    formantSpanHz: 580,
+    formantQ: 1.5,
+    lowpassBaseHz: 720,
+  },
+};
 
 export interface EngineAudioTelemetry {
   brake?: number;
@@ -193,7 +281,7 @@ export class F1AudioEngine {
   private muted = false;
   private unlocked = false;
   private lowPowerMode = false;
-  private cameraMode: AudioCameraMode = 'chase';
+  private cameraMode: AudioCameraMode = 'cockpit';
   private lastGear = 1;
   private lastSpeedMs = 0;
   private lastThrottle = 0;
@@ -286,7 +374,7 @@ export class F1AudioEngine {
       this.reverbSendGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
       return;
     }
-    const camMult = this.cameraMode === 'chase' ? 1.25 : 0.72;
+    const camMult = AUDIO_CAMERA_PROFILES[this.cameraMode].reverbMult;
     const wet = Math.min(0.42, this.environmentReverbTarget * 0.36 * camMult);
     this.reverbSendGain.gain.setTargetAtTime(wet, this.ctx.currentTime, 0.08);
   }
@@ -753,7 +841,7 @@ export class F1AudioEngine {
       filter.Q.value = 2.6;
 
       const gain = this.ctx.createGain();
-      const camMult = this.cameraMode === 'chase' ? 1.25 : 0.72;
+      const camMult = AUDIO_CAMERA_PROFILES[this.cameraMode].overrunMult;
       const peak = Math.min(0.24, (0.07 + intensity * 0.13) * camMult);
       gain.gain.setValueAtTime(0.001, t);
       gain.gain.linearRampToValueAtTime(peak, t + 0.004);
@@ -789,7 +877,7 @@ export class F1AudioEngine {
       filter.Q.value = 4.2;
 
       const gain = this.ctx.createGain();
-      const camMult = this.cameraMode === 'tcam' ? 1.35 : 0.85;
+      const camMult = AUDIO_CAMERA_PROFILES[this.cameraMode].flutterMult;
       const peak = Math.min(0.18, (0.05 + boostNorm * 0.1) * camMult);
       // 3 rapid compressor-surge flutter pulses
       gain.gain.setValueAtTime(0.001, t);
@@ -967,7 +1055,7 @@ export class F1AudioEngine {
 
     const clampedRpm = Math.max(0, Math.min(1, rpmNorm));
     const absSpeed = Math.abs(speedMs);
-    const isTcam = this.cameraMode === 'tcam';
+    const camProfile = AUDIO_CAMERA_PROFILES[this.cameraMode];
     const brake = telemetry?.brake ?? 0;
     const brakeGlow = telemetry?.brakeGlow ?? 0;
     const brakeLockup = telemetry?.brakeLockup ?? 0;
@@ -1015,11 +1103,11 @@ export class F1AudioEngine {
         : 1.06
       : 1.0;
 
-    // Camera acoustic profile multipliers
-    const camEngineMult = isTcam ? 0.86 : 1.08;
-    const camTurboMult = isTcam ? 1.38 : 0.88;
-    const camMgukMult = isTcam ? 1.42 : 0.85;
-    const camWindMult = isTcam ? 0.82 : 1.22;
+    // 5-camera acoustic profile multipliers (cockpit / helmet / tcam / nose / chase)
+    const camEngineMult = camProfile.engineMult;
+    const camTurboMult = camProfile.turboMult;
+    const camMgukMult = camProfile.mgukMult;
+    const camWindMult = camProfile.windMult;
 
     // =========================================================================
     // 1. REAL DOWNLOADED MULTI-RPM ENGINE SAMPLE CROSSFADE BANK
@@ -1061,7 +1149,7 @@ export class F1AudioEngine {
 
       // On-load opens the exhaust bright harmonic filter; off-load darkens into overrun burble
       const cutoff =
-        (isTcam ? 1450 : 1120) +
+        camProfile.filterBaseHz +
         engineLoad * 2750 +
         clampedRpm * 2400 +
         (ersActive ? 600 : 0);
@@ -1083,15 +1171,15 @@ export class F1AudioEngine {
     this.osc6x.frequency.setTargetAtTime(crankHz * 6.02, t, 0.02);
     this.osc9x?.frequency.setTargetAtTime(crankHz * 9.03, t, 0.02);
 
-    // T-Cam emphasizes airbox induction peak; Chase emphasizes deep tailpipe resonance
+    // Camera-specific induction, cockpit resonance, and exhaust formant EQ
     this.exhaustFormant.frequency.setTargetAtTime(
-      (isTcam ? 520 : 340) + clampedRpm * (isTcam ? 760 : 580),
+      camProfile.formantBaseHz + clampedRpm * camProfile.formantSpanHz,
       t,
       0.028
     );
-    this.exhaustFormant.Q.setTargetAtTime(isTcam ? 2.4 : 1.5, t, 0.05);
+    this.exhaustFormant.Q.setTargetAtTime(camProfile.formantQ, t, 0.05);
     this.exhaustLowpass.frequency.setTargetAtTime(
-      (isTcam ? 900 : 720) + engineLoad * 1250 + clampedRpm * 980,
+      camProfile.lowpassBaseHz + engineLoad * 1250 + clampedRpm * 980,
       t,
       0.026
     );

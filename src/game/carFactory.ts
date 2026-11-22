@@ -99,6 +99,19 @@ export interface WheelRig {
   phase: number;
 }
 
+export interface SteeringWheelTelemetry {
+  speedKmh: number;
+  gear: number;
+  rpmNorm: number;
+  ersBattery: number;
+  ersActive: boolean;
+  drsActive: boolean;
+  inDrsZone: boolean;
+  tireCompound: TireCompound;
+  tireHealth: number;
+  lapTimeSec: number;
+}
+
 export interface CarRig {
   root: THREE.Group;
   bodyGroup: THREE.Group;
@@ -129,6 +142,9 @@ export interface CarRig {
   isRealModel: boolean;
   setCastShadow: (enabled: boolean) => void;
   setLodLevel: (level: 0 | 1 | 2) => void;
+  setCockpitView: (inCockpit: boolean, transparentHalo?: boolean) => void;
+  setMirrorTexture: (tex: THREE.Texture | null) => void;
+  updateSteeringWheelOled: (telemetry: SteeringWheelTelemetry) => void;
   dispose: () => void;
 }
 
@@ -1199,7 +1215,8 @@ function attachSeriesAeroKit(
   wheels: WheelRig[],
   shadowCastMeshes: THREE.Mesh[],
   castShadow: boolean,
-  receiveShadow: boolean
+  receiveShadow: boolean,
+  mirrorMatOverride?: THREE.MeshStandardMaterial
 ): AeroKitRefs {
   const kitGroup = new THREE.Group();
   kitGroup.name = CAR_SERIES_SPECS[series].aeroKitName;
@@ -1233,12 +1250,13 @@ function attachSeriesAeroKit(
   };
 
   // Universal twin aerodynamic sidepod wing mirrors (placed in heroDetailGroup for LOD)
+  const resolvedMirrorMat = mirrorMatOverride ?? shared.mirrorGlassMat;
   for (const side of [-1, 1]) {
     addPart(shared.mirrorStalkGeo, shared.carbonMat, side * 0.44, 0.62, 0.42, 0, 0, side * 0.18, heroDetailGroup, false);
     addPart(shared.mirrorHousingGeo, bodyMat, side * 0.56, 0.66, 0.41, 0, side * 0.14, 0, heroDetailGroup, false);
     addPart(
       shared.mirrorLensGeo,
-      shared.mirrorGlassMat,
+      resolvedMirrorMat,
       side * 0.56,
       0.66,
       0.345,
@@ -1331,10 +1349,171 @@ function attachSeriesAeroKit(
   return { kitGroup, heroDetailGroup };
 }
 
+interface LiveSteeringOledHandle {
+  mat: THREE.MeshStandardMaterial;
+  update: (t: SteeringWheelTelemetry) => void;
+}
+
+function createSteeringWheelOled(
+  ownedDisposables: Array<{ dispose: () => void }>
+): LiveSteeringOledHandle | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex,
+    emissive: new THREE.Color(0xffffff),
+    emissiveMap: tex,
+    emissiveIntensity: 1.05,
+    roughness: 0.16,
+    metalness: 0.12,
+  });
+  ownedDisposables.push(tex, mat);
+
+  let lastSignature = '';
+
+  const render = (t: SteeringWheelTelemetry) => {
+    const spd = Math.round(Math.max(0, t.speedKmh));
+    const gearStr = t.gear <= 0 ? 'N' : String(t.gear);
+    const ersPct = Math.round(Math.max(0, Math.min(100, t.ersBattery * 100)));
+    const tirePct = Math.round(Math.max(0, Math.min(100, t.tireHealth * 100)));
+    const lapSecTenth = Math.floor(Math.max(0, t.lapTimeSec) * 10);
+    const sig = `${spd}|${gearStr}|${ersPct}|${t.ersActive ? 1 : 0}|${t.drsActive ? 2 : t.inDrsZone ? 1 : 0}|${t.tireCompound}|${tirePct}|${lapSecTenth}`;
+    if (sig === lastSignature) return;
+    lastSignature = sig;
+
+    ctx.fillStyle = '#05080f';
+    ctx.fillRect(0, 0, 256, 128);
+
+    // Subtle carbon-telemetry grid border
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(3, 3, 250, 122);
+
+    // Left panel: Speed (KM/H) + Tyre status
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 12px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('KM/H', 12, 10);
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '900 32px ui-monospace, SFMono-Regular, monospace';
+    ctx.fillText(String(spd).padStart(3, ' '), 10, 24);
+
+    const compChar = t.tireCompound === 'soft' ? 'S' : t.tireCompound === 'medium' ? 'M' : 'H';
+    const compColor = t.tireCompound === 'soft' ? '#ef4444' : t.tireCompound === 'medium' ? '#facc15' : '#f8fafc';
+    ctx.fillStyle = compColor;
+    ctx.beginPath();
+    ctx.arc(22, 82, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#05080f';
+    ctx.font = '900 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(compChar, 22, 83);
+
+    ctx.fillStyle = tirePct < 35 ? '#f87171' : '#e2e8f0';
+    ctx.font = 'bold 15px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(`${tirePct}%`, 38, 83);
+
+    // Center hero: Giant FIA Gear Readout
+    ctx.fillStyle = '#0b1220';
+    ctx.fillRect(92, 14, 72, 74);
+    ctx.strokeStyle = t.rpmNorm > 0.92 ? '#38bdf8' : '#334155';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(92, 14, 72, 74);
+
+    ctx.fillStyle = t.rpmNorm > 0.92 ? '#38bdf8' : '#ffffff';
+    ctx.font = '900 62px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(gearStr, 128, 53);
+
+    // Right panel: DRS Pill + Lap Timer
+    if (t.drsActive) {
+      ctx.fillStyle = '#22c55e';
+      ctx.fillRect(174, 14, 70, 26);
+      ctx.fillStyle = '#041309';
+      ctx.font = '900 16px sans-serif';
+      ctx.fillText('DRS', 209, 28);
+    } else if (t.inDrsZone) {
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(175, 15, 68, 24);
+      ctx.fillStyle = '#facc15';
+      ctx.font = '900 15px sans-serif';
+      ctx.fillText('DRS', 209, 28);
+    } else {
+      ctx.fillStyle = '#111827';
+      ctx.fillRect(174, 14, 70, 26);
+      ctx.fillStyle = '#475569';
+      ctx.font = 'bold 14px sans-serif';
+      ctx.fillText('DRS', 209, 28);
+    }
+
+    const mins = Math.floor(t.lapTimeSec / 60);
+    const secs = (t.lapTimeSec % 60).toFixed(1).padStart(4, '0');
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('LAP', 244, 54);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = 'bold 17px ui-monospace, SFMono-Regular, monospace';
+    ctx.fillText(`${mins}:${secs}`, 244, 74);
+
+    // Bottom full-width ERS Battery Deployment Bar
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(12, 102, 232, 15);
+    const barW = Math.round(230 * (ersPct / 100));
+    ctx.fillStyle = t.ersActive ? '#38bdf8' : ersPct < 15 ? '#f59e0b' : '#eab308';
+    ctx.fillRect(13, 103, barW, 13);
+    ctx.fillStyle = '#020617';
+    ctx.font = '900 11px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(t.ersActive ? `ERS BOOST ${ersPct}%` : `ERS ${ersPct}%`, 18, 110);
+
+    tex.needsUpdate = true;
+  };
+
+  // Paint initial pit-lane standby frame immediately
+  render({
+    speedKmh: 0,
+    gear: 1,
+    rpmNorm: 0.22,
+    ersBattery: 1.0,
+    ersActive: false,
+    drsActive: false,
+    inDrsZone: false,
+    tireCompound: 'soft',
+    tireHealth: 1.0,
+    lapTimeSec: 0,
+  });
+
+  return { mat, update: render };
+}
+
 function buildButterflySteeringWheel(
   shared: SharedCarResources,
-  ownedDisposables: Array<{ dispose: () => void }>
-): { group: THREE.Group; rpmLedMats: THREE.MeshStandardMaterial[] } {
+  livery: CarLivery,
+  ownedDisposables: Array<{ dispose: () => void }>,
+  enableLiveCockpit = false
+): {
+  group: THREE.Group;
+  rpmLedMats: THREE.MeshStandardMaterial[];
+  updateOled: (telemetry: SteeringWheelTelemetry) => void;
+} {
   const wheelGrp = new THREE.Group();
   wheelGrp.name = 'ProceduralSteeringWheel';
 
@@ -1351,34 +1530,130 @@ function buildButterflySteeringWheel(
     wheelGrp.add(grip);
   }
 
-  // Illuminated telemetry LCD screen facing driver (-Z)
-  const lcd = new THREE.Mesh(shared.steerLcdGeo, shared.steeringLcdMat);
-  lcd.position.set(0, -0.005, -0.018);
+  // Live 256x128 F1 OLED telemetry display (for player cockpit) or shared static LCD (for AI)
+  const oledHandle = enableLiveCockpit ? createSteeringWheelOled(ownedDisposables) : null;
+  const lcdGeo = enableLiveCockpit ? new THREE.PlaneGeometry(0.145, 0.072) : shared.steerLcdGeo;
+  if (enableLiveCockpit) ownedDisposables.push(lcdGeo);
+  const lcd = new THREE.Mesh(lcdGeo, oledHandle ? oledHandle.mat : shared.steeringLcdMat);
+  lcd.position.set(0, -0.004, -0.018);
   lcd.rotation.y = Math.PI;
   lcd.updateMatrix();
   lcd.matrixAutoUpdate = false;
   wheelGrp.add(lcd);
 
-  // 5 live RPM shift LEDs across top of butterfly wheel (green -> red -> magenta redline)
-  const ledColors = [0x22c55e, 0x22c55e, 0xef4444, 0xef4444, 0xa855f7];
+  // Rotary mode switches & thumb buttons flanking the OLED screen
   const rpmLedMats: THREE.MeshStandardMaterial[] = [];
-  for (let i = 0; i < 5; i++) {
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0x11151c,
-      emissive: ledColors[i],
-      emissiveIntensity: 0,
-      roughness: 0.2,
+  if (enableLiveCockpit) {
+    const dialGeo = new THREE.CylinderGeometry(0.011, 0.011, 0.01, 10);
+    dialGeo.rotateX(Math.PI / 2);
+    const dialColors = [0xef4444, 0x3b82f6, 0xfacc15];
+    for (let d = 0; d < 3; d++) {
+      const dMat = new THREE.MeshStandardMaterial({
+        color: dialColors[d],
+        roughness: 0.35,
+        metalness: 0.4,
+      });
+      ownedDisposables.push(dMat);
+      const dial = new THREE.Mesh(dialGeo, dMat);
+      dial.position.set(-0.048 + d * 0.048, -0.052, -0.018);
+      dial.updateMatrix();
+      dial.matrixAutoUpdate = false;
+      wheelGrp.add(dial);
+    }
+    ownedDisposables.push(dialGeo);
+
+    // 15 authentic sequential F1 RPM shift LEDs (5 green -> 5 red -> 5 electric blue)
+    const ledGeo15 = new THREE.BoxGeometry(0.0085, 0.0085, 0.009);
+    ownedDisposables.push(ledGeo15);
+    for (let i = 0; i < 15; i++) {
+      const ledHex = i < 5 ? 0x22c55e : i < 10 ? 0xef4444 : 0x38bdf8;
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x0d1117,
+        emissive: ledHex,
+        emissiveIntensity: 0,
+        roughness: 0.18,
+      });
+      ownedDisposables.push(mat);
+      rpmLedMats.push(mat);
+      const led = new THREE.Mesh(ledGeo15, mat);
+      led.position.set(-0.098 + i * 0.014, 0.054, -0.018);
+      led.updateMatrix();
+      led.matrixAutoUpdate = false;
+      wheelGrp.add(led);
+    }
+
+    // Animated 3D Driver Gloved Hands & Forearms gripping left/right wheel rims (turn 1:1 with wheel!)
+    const glovesGroup = new THREE.Group();
+    glovesGroup.name = 'DriverGloves';
+    const gloveMat = new THREE.MeshStandardMaterial({
+      color: livery.helmetAccent ?? livery.accentColor,
+      roughness: 0.78,
+      metalness: 0.04,
     });
-    ownedDisposables.push(mat);
-    rpmLedMats.push(mat);
-    const led = new THREE.Mesh(shared.steerLedGeo, mat);
-    led.position.set(-0.068 + i * 0.034, 0.052, -0.017);
-    led.updateMatrix();
-    led.matrixAutoUpdate = false;
-    wheelGrp.add(led);
+    const palmMat = new THREE.MeshStandardMaterial({
+      color: 0x16191f,
+      roughness: 0.88,
+      metalness: 0.02,
+    });
+    const suitMat = new THREE.MeshStandardMaterial({
+      color: livery.bodyColor,
+      roughness: 0.72,
+      metalness: 0.05,
+    });
+    const palmGeo = new THREE.BoxGeometry(0.052, 0.088, 0.064);
+    const thumbGeo = new THREE.BoxGeometry(0.042, 0.024, 0.026);
+    const cuffGeo = new THREE.CylinderGeometry(0.032, 0.038, 0.24, 8);
+    cuffGeo.rotateX(Math.PI / 2);
+    ownedDisposables.push(gloveMat, palmMat, suitMat, palmGeo, thumbGeo, cuffGeo);
+
+    for (const side of [-1, 1]) {
+      const hand = new THREE.Group();
+      hand.position.set(side * 0.132, -0.008, -0.012);
+
+      const gloveBack = new THREE.Mesh(palmGeo, gloveMat);
+      gloveBack.position.set(side * 0.012, 0, -0.004);
+      gloveBack.rotation.z = side * 0.08;
+      const gloveInner = new THREE.Mesh(palmGeo, palmMat);
+      gloveInner.scale.set(0.65, 0.92, 0.86);
+      gloveInner.position.set(-side * 0.008, 0, 0.004);
+      const thumb = new THREE.Mesh(thumbGeo, gloveMat);
+      thumb.position.set(-side * 0.026, 0.032, -0.02);
+      thumb.rotation.z = -side * 0.22;
+      const forearm = new THREE.Mesh(cuffGeo, suitMat);
+      forearm.position.set(side * 0.038, -0.052, -0.13);
+      forearm.rotation.set(0.28, -side * 0.22, 0);
+
+      hand.add(gloveBack, gloveInner, thumb, forearm);
+      glovesGroup.add(hand);
+    }
+    wheelGrp.add(glovesGroup);
+  } else {
+    // 5 live RPM shift LEDs for distant AI cars
+    const ledColors = [0x22c55e, 0x22c55e, 0xef4444, 0xef4444, 0xa855f7];
+    for (let i = 0; i < 5; i++) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x11151c,
+        emissive: ledColors[i],
+        emissiveIntensity: 0,
+        roughness: 0.2,
+      });
+      ownedDisposables.push(mat);
+      rpmLedMats.push(mat);
+      const led = new THREE.Mesh(shared.steerLedGeo, mat);
+      led.position.set(-0.068 + i * 0.034, 0.052, -0.017);
+      led.updateMatrix();
+      led.matrixAutoUpdate = false;
+      wheelGrp.add(led);
+    }
   }
 
-  return { group: wheelGrp, rpmLedMats };
+  return {
+    group: wheelGrp,
+    rpmLedMats,
+    updateOled: (telemetry: SteeringWheelTelemetry) => {
+      if (oledHandle) oledHandle.update(telemetry);
+    },
+  };
 }
 
 export function buildRealCarRig(
@@ -1390,7 +1665,8 @@ export function buildRealCarRig(
   series: CarSeries = 'f1',
   tireCompound: TireCompound = 'soft',
   enableVortices = false,
-  useFastMobileMaterial = false
+  useFastMobileMaterial = false,
+  enableLiveCockpit = false
 ): CarRig {
   const shared = getSharedCarResources(textures, isSoftwareGl);
   const root = new THREE.Group();
@@ -1624,6 +1900,10 @@ export function buildRealCarRig(
     });
   }
 
+  // Dedicated per-car mirror glass material for live rear-view mirror reflection in Cockpit/Helmet POV
+  const playerMirrorMat = enableLiveCockpit ? shared.mirrorGlassMat.clone() : undefined;
+  if (playerMirrorMat) ownedDisposables.push(playerMirrorMat);
+
   // Attach series-specific F4 / F3 / F2 / F1 aerodynamic signature package + mirrors + decals
   const { kitGroup, heroDetailGroup } = attachSeriesAeroKit(
     model,
@@ -1637,7 +1917,8 @@ export function buildRealCarRig(
     wheels,
     shadowCastMeshes,
     canCastShadow,
-    canReceiveShadow
+    canReceiveShadow,
+    playerMirrorMat
   );
 
   // Heat-reactive cherry-red HDR brake rotors + team calipers + carbon brake ducts inside wheel hubs
@@ -1745,15 +2026,17 @@ export function buildRealCarRig(
     ownedDisposables.push(vortexMat);
   }
 
-  // Animated 3D Butterfly Steering Wheel with live RPM shift LEDs (mounted if GLB lacks one)
+  // Animated 3D Butterfly Steering Wheel with live OLED telemetry, 15 shift LEDs & gloved hands
   let rpmLedMats: THREE.MeshStandardMaterial[] = [];
-  if (!steeringWheel && !useFastMobileMaterial) {
-    const sw = buildButterflySteeringWheel(shared, ownedDisposables);
+  let updateSteeringWheelOledFn: (telemetry: SteeringWheelTelemetry) => void = () => {};
+  if (!steeringWheel && (enableLiveCockpit || !useFastMobileMaterial)) {
+    const sw = buildButterflySteeringWheel(shared, livery, ownedDisposables, enableLiveCockpit);
     sw.group.position.set(0, 0.55 * spec.bodyScale[1], 0.34 * spec.bodyScale[2]);
     sw.group.rotation.x = -0.32;
     bodyGroup.add(sw.group);
     steeringWheel = sw.group;
     rpmLedMats = sw.rpmLedMats;
+    updateSteeringWheelOledFn = sw.updateOled;
   }
 
   // Animated 3D Driver Helmet + HANS Collar + Racing Suit Shoulders inside cockpit
@@ -1811,8 +2094,15 @@ export function buildRealCarRig(
   const shadowDisc = createContactShadowMesh(shared, series);
   root.add(shadowDisc);
 
+  // Lazy per-car Halo ghosting helper (clones Halo mesh materials only if transparentHalo is enabled)
+  const haloObj = model.getObjectByName('Halo') ?? null;
+  let haloMeshesCloned = false;
+  const haloMats: THREE.Material[] = [];
+
   let currentCastShadow = canCastShadow;
   let currentLod: 0 | 1 | 2 = 0;
+  let currentInCockpit = false;
+  let currentTransparentHalo = false;
 
   return {
     root,
@@ -1853,14 +2143,79 @@ export function buildRealCarRig(
     setLodLevel: (level: 0 | 1 | 2) => {
       if (level === currentLod) return;
       currentLod = level;
-      const showHero = level === 0;
+      const showHero = level === 0 || currentInCockpit;
       heroDetailGroup.visible = showHero;
       for (let i = 0; i < wheelHeroNodes.length; i++) {
         wheelHeroNodes[i].visible = showHero;
       }
       if (steeringWheel) steeringWheel.visible = showHero;
-      kitGroup.visible = level < 2;
+      kitGroup.visible = level < 2 || currentInCockpit;
     },
+    setCockpitView: (inCockpit: boolean, transparentHalo = false) => {
+      const wantGhost = inCockpit && transparentHalo;
+      if (inCockpit === currentInCockpit && wantGhost === currentTransparentHalo) return;
+      currentInCockpit = inCockpit;
+      currentTransparentHalo = wantGhost;
+
+      // Hide player's own helmet inside Cockpit/Helmet POV so it never clips the camera
+      if (resolvedDriverHead) {
+        resolvedDriverHead.visible = !inCockpit;
+      }
+      if (inCockpit) {
+        heroDetailGroup.visible = true;
+        kitGroup.visible = true;
+        if (steeringWheel) steeringWheel.visible = true;
+      }
+
+      if (haloObj && spec.hasHalo) {
+        if (wantGhost && !haloMeshesCloned) {
+          haloMeshesCloned = true;
+          haloObj.traverse((node) => {
+            if ((node as THREE.Mesh).isMesh) {
+              const m = node as THREE.Mesh;
+              if (m.material && !Array.isArray(m.material)) {
+                const cloned = m.material.clone();
+                m.material = cloned;
+                haloMats.push(cloned);
+                ownedDisposables.push(cloned);
+              }
+            }
+          });
+        }
+        for (const hm of haloMats) {
+          hm.transparent = wantGhost;
+          hm.opacity = wantGhost ? 0.22 : 1.0;
+          hm.depthWrite = !wantGhost;
+          hm.needsUpdate = true;
+        }
+      }
+    },
+    setMirrorTexture: (tex: THREE.Texture | null) => {
+      if (!playerMirrorMat) return;
+      if (tex) {
+        // Flip U horizontally so rear-view mirrors reflect left-is-left and right-is-right naturally
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.repeat.x = -1;
+        tex.offset.x = 1;
+        playerMirrorMat.map = tex;
+        playerMirrorMat.emissive.setHex(0xffffff);
+        playerMirrorMat.emissiveMap = tex;
+        playerMirrorMat.emissiveIntensity = 0.88;
+        playerMirrorMat.color.setHex(0x202630);
+        playerMirrorMat.roughness = 0.08;
+        playerMirrorMat.metalness = 0.14;
+      } else {
+        playerMirrorMat.map = null;
+        playerMirrorMat.emissive.setHex(0x000000);
+        playerMirrorMat.emissiveMap = null;
+        playerMirrorMat.emissiveIntensity = 0;
+        playerMirrorMat.color.setHex(0xdce7f5);
+        playerMirrorMat.roughness = 0.04;
+        playerMirrorMat.metalness = 0.98;
+      }
+      playerMirrorMat.needsUpdate = true;
+    },
+    updateSteeringWheelOled: updateSteeringWheelOledFn,
     dispose: () => {
       ownedDisposables.forEach((d) => d.dispose());
     },
@@ -1873,7 +2228,8 @@ export function buildFallbackCarRig(
   castShadow: boolean,
   isSoftwareGl: boolean,
   series: CarSeries = 'f1',
-  tireCompound: TireCompound = 'soft'
+  tireCompound: TireCompound = 'soft',
+  enableLiveCockpit = false
 ): CarRig {
   const shared = getSharedCarResources(textures, isSoftwareGl);
   const root = new THREE.Group();
@@ -2024,6 +2380,9 @@ export function buildFallbackCarRig(
     });
   });
 
+  const playerMirrorMat = enableLiveCockpit ? shared.mirrorGlassMat.clone() : undefined;
+  if (playerMirrorMat) ownedDisposables.push(playerMirrorMat);
+
   const { kitGroup, heroDetailGroup } = attachSeriesAeroKit(
     bodyGroup,
     series,
@@ -2036,8 +2395,15 @@ export function buildFallbackCarRig(
     wheels,
     shadowCastMeshes,
     canCast,
-    canRecv
+    canRecv,
+    playerMirrorMat
   );
+
+  // Butterfly steering wheel with live OLED + 15 shift LEDs + gloved hands in fallback rig
+  const fbWheel = buildButterflySteeringWheel(shared, livery, ownedDisposables, enableLiveCockpit);
+  fbWheel.group.position.set(0, 0.55, 0.34);
+  fbWheel.group.rotation.x = -0.32;
+  bodyGroup.add(fbWheel.group);
 
   // Driver helmet in fallback rig
   const helmetGroup = new THREE.Group();
@@ -2059,6 +2425,7 @@ export function buildFallbackCarRig(
 
   let currentCastShadow = canCast;
   let currentLod: 0 | 1 | 2 = 0;
+  let currentInCockpit = false;
 
   return {
     root,
@@ -2067,8 +2434,8 @@ export function buildFallbackCarRig(
     rearFlap: spec.hasDrs ? rearWing : null,
     frontWing: frontWingGroup,
     driverHead: helmetGroup,
-    steeringWheel: null,
-    rpmLedMats: [],
+    steeringWheel: fbWheel.group,
+    rpmLedMats: fbWheel.rpmLedMats,
     rainLightMat: null,
     brakeGlowMat: null,
     exhaustGlowMat: null,
@@ -2099,9 +2466,41 @@ export function buildFallbackCarRig(
     setLodLevel: (level: 0 | 1 | 2) => {
       if (level === currentLod) return;
       currentLod = level;
-      heroDetailGroup.visible = level === 0;
-      kitGroup.visible = level < 2;
+      heroDetailGroup.visible = level === 0 || currentInCockpit;
+      kitGroup.visible = level < 2 || currentInCockpit;
     },
+    setCockpitView: (inCockpit: boolean) => {
+      currentInCockpit = inCockpit;
+      helmetGroup.visible = !inCockpit;
+      if (inCockpit) {
+        heroDetailGroup.visible = true;
+        kitGroup.visible = true;
+        fbWheel.group.visible = true;
+      }
+    },
+    setMirrorTexture: (tex: THREE.Texture | null) => {
+      if (!playerMirrorMat) return;
+      if (tex) {
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.repeat.x = -1;
+        tex.offset.x = 1;
+        playerMirrorMat.map = tex;
+        playerMirrorMat.emissive.setHex(0xffffff);
+        playerMirrorMat.emissiveMap = tex;
+        playerMirrorMat.emissiveIntensity = 0.88;
+        playerMirrorMat.roughness = 0.08;
+        playerMirrorMat.metalness = 0.14;
+      } else {
+        playerMirrorMat.map = null;
+        playerMirrorMat.emissive.setHex(0x000000);
+        playerMirrorMat.emissiveMap = null;
+        playerMirrorMat.emissiveIntensity = 0;
+        playerMirrorMat.roughness = 0.04;
+        playerMirrorMat.metalness = 0.98;
+      }
+      playerMirrorMat.needsUpdate = true;
+    },
+    updateSteeringWheelOled: fbWheel.updateOled,
     dispose: () => {
       ownedDisposables.forEach((m) => m.dispose());
     },
@@ -2210,11 +2609,14 @@ export function updateCarRigAnimation(
 
   if (rig.steeringWheel) {
     rig.steeringWheel.rotation.z = -steerAngle * 3.2;
-    if (rig.rpmLedMats.length === 5) {
-      const flash = rpmNorm > 0.94 ? (Math.sin(elapsed * 32) > 0 ? 3.2 : 0.2) : 2.2;
-      for (let i = 0; i < 5; i++) {
-        const thresh = 0.52 + i * 0.095;
-        rig.rpmLedMats[i].emissiveIntensity = rpmNorm >= thresh ? flash : 0;
+    const ledCount = rig.rpmLedMats.length;
+    if (ledCount > 0) {
+      const shiftFlash = rpmNorm > 0.94;
+      const intensity = shiftFlash ? (Math.sin(elapsed * 38) > 0 ? 3.8 : 0.15) : 2.5;
+      for (let i = 0; i < ledCount; i++) {
+        const frac = ledCount === 1 ? 0 : i / (ledCount - 1);
+        const thresh = 0.48 + frac * 0.46;
+        rig.rpmLedMats[i].emissiveIntensity = shiftFlash || rpmNorm >= thresh ? intensity : 0;
       }
     }
   }

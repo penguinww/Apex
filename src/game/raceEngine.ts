@@ -65,6 +65,10 @@ import {
   type CarCollisionEvent,
   type RivalState,
 } from './rivals';
+import {
+  preloadWorldModels,
+  type WorldModelLibrary,
+} from './modelRegistry';
 import { buildTrackScenery, type SceneryRig } from './scenery';
 import {
   createSkyDome,
@@ -89,7 +93,63 @@ import {
   type TrackKit,
 } from './tracksCatalog';
 
-export type CameraMode = 'chase' | 'tcam';
+export type CameraMode = 'cockpit' | 'helmet' | 'tcam' | 'nose' | 'chase';
+
+export type ShowroomFocus = 'hero' | 'wheels' | 'cockpit' | 'grid';
+
+export const CAMERA_MODE_ORDER: readonly CameraMode[] = [
+  'cockpit',
+  'helmet',
+  'tcam',
+  'nose',
+  'chase',
+];
+
+export const CAMERA_MODE_LABELS: Record<CameraMode, string> = {
+  cockpit: 'COCKPIT',
+  helmet: 'HELMET',
+  tcam: 'T-CAM',
+  nose: 'NOSE',
+  chase: 'CHASE',
+};
+
+export const MIN_BASE_FOV = 55;
+export const MAX_BASE_FOV = 105;
+export const DEFAULT_BASE_FOV = 74;
+
+export function clampBaseFov(deg: number): number {
+  if (!Number.isFinite(deg)) return DEFAULT_BASE_FOV;
+  return Math.max(MIN_BASE_FOV, Math.min(MAX_BASE_FOV, Math.round(deg)));
+}
+
+export function nextCameraMode(current: CameraMode): CameraMode {
+  const idx = CAMERA_MODE_ORDER.indexOf(current);
+  return CAMERA_MODE_ORDER[(idx + 1) % CAMERA_MODE_ORDER.length];
+}
+
+export function isFirstPersonCamera(mode: CameraMode): boolean {
+  return mode === 'cockpit' || mode === 'helmet';
+}
+
+function loadSavedBaseFov(): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return DEFAULT_BASE_FOV;
+    const raw = window.localStorage.getItem('apex_base_fov');
+    if (!raw) return DEFAULT_BASE_FOV;
+    return clampBaseFov(Number(raw));
+  } catch {
+    return DEFAULT_BASE_FOV;
+  }
+}
+
+function loadSavedTransparentHalo(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return window.localStorage.getItem('apex_transparent_halo') === '1';
+  } catch {
+    return false;
+  }
+}
 
 export interface MiniCarDot {
   u: number;
@@ -158,8 +218,12 @@ export interface RaceHudSnapshot {
   lighting: LightingPreset;
   graphicsQuality: GraphicsQuality;
   cameraMode: CameraMode;
+  baseFov: number;
+  transparentHalo: boolean;
+  minimalHud: boolean;
   muted: boolean;
   modelLoaded: boolean;
+  worldModelsLoaded: boolean;
   loadingTrack: boolean;
   aiDifficulty: AiDifficulty;
 
@@ -335,6 +399,7 @@ export class ApexRaceEngine {
   private particles: RaceParticleSystem;
 
   private carTemplate: THREE.Group | null = null;
+  private worldModels: WorldModelLibrary | null = null;
   private playerRig: CarRig;
   private rivalRigs: CarRig[] = [];
 
@@ -348,12 +413,39 @@ export class ApexRaceEngine {
   private aiDifficulty: AiDifficulty = 'easy';
   private lighting: LightingPreset = this.activeCatalog.defaultLighting;
   private graphicsQuality: GraphicsQuality;
-  private cameraMode: CameraMode = 'chase';
+  private cameraMode: CameraMode = 'cockpit';
+  private baseFov: number = loadSavedBaseFov();
+  private transparentHalo: boolean = loadSavedTransparentHalo();
+  private minimalHud = false;
   private selectedLaps = 3;
   private modelLoaded = false;
+  private worldModelsLoaded = false;
   private loadingTrack = false;
   private trackLoadSeq = 0;
   private rivalryHeatMap: Record<string, number> = {};
+
+  // Live 3D Rear-View Wing Mirror pass (desktop High/Ultra in Cockpit & Helmet POV)
+  private rearMirrorCamera = new THREE.PerspectiveCamera(54, 2.0, 0.25, 240);
+  private rearMirrorTarget: THREE.WebGLRenderTarget | null = null;
+  private mirrorFrameCounter = 0;
+  private mirrorTextureBound = false;
+  private oledUpdateAccum = 0;
+
+  // Interactive 3D Pit-Lane / Grid Showroom orbit state (active during phase === 'title')
+  private showroomYaw = 0.62;
+  private showroomTargetYaw = 0.62;
+  private showroomPitch = 0.24;
+  private showroomTargetPitch = 0.24;
+  private showroomDist = 5.9;
+  private showroomTargetDist = 5.9;
+  private showroomLookZ = 0.35;
+  private showroomTargetLookZ = 0.35;
+  private showroomLookY = 0.56;
+  private showroomTargetLookY = 0.56;
+  private showroomDragging = false;
+  private showroomLastX = 0;
+  private showroomLastY = 0;
+  private showroomLastInteractTime = -10;
 
   private playerPhysics!: CarPhysicsState;
   private rivals: RivalState[] = [];
@@ -380,6 +472,10 @@ export class ApexRaceEngine {
   private smoothCamPos = new THREE.Vector3();
   private smoothLookTarget = new THREE.Vector3();
   private smoothLateralLean = 0;
+  private smoothHeadLong = 0;
+  private smoothHeadLat = 0;
+  private smoothLookApexYaw = 0;
+  private smoothBrakeFov = 0;
   private camInitialized = false;
 
   // Scratch vectors & buffers (zero-GC in rAF)
@@ -536,6 +632,7 @@ export class ApexRaceEngine {
         volumetricFloodCones: gfxCfg.volumetricFloodCones,
         quality: this.graphicsQuality,
         isMobile: this.isMobileGpu,
+        models: this.worldModels,
       }
     );
     this.particles = createRaceParticleSystem(
@@ -563,7 +660,8 @@ export class ApexRaceEngine {
       true,
       this.isSoftwareGl,
       this.series,
-      this.tireCompound
+      this.tireCompound,
+      true
     );
     this.scene.add(this.playerRig.root);
 
@@ -578,6 +676,36 @@ export class ApexRaceEngine {
       this.rebuildAllCarRigs();
       this.modelLoaded = true;
       this.precompileSceneShaders();
+      this.emitSnapshot(true);
+      this.postFx.render();
+    });
+
+    preloadWorldModels(this.isMobileGpu).then((lib) => {
+      if (this.disposed) return;
+      this.worldModels = lib;
+      this.worldModelsLoaded = true;
+      if (lib.loadedCount > 0) {
+        const curGfx = GRAPHICS_PRESETS[this.graphicsQuality];
+        this.scenery.dispose();
+        this.scenery = buildTrackScenery(
+          this.scene,
+          this.activeTrack,
+          this.activeCatalog,
+          this.textures,
+          this.isSoftwareGl,
+          {
+            sceneryShadows: curGfx.sceneryShadows,
+            volumetricFloodCones: curGfx.volumetricFloodCones,
+            quality: this.graphicsQuality,
+            isMobile: this.isMobileGpu,
+            models: this.worldModels,
+          }
+        );
+        this.scenery.setTrackWetness(this.graphicsTuning.trackWetness ?? 0);
+        this.invalidateFloodCache();
+        this.applyLighting(this.lighting);
+        this.precompileSceneShaders();
+      }
       this.emitSnapshot(true);
       this.postFx.render();
     });
@@ -656,7 +784,8 @@ export class ApexRaceEngine {
         this.series,
         compound,
         isPlayer && gfxCfg.wingtipVortices,
-        !isPlayer && this.isMobileGpu
+        !isPlayer && this.isMobileGpu,
+        isPlayer
       );
     }
     return buildFallbackCarRig(
@@ -665,7 +794,8 @@ export class ApexRaceEngine {
       shouldCast,
       this.isSoftwareGl,
       this.series,
-      compound
+      compound,
+      isPlayer
     );
   }
 
@@ -678,7 +808,9 @@ export class ApexRaceEngine {
     this.scene.remove(this.playerRig.root);
     this.playerRig.dispose();
     this.playerRig = this.buildCarRigForLivery(playerLivery, true, true, this.tireCompound);
+    this.mirrorTextureBound = false;
     this.scene.add(this.playerRig.root);
+    this.syncPlayerCockpitVisibility();
 
     for (let i = 0; i < this.rivalRigs.length; i++) {
       this.scene.remove(this.rivalRigs[i].root);
@@ -858,59 +990,142 @@ export class ApexRaceEngine {
     }
   }
 
+  private syncPlayerCockpitVisibility(): void {
+    if (!this.playerRig) return;
+    const inFirstPerson =
+      this.session?.phase !== 'title' && isFirstPersonCamera(this.cameraMode);
+    this.playerRig.setCockpitView(inFirstPerson, this.transparentHalo);
+    if (!inFirstPerson && this.mirrorTextureBound) {
+      this.playerRig.setMirrorTexture(null);
+      this.mirrorTextureBound = false;
+    }
+  }
+
+  private updateRearViewMirror(): void {
+    const allowLiveMirror =
+      !this.isMobileGpu &&
+      !this.isSoftwareGl &&
+      this.graphicsQuality !== 'medium' &&
+      this.session.phase !== 'title' &&
+      isFirstPersonCamera(this.cameraMode);
+
+    if (!allowLiveMirror) {
+      if (this.mirrorTextureBound) {
+        this.playerRig.setMirrorTexture(null);
+        this.mirrorTextureBound = false;
+      }
+      return;
+    }
+
+    if (!this.rearMirrorTarget) {
+      this.rearMirrorTarget = new THREE.WebGLRenderTarget(256, 128, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+    }
+
+    // Render every 2nd frame for ultra-low GPU overhead (~0.25 ms) while keeping rear traffic fluid
+    this.mirrorFrameCounter++;
+    if (this.mirrorFrameCounter % 2 !== 0 && this.mirrorTextureBound) return;
+
+    const p = this.playerPhysics;
+    const fx = Math.sin(p.heading);
+    const fz = Math.cos(p.heading);
+    const baseY = p.y + p.groundClearance;
+
+    // Anchor just behind rear wing looking cleanly back down the racing line
+    this.rearMirrorCamera.position.set(p.x - fx * 2.48, baseY + 0.94, p.z - fz * 2.48);
+    this.rearMirrorCamera.up.set(0, 1, 0);
+    this.rearMirrorCamera.lookAt(p.x - fx * 48, baseY + 0.72, p.z - fz * 48);
+    this.rearMirrorCamera.updateMatrixWorld();
+
+    const prevTarget = this.renderer.getRenderTarget();
+    const prevShadows = this.renderer.shadowMap.enabled;
+    this.renderer.shadowMap.enabled = false;
+    this.renderer.setRenderTarget(this.rearMirrorTarget);
+    this.renderer.clear();
+    this.renderer.render(this.scene, this.rearMirrorCamera);
+    this.renderer.setRenderTarget(prevTarget);
+    this.renderer.shadowMap.enabled = prevShadows;
+
+    if (!this.mirrorTextureBound) {
+      this.playerRig.setMirrorTexture(this.rearMirrorTarget.texture);
+      this.mirrorTextureBound = true;
+    }
+  }
+
   private snapCameraImmediate(): void {
-    const fx = Math.sin(this.playerPhysics.heading);
-    const fz = Math.cos(this.playerPhysics.heading);
-    if (this.cameraMode === 'tcam') {
-      this.smoothCamPos.set(
-        this.playerPhysics.x - fx * 0.25,
-        this.playerPhysics.y + 1.18,
-        this.playerPhysics.z - fz * 0.25
-      );
-      this.smoothLookTarget.set(
-        this.playerPhysics.x + fx * 26,
-        this.playerPhysics.y + 0.88,
-        this.playerPhysics.z + fz * 26
-      );
+    const p = this.playerPhysics;
+    const fx = Math.sin(p.heading);
+    const fz = Math.cos(p.heading);
+    const spec = CAR_SERIES_SPECS[this.series];
+    const sy = spec.bodyScale[1];
+    const sz = spec.bodyScale[2];
+
+    this.smoothHeadLong = 0;
+    this.smoothHeadLat = 0;
+    this.smoothLookApexYaw = 0;
+    this.smoothBrakeFov = 0;
+
+    if (this.cameraMode === 'cockpit' || this.cameraMode === 'helmet') {
+      const eyeY = (this.cameraMode === 'helmet' ? 0.715 : 0.745) * sy;
+      const eyeZ = (this.cameraMode === 'helmet' ? -0.055 : -0.025) * sz;
+      this.smoothCamPos.set(p.x + fx * eyeZ, p.y + eyeY, p.z + fz * eyeZ);
+      this.smoothLookTarget.set(p.x + fx * 34, p.y + eyeY - 1.55, p.z + fz * 34);
+    } else if (this.cameraMode === 'tcam') {
+      this.smoothCamPos.set(p.x - fx * 0.24, p.y + 1.18 * sy, p.z - fz * 0.24);
+      this.smoothLookTarget.set(p.x + fx * 28, p.y + 0.86, p.z + fz * 28);
+    } else if (this.cameraMode === 'nose') {
+      this.smoothCamPos.set(p.x + fx * (1.68 * sz), p.y + 0.42 * sy, p.z + fz * (1.68 * sz));
+      this.smoothLookTarget.set(p.x + fx * 36, p.y + 0.36, p.z + fz * 36);
     } else {
-      this.smoothCamPos.set(
-        this.playerPhysics.x - fx * 6.9,
-        this.playerPhysics.y + 2.74,
-        this.playerPhysics.z - fz * 6.9
-      );
-      this.smoothLookTarget.set(
-        this.playerPhysics.x + fx * 11.2,
-        this.playerPhysics.y + 0.12,
-        this.playerPhysics.z + fz * 11.2
-      );
+      this.smoothCamPos.set(p.x - fx * 6.9, p.y + 2.74, p.z - fz * 6.9);
+      this.smoothLookTarget.set(p.x + fx * 11.2, p.y + 0.12, p.z + fz * 11.2);
     }
     this.camera.position.copy(this.smoothCamPos);
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.smoothLookTarget);
     this.camInitialized = true;
+    this.syncPlayerCockpitVisibility();
   }
 
   private updateCamera(dt: number): void {
     const phase = this.session.phase;
+    const p = this.playerPhysics;
+    const fx = Math.sin(p.heading);
+    const fz = Math.cos(p.heading);
+    const rx = -fz;
+    const rz = fx;
 
     if (phase === 'title') {
-      // Fixed Race-Day Starting-Grid View behind the player's car looking down all 23 F1 cars & FIA gantry (no orbit/showcase!)
-      const p = this.playerPhysics;
-      const fx = Math.sin(p.heading);
-      const fz = Math.cos(p.heading);
-      const rx = -fz;
-      const rz = fx;
+      // Interactive 3D Pit-Lane / Grid Showroom orbit camera (drag to orbit, wheel to zoom, gentle auto-pan when idle)
+      if (!this.showroomDragging && this.elapsed - this.showroomLastInteractTime > 3.5) {
+        this.showroomTargetYaw += dt * 0.14;
+      }
+
+      const orbitDamp = 1 - Math.exp(-7.5 * dt);
+      this.showroomYaw += (this.showroomTargetYaw - this.showroomYaw) * orbitDamp;
+      this.showroomPitch += (this.showroomTargetPitch - this.showroomPitch) * orbitDamp;
+      this.showroomDist += (this.showroomTargetDist - this.showroomDist) * orbitDamp;
+      this.showroomLookZ += (this.showroomTargetLookZ - this.showroomLookZ) * orbitDamp;
+      this.showroomLookY += (this.showroomTargetLookY - this.showroomLookY) * orbitDamp;
+
+      const worldOrbitYaw = p.heading + this.showroomYaw;
+      const cosPitch = Math.cos(this.showroomPitch);
+      const sinPitch = Math.sin(this.showroomPitch);
+
+      const targetX = p.x + fx * this.showroomLookZ;
+      const targetY = p.y + this.showroomLookY;
+      const targetZ = p.z + fz * this.showroomLookZ;
 
       this.scratchCamGoal.set(
-        p.x - fx * 7.8 + rx * 2.2,
-        p.y + 3.05,
-        p.z - fz * 7.8 + rz * 2.2
+        targetX + Math.sin(worldOrbitYaw) * cosPitch * this.showroomDist,
+        Math.max(p.y + 0.45, targetY + sinPitch * this.showroomDist),
+        targetZ + Math.cos(worldOrbitYaw) * cosPitch * this.showroomDist
       );
-      this.scratchLookGoal.set(
-        p.x + fx * 34,
-        p.y + 1.15,
-        p.z + fz * 34
-      );
+      this.scratchLookGoal.set(targetX, targetY, targetZ);
 
       this.smoothCamPos.copy(this.scratchCamGoal);
       this.smoothLookTarget.copy(this.scratchLookGoal);
@@ -919,38 +1134,88 @@ export class ApexRaceEngine {
       this.camera.position.copy(this.smoothCamPos);
       this.camera.up.set(0, 1, 0);
       this.camera.lookAt(this.smoothLookTarget);
-      if (Math.abs(this.camera.fov - 54) > 0.1) {
-        this.camera.fov = 54;
+      if (Math.abs(this.camera.fov - 46) > 0.1) {
+        this.camera.fov += (46 - this.camera.fov) * (1 - Math.exp(-8 * dt));
         this.camera.updateProjectionMatrix();
       }
       return;
     }
 
-    const p = this.playerPhysics;
-    const fx = Math.sin(p.heading);
-    const fz = Math.cos(p.heading);
-    const rx = -fz;
-    const rz = fx;
+    const spec = CAR_SERIES_SPECS[this.series];
+    const sy = spec.bodyScale[1];
+    const sz = spec.bodyScale[2];
     const speedRatio = Math.min(1, Math.abs(p.speedMs) / 92);
 
-    // Smooth camera lean into corners
-    this.smoothLateralLean +=
-      (p.aLat * 0.015 - this.smoothLateralLean) * (1 - Math.exp(-8 * dt));
+    // Smooth driver G-force inertia, lateral neck lean, braking FOV compression & Look-to-Apex (±8°)
+    const gDamp = 1 - Math.exp(-10 * dt);
+    this.smoothLateralLean += (p.aLat * 0.015 - this.smoothLateralLean) * (1 - Math.exp(-8 * dt));
+    const targetHeadLong = Math.max(-0.075, Math.min(0.06, -p.aLong * 0.0022));
+    const targetHeadLat = Math.max(-0.045, Math.min(0.045, p.aLat * 0.0014));
+    const targetApexYaw = Math.max(-0.145, Math.min(0.145, p.steerAngle * 0.56));
+    const targetBrakeFov = p.aLong < -4 ? Math.min(3.2, (-p.aLong - 4) * 0.095) : 0;
 
-    if (this.cameraMode === 'tcam') {
+    this.smoothHeadLong += (targetHeadLong - this.smoothHeadLong) * gDamp;
+    this.smoothHeadLat += (targetHeadLat - this.smoothHeadLat) * gDamp;
+    this.smoothLookApexYaw += (targetApexYaw - this.smoothLookApexYaw) * (1 - Math.exp(-9 * dt));
+    this.smoothBrakeFov += (targetBrakeFov - this.smoothBrakeFov) * (1 - Math.exp(-11 * dt));
+
+    const baseCarY = p.y + p.groundClearance;
+
+    if (this.cameraMode === 'cockpit' || this.cameraMode === 'helmet') {
+      const isHelmet = this.cameraMode === 'helmet';
+      const eyeY = (isHelmet ? 0.715 : 0.745) * sy;
+      const eyeZ = (isHelmet ? -0.055 : -0.025) * sz + this.smoothHeadLong * (isHelmet ? 1.25 : 1.0);
+      const eyeLat = this.smoothHeadLat * (isHelmet ? 1.3 : 1.0);
+
+      // Rotate forward gaze smoothly into apexes (+-8 deg)
+      const gazeHeading = p.heading + this.smoothLookApexYaw;
+      const gfx = Math.sin(gazeHeading);
+      const gfz = Math.cos(gazeHeading);
+      const lookDist = 34;
+
       this.scratchCamGoal.set(
-        p.x - fx * 0.22 + rx * (this.smoothLateralLean * 0.18),
-        p.y + p.groundClearance + 1.16,
-        p.z - fz * 0.22 + rz * (this.smoothLateralLean * 0.18)
+        p.x + fx * eyeZ + rx * eyeLat,
+        baseCarY + eyeY - p.pitchAngle * 0.14,
+        p.z + fz * eyeZ + rz * eyeLat
+      );
+      this.scratchLookGoal.set(
+        this.scratchCamGoal.x + gfx * lookDist,
+        this.scratchCamGoal.y - 1.55 - p.pitchAngle * 14,
+        this.scratchCamGoal.z + gfz * lookDist
+      );
+      // Rigid-fast cockpit attachment with subtle G-force suspension absorption (no lag behind Halo/wheel!)
+      const cockpitDamp = 1 - Math.exp(-42 * dt);
+      this.smoothCamPos.lerp(this.scratchCamGoal, cockpitDamp);
+      this.smoothLookTarget.lerp(this.scratchLookGoal, cockpitDamp);
+    } else if (this.cameraMode === 'tcam') {
+      this.scratchCamGoal.set(
+        p.x - fx * 0.24 + rx * (this.smoothLateralLean * 0.18),
+        baseCarY + 1.18 * sy,
+        p.z - fz * 0.24 + rz * (this.smoothLateralLean * 0.18)
       );
       this.scratchLookGoal.set(
         p.x + fx * 28 + rx * this.smoothLateralLean,
-        p.y + p.groundClearance + 0.84 - p.pitchAngle * 14,
+        baseCarY + 0.84 - p.pitchAngle * 14,
         p.z + fz * 28 + rz * this.smoothLateralLean
       );
       const tcamDamp = 1 - Math.exp(-28 * dt);
       this.smoothCamPos.lerp(this.scratchCamGoal, tcamDamp);
       this.smoothLookTarget.lerp(this.scratchLookGoal, tcamDamp);
+    } else if (this.cameraMode === 'nose') {
+      const noseZ = 1.68 * sz;
+      this.scratchCamGoal.set(
+        p.x + fx * noseZ,
+        baseCarY + 0.42 * sy,
+        p.z + fz * noseZ
+      );
+      this.scratchLookGoal.set(
+        this.scratchCamGoal.x + fx * 38 + rx * (this.smoothLateralLean * 0.6),
+        baseCarY + 0.34 - p.pitchAngle * 16,
+        this.scratchCamGoal.z + fz * 38 + rz * (this.smoothLateralLean * 0.6)
+      );
+      const noseDamp = 1 - Math.exp(-36 * dt);
+      this.smoothCamPos.lerp(this.scratchCamGoal, noseDamp);
+      this.smoothLookTarget.lerp(this.scratchLookGoal, noseDamp);
     } else {
       const distBack = 6.9 + speedRatio * 1.15;
       const heightUp = 2.74 + speedRatio * 0.24;
@@ -971,22 +1236,45 @@ export class ApexRaceEngine {
       this.smoothLookTarget.lerp(this.scratchLookGoal, lookDamp);
     }
 
-    // Subtle kerb/gravel/impact camera trauma shake
+    // Subtle kerb/gravel/impact & high-speed helmet aero buffet vibration
     this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 2.8);
     const roughShake =
-      (p.surface === 'gravel' ? 0.16 : p.surface === 'kerb' ? 0.055 : p.surface === 'grass' ? 0.1 : 0) *
+      (p.surface === 'gravel' ? 0.14 : p.surface === 'kerb' ? 0.042 : p.surface === 'grass' ? 0.08 : 0) *
       speedRatio;
-    const totalShake = this.cameraTrauma * this.cameraTrauma * 0.18 + roughShake;
+    const isFpv = isFirstPersonCamera(this.cameraMode);
+    const aeroBuffet =
+      this.cameraMode === 'helmet'
+        ? speedRatio * speedRatio * 0.011
+        : this.cameraMode === 'cockpit' || this.cameraMode === 'nose'
+        ? speedRatio * speedRatio * 0.0045
+        : 0;
+    const traumaScale = isFpv ? 0.055 : 0.18;
+    const totalShake =
+      this.cameraTrauma * this.cameraTrauma * traumaScale +
+      roughShake * (isFpv ? 0.24 : 1.0) +
+      aeroBuffet;
 
     this.camera.position.copy(this.smoothCamPos);
-    if (totalShake > 0.002) {
-      this.camera.position.x += Math.sin(this.elapsed * 57) * totalShake;
-      this.camera.position.y += Math.cos(this.elapsed * 63) * totalShake * 0.7;
+    if (totalShake > 0.001) {
+      this.camera.position.x += Math.sin(this.elapsed * 59) * totalShake;
+      this.camera.position.y += Math.cos(this.elapsed * 67) * totalShake * 0.72;
     }
 
-    // Tilt camera horizon gently on banked corners (e.g., Zandvoort Hugenholtz/Luyendyk, Madring Monumental)
-    const camBank = p.bankAngleRad * (this.cameraMode === 'tcam' ? 0.8 : 0.48);
-    if (Math.abs(camBank) > 0.002) {
+    // Horizon tilt: road banking alignment + subtle lateral neck roll in cockpit/helmet POV
+    const bankWeight =
+      this.cameraMode === 'cockpit' || this.cameraMode === 'helmet' || this.cameraMode === 'nose'
+        ? 0.92
+        : this.cameraMode === 'tcam'
+        ? 0.8
+        : 0.48;
+    const neckRoll =
+      this.cameraMode === 'helmet'
+        ? Math.max(-0.085, Math.min(0.085, -p.aLat * 0.0022))
+        : this.cameraMode === 'cockpit'
+        ? Math.max(-0.045, Math.min(0.045, -p.aLat * 0.0012))
+        : 0;
+    const camBank = p.bankAngleRad * bankWeight + neckRoll;
+    if (Math.abs(camBank) > 0.0015) {
       const sinB = Math.sin(camBank);
       const cosB = Math.cos(camBank);
       this.scratchUp.set(-rx * sinB, cosB, -rz * sinB);
@@ -996,17 +1284,35 @@ export class ApexRaceEngine {
     this.camera.up.copy(this.scratchUp);
     this.camera.lookAt(this.smoothLookTarget);
 
-    // Speed-sensitive camera FOV kick (60° at rest -> 78° at 330+ km/h)
-    const baseFov = this.cameraMode === 'tcam' ? 62 : 60;
-    const maxFovKick = this.cameraMode === 'tcam' ? 16 : 18;
-    const targetFov = Math.min(
-      78,
-      baseFov +
-        speedRatio * maxFovKick +
-        (p.ersActive ? 2.5 : 0) +
-        (p.drsActive ? 1.5 : 0)
+    // User-configurable Base FOV + dynamic speed, ERS, DRS expansion & braking compression
+    let modeBaseFov = this.baseFov;
+    let maxSpeedKick = 14;
+    if (this.cameraMode === 'helmet') {
+      modeBaseFov = this.baseFov - 2;
+      maxSpeedKick = 16;
+    } else if (this.cameraMode === 'tcam') {
+      modeBaseFov = Math.max(52, this.baseFov - 10);
+      maxSpeedKick = 16;
+    } else if (this.cameraMode === 'nose') {
+      modeBaseFov = this.baseFov + 4;
+      maxSpeedKick = 18;
+    } else if (this.cameraMode === 'chase') {
+      modeBaseFov = Math.max(52, this.baseFov - 12);
+      maxSpeedKick = 18;
+    }
+
+    const targetFov = Math.max(
+      48,
+      Math.min(
+        118,
+        modeBaseFov +
+          speedRatio * maxSpeedKick +
+          (p.ersActive ? 3.5 : 0) +
+          (p.drsActive ? 2.0 : 0) -
+          this.smoothBrakeFov
+      )
     );
-    this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-7 * dt));
+    this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-8 * dt));
     this.camera.updateProjectionMatrix();
   }
 
@@ -1594,13 +1900,92 @@ export class ApexRaceEngine {
     }
   }
 
-  public toggleCameraMode(): void {
-    this.cameraMode = this.cameraMode === 'chase' ? 'tcam' : 'chase';
+  public setCameraMode(mode: CameraMode): void {
+    if (this.cameraMode === mode) return;
+    this.cameraMode = mode;
     this.audio.setCameraMode(this.cameraMode);
     if (this.session.phase !== 'title') {
       this.snapCameraImmediate();
+    } else {
+      this.syncPlayerCockpitVisibility();
     }
     this.emitSnapshot(true);
+  }
+
+  public toggleCameraMode(): void {
+    this.setCameraMode(nextCameraMode(this.cameraMode));
+  }
+
+  public setBaseFov(deg: number): void {
+    const clamped = clampBaseFov(deg);
+    if (clamped === this.baseFov) return;
+    this.baseFov = clamped;
+    try {
+      window.localStorage?.setItem('apex_base_fov', String(clamped));
+    } catch {
+      // ignore storage errors
+    }
+    this.emitSnapshot(true);
+  }
+
+  public adjustBaseFov(delta: number): void {
+    this.setBaseFov(this.baseFov + delta);
+  }
+
+  public setTransparentHalo(enabled: boolean): void {
+    if (this.transparentHalo === enabled) return;
+    this.transparentHalo = enabled;
+    try {
+      window.localStorage?.setItem('apex_transparent_halo', enabled ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    this.syncPlayerCockpitVisibility();
+    this.emitSnapshot(true);
+  }
+
+  public toggleTransparentHalo(): void {
+    this.setTransparentHalo(!this.transparentHalo);
+  }
+
+  public setMinimalHud(enabled: boolean): void {
+    if (this.minimalHud === enabled) return;
+    this.minimalHud = enabled;
+    this.emitSnapshot(true);
+  }
+
+  public toggleMinimalHud(): void {
+    this.setMinimalHud(!this.minimalHud);
+  }
+
+  public setShowroomFocus(focus: ShowroomFocus): void {
+    this.showroomLastInteractTime = this.elapsed;
+    if (focus === 'wheels') {
+      this.showroomTargetYaw = 1.18;
+      this.showroomTargetPitch = 0.14;
+      this.showroomTargetDist = 3.7;
+      this.showroomTargetLookZ = 1.25;
+      this.showroomTargetLookY = 0.36;
+    } else if (focus === 'cockpit') {
+      this.showroomTargetYaw = 2.48;
+      this.showroomTargetPitch = 0.54;
+      this.showroomTargetDist = 3.5;
+      this.showroomTargetLookZ = 0.15;
+      this.showroomTargetLookY = 0.68;
+    } else if (focus === 'grid') {
+      this.showroomTargetYaw = 2.86;
+      this.showroomTargetPitch = 0.34;
+      this.showroomTargetDist = 10.6;
+      this.showroomTargetLookZ = 8.5;
+      this.showroomTargetLookY = 1.05;
+    } else {
+      // Dramatic 3/4 front hero showroom angle
+      this.showroomTargetYaw = 0.62;
+      this.showroomTargetPitch = 0.24;
+      this.showroomTargetDist = 5.9;
+      this.showroomTargetLookZ = 0.35;
+      this.showroomTargetLookY = 0.56;
+    }
   }
 
   public toggleMuted(): void {
@@ -1613,6 +1998,7 @@ export class ApexRaceEngine {
     if (this.series === series) return;
     this.series = series;
     this.rebuildAllCarRigs();
+    if (this.session.phase === 'title') this.setShowroomFocus('hero');
     this.emitSnapshot(true);
   }
 
@@ -1622,6 +2008,7 @@ export class ApexRaceEngine {
       this.playerPhysics.tireCompound = compound;
     }
     applyTireCompoundToCarRig(this.playerRig, compound);
+    if (this.session.phase === 'title') this.setShowroomFocus('wheels');
     this.emitSnapshot(true);
   }
 
@@ -1675,6 +2062,7 @@ export class ApexRaceEngine {
         volumetricFloodCones: cfg.volumetricFloodCones,
         quality: this.graphicsQuality,
         isMobile: this.isMobileGpu,
+        models: this.worldModels,
       }
     );
     this.scenery.setTrackWetness(this.graphicsTuning.trackWetness ?? 0);
@@ -1780,6 +2168,7 @@ export class ApexRaceEngine {
       }
     }
     this.syncCarMeshes();
+    if (this.session.phase === 'title') this.setShowroomFocus('hero');
     this.emitSnapshot(true);
   }
 
@@ -1817,12 +2206,14 @@ export class ApexRaceEngine {
           volumetricFloodCones: gfxCfg.volumetricFloodCones,
           quality: this.graphicsQuality,
           isMobile: this.isMobileGpu,
+          models: this.worldModels,
         }
       );
       this.scenery.setTrackWetness(this.graphicsTuning.trackWetness ?? 0);
 
       this.applyLighting(nextCatalog.defaultLighting);
       this.resetGridState(this.session.phase === 'title' ? 'title' : 'countdown');
+      if (this.session.phase === 'title') this.setShowroomFocus('grid');
       this.precompileSceneShaders();
       this.loadingTrack = false;
       this.emitSnapshot(true);
@@ -1945,8 +2336,12 @@ export class ApexRaceEngine {
       lighting: this.lighting,
       graphicsQuality: this.graphicsQuality,
       cameraMode: this.cameraMode,
+      baseFov: this.baseFov,
+      transparentHalo: this.transparentHalo,
+      minimalHud: this.minimalHud,
       muted: this.audio.isMuted(),
       modelLoaded: this.modelLoaded,
+      worldModelsLoaded: this.worldModelsLoaded,
       loadingTrack: this.loadingTrack,
       aiDifficulty: this.aiDifficulty,
 
@@ -2033,6 +2428,14 @@ export class ApexRaceEngine {
       ) {
         this.togglePause();
       }
+    } else if (e.code === 'KeyC') {
+      this.toggleCameraMode();
+    } else if (e.code === 'BracketLeft') {
+      this.adjustBaseFov(-2);
+    } else if (e.code === 'BracketRight') {
+      this.adjustBaseFov(2);
+    } else if (e.code === 'KeyH') {
+      this.toggleMinimalHud();
     } else if (e.code === 'KeyM') {
       this.toggleMuted();
     } else if (e.code === 'KeyR' && this.session.phase !== 'countdown') {
@@ -2044,8 +2447,45 @@ export class ApexRaceEngine {
     this.keys.delete(e.code);
   };
 
+  private handlePointerDown = (e: PointerEvent): void => {
+    if (this.session.phase !== 'title') return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    this.showroomDragging = true;
+    this.showroomLastX = e.clientX;
+    this.showroomLastY = e.clientY;
+    this.showroomLastInteractTime = this.elapsed;
+  };
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (!this.showroomDragging || this.session.phase !== 'title') return;
+    const dx = e.clientX - this.showroomLastX;
+    const dy = e.clientY - this.showroomLastY;
+    this.showroomLastX = e.clientX;
+    this.showroomLastY = e.clientY;
+    this.showroomTargetYaw -= dx * 0.0075;
+    this.showroomTargetPitch = Math.max(
+      0.06,
+      Math.min(1.12, this.showroomTargetPitch + dy * 0.0055)
+    );
+    this.showroomLastInteractTime = this.elapsed;
+  };
+
+  private handlePointerUp = (): void => {
+    this.showroomDragging = false;
+  };
+
+  private handleWheel = (e: WheelEvent): void => {
+    if (this.session.phase !== 'title') return;
+    this.showroomTargetDist = Math.max(
+      3.1,
+      Math.min(14.5, this.showroomTargetDist + e.deltaY * 0.0045)
+    );
+    this.showroomLastInteractTime = this.elapsed;
+  };
+
   private handleBlur = (): void => {
     this.keys.clear();
+    this.showroomDragging = false;
     this.touchInputs = { throttle: 0, brake: 0, steer: 0, ers: false };
     this.audio.silenceEngine();
   };
@@ -2061,9 +2501,13 @@ export class ApexRaceEngine {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleBlur);
+    window.addEventListener('pointermove', this.handlePointerMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
     document.addEventListener('visibilitychange', this.handleVisibility);
 
     const canvas = this.renderer.domElement;
+    canvas.addEventListener('pointerdown', this.handlePointerDown);
+    canvas.addEventListener('wheel', this.handleWheel, { passive: true });
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
     canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
   }
@@ -2919,6 +3363,27 @@ export class ApexRaceEngine {
       this.updateCamera(dt);
       this.particles.update(dt, this.camera.position);
 
+      // Update live 3D steering wheel OLED display at ~20Hz inside Cockpit/Helmet POV
+      if (this.session.phase === 'countdown' || this.session.phase === 'racing') {
+        this.oledUpdateAccum += dt;
+        if (this.oledUpdateAccum >= 0.05) {
+          this.oledUpdateAccum = 0;
+          const p = this.playerPhysics;
+          this.playerRig.updateSteeringWheelOled({
+            speedKmh: Math.abs(p.speedMs) * 3.6,
+            gear: p.gear,
+            rpmNorm: p.rpmNorm,
+            ersBattery: p.ersBattery / 100,
+            ersActive: p.ersActive,
+            drsActive: p.drsActive,
+            inDrsZone: p.inDrsZone,
+            tireCompound: p.tireCompound,
+            tireHealth: p.tireHealth / 100,
+            lapTimeSec: this.session.currentLapTimeSec,
+          });
+        }
+      }
+
       const speedNorm =
         this.session.phase === 'racing'
           ? Math.min(1, Math.max(0, (Math.abs(this.playerPhysics.speedMs) - 38) / 56))
@@ -2952,6 +3417,7 @@ export class ApexRaceEngine {
         sunDir,
         this.scene.background as THREE.Color
       );
+      this.updateRearViewMirror();
       this.postFx.update(
         speedNorm,
         boostActive,
@@ -3011,12 +3477,18 @@ export class ApexRaceEngine {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
     document.removeEventListener('visibilitychange', this.handleVisibility);
 
     const canvas = this.renderer.domElement;
+    canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    canvas.removeEventListener('wheel', this.handleWheel);
     canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
+    this.rearMirrorTarget?.dispose();
+    this.rearMirrorTarget = null;
     this.audio.dispose();
     this.postFx.dispose();
     this.envMapCache.forEach((tex) => tex.dispose());
