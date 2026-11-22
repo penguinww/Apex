@@ -5,13 +5,22 @@ import {
   enhanceAsphaltMaterial,
   enhanceKerbMaterial,
   enhanceTerrainMaterial,
+  type AsphaltShaderUniforms,
 } from './shaders';
-import { createDynamicGantryBanner, type ProceduralTextureSet } from './textures';
+import {
+  createDynamicGantryBanner,
+  createFiaRunoffStripeTexture,
+  createRegionKerbTexture,
+  loadExternalAsphaltPbrAsync,
+  type ProceduralTextureSet,
+} from './textures';
 import {
   getTrackBounds,
   sampleAt,
+  subdivideTrackSamples,
   wrapU,
   type TrackData,
+  type TrackSample,
 } from './track';
 import { buildCircuitLandmarks } from './landmarks';
 import type { TrackCatalogEntry } from './tracksCatalog';
@@ -19,6 +28,8 @@ import type { TrackCatalogEntry } from './tracksCatalog';
 export interface SceneryBuildOptions {
   sceneryShadows?: boolean;
   volumetricFloodCones?: boolean;
+  quality?: 'medium' | 'high' | 'ultra';
+  isMobile?: boolean;
 }
 
 export interface SceneryRig {
@@ -26,13 +37,19 @@ export interface SceneryRig {
   floodlightPositions: Array<{ x: number; y: number; z: number }>;
   setStartLights: (redCount: number, isGreen: boolean) => void;
   setFloodlights: (intensity: number) => void;
+  setTrackWetness: (wetness: number) => void;
   update: (elapsed: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => void;
   dispose: () => void;
 }
 
+function bankedY(s: TrackSample, lat: number, yOffset: number): number {
+  const bank = s.bank ?? 0;
+  return s.y + (bank !== 0 ? lat * Math.sin(bank) : 0) + yOffset;
+}
+
 function buildTrackStrip(
   parent: THREE.Group,
-  track: TrackData,
+  samples: TrackSample[],
   halfFrom: number,
   halfTo: number,
   yOffset: number,
@@ -40,7 +57,6 @@ function buildTrackStrip(
   vRepeat: number,
   receiveShadow: boolean
 ): THREE.Mesh {
-  const samples = track.samples;
   const n = samples.length;
   const posArr: number[] = [];
   const uvArr: number[] = [];
@@ -52,8 +68,9 @@ function buildTrackStrip(
     const az = s.z + s.rz * halfFrom;
     const bx = s.x + s.rx * halfTo;
     const bz = s.z + s.rz * halfTo;
-    const y = s.y + yOffset;
-    posArr.push(ax, y, az, bx, y, bz);
+    const ay = bankedY(s, halfFrom, yOffset);
+    const by = bankedY(s, halfTo, yOffset);
+    posArr.push(ax, ay, az, bx, by, bz);
     const v = (i / n) * vRepeat;
     uvArr.push(0, v, 1, v);
     if (i < n) {
@@ -75,19 +92,18 @@ function buildTrackStrip(
 }
 
 /**
- * Builds a 3D beveled FIA serrated kerb strip with a 4-vertex cross-section:
+ * Builds a 3D beveled FIA serrated kerb strip with a 4-vertex cross-section following track banking:
  * inner trackside base -> slanted inner bevel ramp -> elevated serrated crown -> outer step drop.
  */
 function buildBeveledKerbStrip(
   parent: THREE.Group,
-  track: TrackData,
+  samples: TrackSample[],
   innerLat: number,
   outerLat: number,
   mat: THREE.Material,
   vRepeat: number,
   receiveShadow: boolean
 ): THREE.Mesh {
-  const samples = track.samples;
   const n = samples.length;
   const posArr: number[] = [];
   const uvArr: number[] = [];
@@ -101,8 +117,8 @@ function buildBeveledKerbStrip(
   const l2 = l0 + (l3 - l0) * (leftToRight ? 0.86 : 0.74);
 
   const y0 = leftToRight ? 0.008 : 0.004;
-  const y1 = leftToRight ? 0.068 : 0.056;
-  const y2 = leftToRight ? 0.056 : 0.068;
+  const y1 = leftToRight ? 0.072 : 0.058;
+  const y2 = leftToRight ? 0.058 : 0.072;
   const y3 = leftToRight ? 0.004 : 0.008;
 
   for (let i = 0; i <= n; i++) {
@@ -110,16 +126,16 @@ function buildBeveledKerbStrip(
     const v = (i / n) * vRepeat;
     posArr.push(
       s.x + s.rx * l0,
-      s.y + y0,
+      bankedY(s, l0, y0),
       s.z + s.rz * l0,
       s.x + s.rx * l1,
-      s.y + y1,
+      bankedY(s, l1, y1),
       s.z + s.rz * l1,
       s.x + s.rx * l2,
-      s.y + y2,
+      bankedY(s, l2, y2),
       s.z + s.rz * l2,
       s.x + s.rx * l3,
-      s.y + y3,
+      bankedY(s, l3, y3),
       s.z + s.rz * l3
     );
     uvArr.push(0, v, 0.25, v, 0.85, v, 1, v);
@@ -145,6 +161,232 @@ function buildBeveledKerbStrip(
   mesh.receiveShadow = receiveShadow;
   parent.add(mesh);
   return mesh;
+}
+
+/**
+ * Builds an elevation-blended polar terrain heightfield around the track so hilly tracks
+ * (Spa, Austria, COTA, Interlagos, Suzuka, Monaco) flow naturally into surrounding hills/dunes
+ * while guaranteeing zero terrain poke-through beneath the circuit roadbed.
+ */
+function buildSculptedTerrainGeometry(
+  track: TrackData,
+  catalog: TrackCatalogEntry,
+  bounds: ReturnType<typeof getTrackBounds>,
+  groundRadius: number,
+  baseGroundY: number,
+  isLowDetail: boolean
+): THREE.BufferGeometry {
+  const radialRings = isLowDetail ? 14 : 26;
+  const angularSegs = isLowDetail ? 44 : 68;
+  const samples = track.samples;
+  const n = samples.length;
+  const stride = 2;
+
+  const isHillyBiome =
+    catalog.slug === 'spa' ||
+    catalog.slug === 'red-bull-ring' ||
+    catalog.slug === 'cota' ||
+    catalog.slug === 'suzuka' ||
+    catalog.slug === 'interlagos' ||
+    catalog.slug === 'barcelona' ||
+    catalog.slug === 'hungaroring' ||
+    catalog.slug === 'sepang' ||
+    catalog.slug === 'monaco';
+  const isDuneBiome =
+    catalog.slug === 'zandvoort' ||
+    catalog.slug === 'bahrain' ||
+    catalog.slug === 'lusail';
+  const hillAmp = catalog.hasHarborWater
+    ? catalog.slug === 'monaco'
+      ? 14
+      : 1.5
+    : isHillyBiome
+    ? 22
+    : isDuneBiome
+    ? 9.5
+    : catalog.hasStreetWalls
+    ? 1.2
+    : 6.5;
+
+  const evalHeight = (wx: number, wz: number, rNorm: number): number => {
+    let minD2 = Infinity;
+    let nearY = baseGroundY;
+    for (let i = 0; i < n; i += stride) {
+      const s = samples[i];
+      const dx = wx - s.x;
+      const dz = wz - s.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < minD2) {
+        minD2 = d2;
+        nearY = s.y;
+      }
+    }
+    const dist = Math.sqrt(minD2);
+    const roadFloorY = Math.min(nearY - 0.42, baseGroundY + Math.max(0, nearY - baseGroundY) - 0.42);
+    if (dist <= 38) {
+      return roadFloorY;
+    }
+
+    // Smooth blend from track elevation out to sculpted landscape hills/dunes
+    const blend = Math.min(1, (dist - 38) / 140);
+    const smoothB = blend * blend * (3 - 2 * blend);
+    // Fade terrain smoothly to baseGroundY at harbor shoreline edge so water meets land seamlessly
+    const shoreFade = catalog.hasHarborWater ? Math.max(0, 1 - Math.max(0, rNorm - 0.72) / 0.28) : 1.0;
+
+    const undul =
+      (Math.sin(wx * 0.0052 + catalog.round) * Math.cos(wz * 0.0048 - catalog.round * 0.4) * 0.55 +
+        Math.sin((wx + wz) * 0.0095) * 0.3 +
+        Math.cos((wx - wz) * 0.0031) * 0.15 +
+        0.45) *
+      hillAmp *
+      shoreFade;
+
+    const outerTargetY = baseGroundY + Math.max(-1.2, undul);
+    return roadFloorY * (1 - smoothB) + outerTargetY * smoothB;
+  };
+
+  const pos: number[] = [];
+  const uv: number[] = [];
+  const idx: number[] = [];
+
+  // Center vertex (index 0)
+  const cy = evalHeight(bounds.centerX, bounds.centerZ, 0);
+  pos.push(0, cy - baseGroundY, 0);
+  uv.push(0.5, 0.5);
+
+  const uvScale = 1 / Math.max(600, groundRadius * 0.045);
+
+  for (let r = 1; r <= radialRings; r++) {
+    // Non-linear radial spacing puts higher triangle density near the circuit footprint!
+    const t = r / radialRings;
+    const rNorm = Math.pow(t, 1.48);
+    const rad = rNorm * groundRadius;
+    for (let a = 0; a <= angularSegs; a++) {
+      const ang = (a / angularSegs) * Math.PI * 2;
+      const lx = Math.cos(ang) * rad;
+      const lz = Math.sin(ang) * rad;
+      const ly = evalHeight(bounds.centerX + lx, bounds.centerZ + lz, rNorm) - baseGroundY;
+      pos.push(lx, ly, lz);
+      uv.push(0.5 + lx * uvScale, 0.5 + lz * uvScale);
+    }
+  }
+
+  const ringStride = angularSegs + 1;
+  // Inner fan triangles (counter-clockwise upward normals: center -> a+1 -> a)
+  for (let a = 0; a < angularSegs; a++) {
+    idx.push(0, 1 + a + 1, 1 + a);
+  }
+  // Concentric quad rings
+  for (let r = 1; r < radialRings; r++) {
+    const row0 = 1 + (r - 1) * ringStride;
+    const row1 = 1 + r * ringStride;
+    for (let a = 0; a < angularSegs; a++) {
+      const i00 = row0 + a;
+      const i01 = row0 + a + 1;
+      const i10 = row1 + a;
+      const i11 = row1 + a + 1;
+      idx.push(i00, i01, i10, i01, i11, i10);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Creates a single merged BufferGeometry for a multi-frond arching tropical palm crown (7 curved fronds),
+ * replacing inverted cones while still rendering all circuit palms in 1 single InstancedMesh draw call.
+ */
+function createPalmCrownGeometry(): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const uv: number[] = [];
+  const idx: number[] = [];
+  const fronds = 7;
+  let vertBase = 0;
+
+  for (let f = 0; f < fronds; f++) {
+    const az = (f / fronds) * Math.PI * 2 + (f % 2) * 0.16;
+    const cosA = Math.cos(az);
+    const sinA = Math.sin(az);
+    const rightX = -sinA;
+    const rightZ = cosA;
+    const droopScale = 0.85 + (f % 3) * 0.14;
+    const segs = 4;
+
+    for (let s = 0; s <= segs; s++) {
+      const t = s / segs;
+      const dist = t * 4.2 * droopScale;
+      const height = 0.9 * Math.sin(t * Math.PI * 0.78) - t * t * 1.45;
+      const halfW = (0.18 + Math.sin(t * Math.PI) * 0.62) * (1 - t * 0.25);
+
+      const cx = cosA * dist;
+      const cz = sinA * dist;
+      const lx = cx - rightX * halfW;
+      const lz = cz - rightZ * halfW;
+      const rx = cx + rightX * halfW;
+      const rz = cz + rightZ * halfW;
+
+      pos.push(lx, height - 0.12, lz, cx, height + 0.08, cz, rx, height - 0.12, rz);
+      uv.push(0, t, 0.5, t, 1, t);
+
+      if (s < segs) {
+        const k = vertBase + s * 3;
+        idx.push(k, k + 1, k + 3, k + 1, k + 4, k + 3);
+        idx.push(k + 1, k + 2, k + 4, k + 2, k + 5, k + 4);
+      }
+    }
+    vertBase += (segs + 1) * 3;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Creates a single merged 3-tier sculpted alpine conifer geometry (layered pine boughs in 1 draw call).
+ */
+function createLayeredPineGeometry(): THREE.BufferGeometry {
+  const tiers = [
+    { rBot: 2.9, yBot: -4.2, yTop: -0.4 },
+    { rBot: 2.35, yBot: -1.8, yTop: 1.9 },
+    { rBot: 1.65, yBot: 0.6, yTop: 4.6 },
+  ];
+  const radial = 8;
+  const pos: number[] = [];
+  const uv: number[] = [];
+  const idx: number[] = [];
+  let vBase = 0;
+
+  for (const tier of tiers) {
+    // Apex vertex
+    pos.push(0, tier.yTop, 0);
+    uv.push(0.5, 1);
+    for (let s = 0; s <= radial; s++) {
+      const ang = (s / radial) * Math.PI * 2;
+      const jitter = 0.92 + ((s * 3) % 2) * 0.14;
+      pos.push(Math.cos(ang) * tier.rBot * jitter, tier.yBot, Math.sin(ang) * tier.rBot * jitter);
+      uv.push(s / radial, 0);
+    }
+    for (let s = 0; s < radial; s++) {
+      idx.push(vBase, vBase + 1 + s + 1, vBase + 1 + s);
+    }
+    vBase += radial + 2;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
 }
 
 function buildPitLaneRibbon(
@@ -226,6 +468,9 @@ export function buildTrackScenery(
   group.name = `Scenery_${catalog.slug}`;
   scene.add(group);
 
+  const isMobile = options.isMobile ?? false;
+  const quality = options.quality ?? (isMobile ? 'medium' : 'high');
+  const isLowDetail = isSoftwareGl || isMobile || quality === 'medium';
   const castSceneryShadows = !isSoftwareGl && (options.sceneryShadows ?? true);
   const enableVolumetricFloods = !isSoftwareGl && (options.volumetricFloodCones ?? true);
 
@@ -233,10 +478,14 @@ export function buildTrackScenery(
   const dummy = new THREE.Object3D();
   const floodlightPositions: Array<{ x: number; y: number; z: number }> = [];
   let updateWater: ((time: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => void) | null = null;
+  let asphaltUniforms: AsphaltShaderUniforms | null = null;
 
   const bounds = getTrackBounds(track);
   const samples = track.samples;
   const nSeg = samples.length;
+  // Subdivide track ribbon 2x (880 rings) on desktop High/Ultra for ultra-smooth banked turns; 440 on Medium/Mobile
+  const meshSamples = subdivideTrackSamples(track, isLowDetail ? 1 : 2);
+  const meshNSeg = meshSamples.length;
   const trackLen = track.trackLength;
   const halfW = track.halfWidth;
   const kerbOuter = track.kerbOuter;
@@ -249,7 +498,7 @@ export function buildTrackScenery(
 
   const GROUND_Y = bounds.minY - 0.38;
 
-  // 1. Ground Terrain matched to track location biome
+  // 1. Elevation-Blended Sculpted Biome Terrain Heightfield
   const groundTex = isStreet
     ? textures.urbanPlazaAlbedo
     : isDesert
@@ -273,8 +522,14 @@ export function buildTrackScenery(
     enhanceTerrainMaterial(groundMat, isStreet ? 'urban' : isDesert ? 'sand' : 'grass');
   }
   const groundRadius = catalog.hasHarborWater ? waterInner + 4 : 4400;
-  const groundGeo = new THREE.CircleGeometry(groundRadius, 56);
-  groundGeo.rotateX(-Math.PI / 2);
+  const groundGeo = buildSculptedTerrainGeometry(
+    track,
+    catalog,
+    bounds,
+    groundRadius,
+    GROUND_Y,
+    isLowDetail
+  );
   const ground = new THREE.Mesh(groundGeo, groundMat);
   ground.position.set(bounds.centerX, GROUND_Y, bounds.centerZ);
   ground.receiveShadow = true;
@@ -305,31 +560,31 @@ export function buildTrackScenery(
     }
   }
 
-  // Smooth verge embankments connecting track outer edge down to GROUND_Y
+  // Smooth banked verge embankments connecting track outer edge cleanly down to sculpted ground
   const vergeInner = isStreet ? kerbOuter + 1.15 : track.barrierOffset + 0.1;
   const vergeOuter = isStreet ? vergeInner + 10.5 : vergeInner + 14.5;
   const buildVergeEmbankment = (sideSign: -1 | 1): THREE.Mesh => {
     const posArr: number[] = [];
     const uvArr: number[] = [];
     const idxArr: number[] = [];
-    for (let i = 0; i <= nSeg; i++) {
-      const s = samples[i % nSeg];
+    for (let i = 0; i <= meshNSeg; i++) {
+      const s = meshSamples[i % meshNSeg];
       const inner = sideSign * vergeInner;
       const outer = sideSign * vergeOuter;
       const ax = s.x + s.rx * inner;
       const az = s.z + s.rz * inner;
       const bx = s.x + s.rx * outer;
       const bz = s.z + s.rz * outer;
-      const ay = s.y - 0.025;
-      const by = GROUND_Y;
+      const ay = bankedY(s, inner, -0.025);
+      const by = Math.min(s.y - 0.44, GROUND_Y + Math.max(0, s.y - GROUND_Y) - 0.44);
       if (sideSign < 0) {
         posArr.push(bx, by, bz, ax, ay, az);
       } else {
         posArr.push(ax, ay, az, bx, by, bz);
       }
-      const v = (i / nSeg) * Math.round(trackLen / 35);
+      const v = (i / meshNSeg) * Math.round(trackLen / 35);
       uvArr.push(0, v, 1, v);
-      if (i < nSeg) {
+      if (i < meshNSeg) {
         const k = i * 2;
         idxArr.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
       }
@@ -348,7 +603,7 @@ export function buildTrackScenery(
   const rightVerge = buildVergeEmbankment(1);
   disposables.push(leftVerge.geometry, rightVerge.geometry);
 
-  // 2. Track Surface (Fine-grained Dark-Grey Matte Asphalt + High-Frequency UV Tiling + Matte Kerbs)
+  // 2. Banked High-Res Track Surface + 1K CC0 Asphalt PBR Maps + Regional Kerbs & 3D Sausage Kerbs
   const asphaltURepeat = Math.max(4, Math.round((halfW * 2) / 3.0));
   const asphaltVRepeat = Math.max(350, Math.round(trackLen / 6));
   textures.asphaltAlbedo.wrapS = textures.asphaltAlbedo.wrapT = THREE.RepeatWrapping;
@@ -364,16 +619,32 @@ export function buildTrackScenery(
     color: 0x2a2d32,
     map: textures.asphaltAlbedo,
     normalMap: isSoftwareGl ? null : textures.asphaltNormal,
-    normalScale: new THREE.Vector2(0.90, 0.90),
+    normalScale: new THREE.Vector2(0.9, 0.9),
     bumpMap: isSoftwareGl ? textures.asphaltBump : null,
     bumpScale: 0.02,
     roughnessMap: textures.asphaltRoughness,
     roughness: 0.88,
     metalness: 0.05,
-    envMapIntensity: 0.30,
+    envMapIntensity: 0.3,
   });
-  enhanceAsphaltMaterial(asphaltMat);
-  const asphaltMesh = buildTrackStrip(group, track, -halfW, halfW, 0, asphaltMat, asphaltVRepeat, true);
+  asphaltUniforms = enhanceAsphaltMaterial(asphaltMat, 0.0);
+  loadExternalAsphaltPbrAsync(
+    asphaltMat,
+    asphaltURepeat,
+    isLowDetail ? 4 : 16,
+    disposables,
+    isMobile || isSoftwareGl
+  );
+  const asphaltMesh = buildTrackStrip(
+    group,
+    meshSamples,
+    -halfW,
+    halfW,
+    0,
+    asphaltMat,
+    asphaltVRepeat,
+    true
+  );
   disposables.push(asphaltMesh.geometry, asphaltMat);
 
   const lineMat = new THREE.MeshStandardMaterial({
@@ -385,20 +656,46 @@ export function buildTrackScenery(
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
-  const leftLine = buildTrackStrip(group, track, -(halfW + 0.28), -halfW, 0.024, lineMat, 1, true);
-  const rightLine = buildTrackStrip(group, track, halfW, halfW + 0.28, 0.024, lineMat, 1, true);
+  const leftLine = buildTrackStrip(
+    group,
+    meshSamples,
+    -(halfW + 0.28),
+    -halfW,
+    0.024,
+    lineMat,
+    1,
+    true
+  );
+  const rightLine = buildTrackStrip(
+    group,
+    meshSamples,
+    halfW,
+    halfW + 0.28,
+    0.024,
+    lineMat,
+    1,
+    true
+  );
   disposables.push(leftLine.geometry, rightLine.geometry, lineMat);
+
+  // Circuit-authentic regional kerb colors (Black/White Silverstone, Red/Yellow Spa, Tricolore Monza, Orange/White Zandvoort, etc.)
+  let kerbMap: THREE.Texture = textures.kerbAlbedo;
+  if (typeof document !== 'undefined' && track.kerbColors && track.kerbColors.length >= 2) {
+    const regionKerbTex = createRegionKerbTexture(track.kerbColors, isLowDetail ? 4 : 16);
+    disposables.push(regionKerbTex);
+    kerbMap = regionKerbTex;
+  }
 
   const kerbMat = new THREE.MeshStandardMaterial({
     color: 0xeaecef,
-    map: textures.kerbAlbedo,
+    map: kerbMap,
     normalMap: isSoftwareGl ? null : textures.kerbNormal,
     normalScale: new THREE.Vector2(0.95, 0.95),
     bumpMap: isSoftwareGl ? textures.kerbBump : null,
     bumpScale: 0.04,
     roughness: 0.75,
     metalness: 0.02,
-    envMapIntensity: 0.40,
+    envMapIntensity: 0.4,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -407,30 +704,170 @@ export function buildTrackScenery(
     enhanceKerbMaterial(kerbMat);
   }
   const kerbTiles = Math.max(180, Math.round(trackLen / 14));
-  const leftKerb = buildBeveledKerbStrip(group, track, -(halfW + 0.28), -kerbOuter, kerbMat, kerbTiles, true);
-  const rightKerb = buildBeveledKerbStrip(group, track, halfW + 0.28, kerbOuter, kerbMat, kerbTiles, true);
+  const leftKerb = buildBeveledKerbStrip(
+    group,
+    meshSamples,
+    -(halfW + 0.28),
+    -kerbOuter,
+    kerbMat,
+    kerbTiles,
+    true
+  );
+  const rightKerb = buildBeveledKerbStrip(
+    group,
+    meshSamples,
+    halfW + 0.28,
+    kerbOuter,
+    kerbMat,
+    kerbTiles,
+    true
+  );
   disposables.push(leftKerb.geometry, rightKerb.geometry, kerbMat);
 
-  if (isStreet) {
-    // Street Kit: narrow paved concrete apron right up to close barrier wall (NO gravel run-off!)
+  // 3D Instanced FIA Yellow/Orange Apex Sausage Kerbs on tight chicane/hairpin apexes (kerbL/R === 3)
+  {
+    const sausagePositions: Array<{ x: number; y: number; z: number; heading: number; bank: number }> = [];
+    for (let i = 0; i < nSeg; i++) {
+      const s = samples[i];
+      if (s.kerbL === 3) {
+        const lat = -(halfW + 0.95);
+        sausagePositions.push({
+          x: s.x + s.rx * lat,
+          y: bankedY(s, lat, 0.075),
+          z: s.z + s.rz * lat,
+          heading: Math.atan2(s.tx, s.tz),
+          bank: s.bank ?? 0,
+        });
+      }
+      if (s.kerbR === 3) {
+        const lat = halfW + 0.95;
+        sausagePositions.push({
+          x: s.x + s.rx * lat,
+          y: bankedY(s, lat, 0.075),
+          z: s.z + s.rz * lat,
+          heading: Math.atan2(s.tx, s.tz),
+          bank: s.bank ?? 0,
+        });
+      }
+    }
+    if (sausagePositions.length > 0) {
+      const sausageGeo = new THREE.CylinderGeometry(0.18, 0.22, 3.6, 8);
+      sausageGeo.rotateX(Math.PI / 2);
+      sausageGeo.scale(1.2, 0.45, 1.0);
+      const sausageMat = new THREE.MeshStandardMaterial({
+        color: 0xf59e0b,
+        roughness: 0.46,
+        metalness: 0.05,
+      });
+      const sausages = new THREE.InstancedMesh(sausageGeo, sausageMat, sausagePositions.length);
+      sausages.receiveShadow = true;
+      for (let i = 0; i < sausagePositions.length; i++) {
+        const sp = sausagePositions[i];
+        dummy.position.set(sp.x, sp.y, sp.z);
+        dummy.rotation.set(0, sp.heading, sp.bank);
+        dummy.scale.setScalar(1);
+        dummy.updateMatrix();
+        sausages.setMatrixAt(i, dummy.matrix);
+      }
+      sausages.instanceMatrix.needsUpdate = true;
+      sausages.computeBoundingSphere();
+      group.add(sausages);
+      disposables.push(sausageGeo, sausageMat);
+    }
+  }
+
+  // Painted DRS Activation Lines & Official FIA Sector 1 / Sector 2 Tarmac Lines
+  {
+    const markingGeo = new THREE.PlaneGeometry(halfW * 2, 0.42);
+    markingGeo.rotateX(-Math.PI / 2);
+    const drsLineMat = new THREE.MeshBasicMaterial({
+      color: 0x38ef7d,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    const sectorLineMat = new THREE.MeshBasicMaterial({
+      color: 0xf8fafc,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+
+    const drsList = track.drsZones ?? [];
+    for (let d = 0; d < drsList.length; d++) {
+      const ds = sampleAt(drsList[d].startU, track);
+      const line = new THREE.Mesh(markingGeo, drsLineMat);
+      line.position.set(ds.x, ds.y + 0.032, ds.z);
+      line.rotation.set(0, Math.atan2(ds.tx, ds.tz), ds.bank ?? 0);
+      group.add(line);
+    }
+    const secList = track.sectors ?? [0.33, 0.67];
+    for (let si = 0; si < secList.length; si++) {
+      const ss = sampleAt(secList[si], track);
+      const line = new THREE.Mesh(markingGeo, sectorLineMat);
+      line.position.set(ss.x, ss.y + 0.032, ss.z);
+      line.rotation.set(0, Math.atan2(ss.tx, ss.tz), ss.bank ?? 0);
+      group.add(line);
+    }
+    disposables.push(markingGeo, drsLineMat, sectorLineMat);
+  }
+
+  // Run-off zones: street concrete apron, FIA high-friction painted stripe tarmac, or classic gravel trap
+  const runoffStyle = track.runoffStyle ?? (isStreet ? 'street_concrete' : 'gravel');
+  if (isStreet || runoffStyle === 'street_concrete') {
     const apronMat = new THREE.MeshStandardMaterial({
       color: 0x4b515a,
       roughness: 0.92,
     });
-    const leftApron = buildTrackStrip(group, track, -(kerbOuter + 1.15), -kerbOuter, -0.01, apronMat, 1, true);
-    const rightApron = buildTrackStrip(group, track, kerbOuter, kerbOuter + 1.15, -0.01, apronMat, 1, true);
+    const leftApron = buildTrackStrip(
+      group,
+      meshSamples,
+      -(kerbOuter + 1.15),
+      -kerbOuter,
+      -0.01,
+      apronMat,
+      1,
+      true
+    );
+    const rightApron = buildTrackStrip(
+      group,
+      meshSamples,
+      kerbOuter,
+      kerbOuter + 1.15,
+      -0.01,
+      apronMat,
+      1,
+      true
+    );
     disposables.push(leftApron.geometry, rightApron.geometry, apronMat);
   } else {
-    // Permanent Kit: gravel / paved run-off zone
+    let runoffMap: THREE.Texture = textures.gravelAlbedo;
+    let runoffColor = isDesert ? 0xd9c7aa : 0xffffff;
+    let runoffRough = 0.98;
+    if (
+      typeof document !== 'undefined' &&
+      (runoffStyle === 'fia_blue' || runoffStyle === 'fia_red' || runoffStyle === 'fia_teal')
+    ) {
+      const palette: [string, string] =
+        runoffStyle === 'fia_teal'
+          ? ['#0c4a6e', '#06b6d4']
+          : runoffStyle === 'fia_red'
+          ? ['#3f3f46', '#dc2626']
+          : ['#1e3a8a', '#3b82f6'];
+      const stripeTex = createFiaRunoffStripeTexture(palette[0], palette[1], isLowDetail ? 4 : 12);
+      disposables.push(stripeTex);
+      runoffMap = stripeTex;
+      runoffColor = 0xdbe2ea;
+      runoffRough = 0.86;
+    }
+
     const gravelMat = new THREE.MeshStandardMaterial({
-      color: isDesert ? 0xd9c7aa : 0xffffff,
-      map: textures.gravelAlbedo,
-      roughness: 0.98,
+      color: runoffColor,
+      map: runoffMap,
+      roughness: runoffRough,
     });
     const runoffTiles = Math.max(120, Math.round(trackLen / 22));
     const leftGravel = buildTrackStrip(
       group,
-      track,
+      meshSamples,
       -(track.barrierOffset + 0.1),
       -kerbOuter,
       -0.02,
@@ -440,7 +877,7 @@ export function buildTrackScenery(
     );
     const rightGravel = buildTrackStrip(
       group,
-      track,
+      meshSamples,
       kerbOuter,
       track.barrierOffset + 0.1,
       -0.02,
@@ -451,9 +888,30 @@ export function buildTrackScenery(
     disposables.push(leftGravel.geometry, rightGravel.geometry, gravelMat);
   }
 
-  // Parallel Pit Lane Ribbon
+  // Parallel Pit Lane Ribbon + Pit Entry / Exit 80 km/h FIA Speed-Limit Boards
   const pitMesh = buildPitLaneRibbon(group, track, asphaltMat);
   if (pitMesh) disposables.push(pitMesh.geometry);
+  if (typeof document !== 'undefined' && track.pitLane && track.pitLane.length >= 10) {
+    const pitBoardGeo = new THREE.BoxGeometry(1.4, 1.4, 0.16);
+    const pitPostGeo = new THREE.CylinderGeometry(0.06, 0.06, 2.2, 6);
+    const pitPostMat = new THREE.MeshStandardMaterial({ color: 0x262c34, roughness: 0.45, metalness: 0.7 });
+    const pit80Tex = createBoardTexture('80', '#f8fafc', '#dc2626');
+    const pit80Mat = new THREE.MeshStandardMaterial({ map: pit80Tex, roughness: 0.45 });
+    const pStart = track.pitLane[Math.min(5, track.pitLane.length - 1)];
+    const pEnd = track.pitLane[Math.max(0, track.pitLane.length - 6)];
+    [pStart, pEnd].forEach((pt) => {
+      const grp = new THREE.Group();
+      grp.position.set(pt.x + pt.rx * 4.8, pt.y, pt.z + pt.rz * 4.8);
+      grp.rotation.y = Math.atan2(pt.tx, pt.tz);
+      const post = new THREE.Mesh(pitPostGeo, pitPostMat);
+      post.position.y = 1.1;
+      const sign = new THREE.Mesh(pitBoardGeo, pit80Mat);
+      sign.position.y = 2.15;
+      grp.add(post, sign);
+      group.add(grp);
+    });
+    disposables.push(pitBoardGeo, pitPostGeo, pitPostMat, pit80Tex, pit80Mat);
+  }
 
   // 3. Start / Finish Checker Line & 6 FIA Grid Boxes
   const startU = track.startLineU ?? 0;
@@ -1470,7 +1928,8 @@ export function buildTrackScenery(
       if (off > 0 && inPitWindow) return;
       const wx = ws.x + ws.rx * off;
       const wz = ws.z + ws.rz * off;
-      dummy.position.set(wx, ws.y + wallHeight * 0.5, wz);
+      const wy = bankedY(ws, off, 0);
+      dummy.position.set(wx, wy + wallHeight * 0.5, wz);
       dummy.rotation.set(0, h, 0);
       dummy.scale.setScalar(1);
       dummy.updateMatrix();
@@ -1478,12 +1937,12 @@ export function buildTrackScenery(
 
       // Catch fencing along street tracks and along straights/grandstand zones on permanent tracks
       if (isStreet || i % 2 === 0 || inPitWindow) {
-        dummy.position.set(wx, ws.y + wallHeight + 1.15, wz);
+        dummy.position.set(wx, wy + wallHeight + 1.15, wz);
         dummy.rotation.set(0, h, 0);
         dummy.updateMatrix();
         fencePanels.setMatrixAt(fci, dummy.matrix);
 
-        dummy.position.set(wx, ws.y + wallHeight + 1.2, wz);
+        dummy.position.set(wx, wy + wallHeight + 1.2, wz);
         dummy.updateMatrix();
         fencePosts.setMatrixAt(fci, dummy.matrix);
         fci++;
@@ -2127,18 +2586,19 @@ export function buildTrackScenery(
     catalog.slug === 'melbourne' ||
     catalog.slug === 'las-vegas';
   if (hasPalms) {
-    const palmCount = 72;
-    const pTrunkGeo = new THREE.CylinderGeometry(0.18, 0.34, 8.8, 6);
-    const pCrownGeo = new THREE.ConeGeometry(3.4, 2.2, 7);
-    pCrownGeo.rotateX(Math.PI);
+    const palmCount = isLowDetail ? 44 : 84;
+    const pTrunkGeo = new THREE.CylinderGeometry(0.16, 0.34, 8.8, 7);
+    const pCrownGeo = createPalmCrownGeometry();
     const pTrunkMat = new THREE.MeshStandardMaterial({ color: 0x7c5e42, roughness: 0.92 });
     const pCrownMat = new THREE.MeshStandardMaterial({
       color: 0xd8f5c8,
       map: textures.foliageAlbedo,
-      roughness: 0.78,
+      roughness: 0.72,
+      side: THREE.DoubleSide,
     });
     const palmTrunks = new THREE.InstancedMesh(pTrunkGeo, pTrunkMat, palmCount);
     const palmCrowns = new THREE.InstancedMesh(pCrownGeo, pCrownMat, palmCount);
+    palmCrowns.castShadow = castSceneryShadows;
     const pLat = isStreet ? kerbOuter + 6.5 : track.barrierOffset + 7.2;
     let pi = 0;
     for (let i = 0; i < palmCount; i++) {
@@ -2158,9 +2618,9 @@ export function buildTrackScenery(
       dummy.updateMatrix();
       palmTrunks.setMatrixAt(pi, dummy.matrix);
 
-      dummy.position.set(px + lean * 3, ps.y + 8.6 * sc, pz);
+      dummy.position.set(px + lean * 2.6, ps.y + 8.6 * sc, pz);
       dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-      dummy.scale.set(sc * 1.1, sc, sc * 1.1);
+      dummy.scale.set(sc * 1.05, sc, sc * 1.05);
       dummy.updateMatrix();
       palmCrowns.setMatrixAt(pi, dummy.matrix);
       pi++;
@@ -2175,10 +2635,10 @@ export function buildTrackScenery(
     disposables.push(pTrunkGeo, pCrownGeo, pTrunkMat, pCrownMat);
   }
 
-  // 11B. Lush Trackside Trees, Forest Groves & Conical Pines/Cypresses (Framed Close to Barriers, Strictly Never On Track!)
+  // 11B. Lush Trackside Trees, Layered Alpine Conifers & Trackside Bushes/Shrubs (LOD-scaled for Mobile 60fps!)
   {
     const trunkGeo = new THREE.CylinderGeometry(0.24, 0.48, 3.6, 8);
-    const leafGeo = new THREE.SphereGeometry(2.85, 14, 10);
+    const leafGeo = new THREE.SphereGeometry(2.85, isLowDetail ? 10 : 14, isLowDetail ? 8 : 10);
     const lp = leafGeo.getAttribute('position');
     for (let vi = 0; vi < lp.count; vi++) {
       const vx = lp.getX(vi);
@@ -2192,8 +2652,8 @@ export function buildTrackScenery(
     }
     leafGeo.computeVertexNormals();
 
-    // Tall conical pine/cypress canopy for rich vertical trackside silhouette (Monza/Spa/Austria/Silverstone)
-    const pineGeo = new THREE.ConeGeometry(2.6, 8.8, 10);
+    // Multi-tier sculpted alpine conifer silhouette (Spa, Austria, Suzuka, Monza, Silverstone)
+    const pineGeo = createLayeredPineGeometry();
 
     const trunkMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -2206,40 +2666,40 @@ export function buildTrackScenery(
       roughness: 0.86,
       metalness: 0.02,
     });
-    const treeCount = isDesert ? 160 : isStreet ? 180 : 420;
-    const pineCount = isDesert ? 45 : isStreet ? 65 : 135;
+    const densityMult = isLowDetail ? 0.58 : quality === 'ultra' ? 1.22 : 1.0;
+    const treeCount = Math.round((isDesert ? 160 : isStreet ? 180 : 420) * densityMult);
+    const pineCount = Math.round((isDesert ? 45 : isStreet ? 65 : 155) * densityMult);
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount + pineCount);
     const leaves = new THREE.InstancedMesh(leafGeo, leafMat, treeCount * 2);
     const pines = new THREE.InstancedMesh(pineGeo, leafMat, pineCount);
-    leaves.castShadow = !isSoftwareGl;
-    pines.castShadow = !isSoftwareGl;
+    leaves.castShadow = castSceneryShadows;
+    pines.castShadow = castSceneryShadows;
 
     let placed = 0;
     let pinePlaced = 0;
     let guard = 0;
     const treeColor = new THREE.Color();
     const treeSearchSpan = Math.max(1150, bounds.span * 1.32);
-    // Bring trees close behind the barriers & verges (~26m from track centerline) while checking EVERY sample!
     const minTreeClear = Math.max(25, vergeOuter + 3.5);
     const minTreeClearSq = minTreeClear * minTreeClear;
     const minPitClearSq = 28 * 28;
 
-    while ((placed < treeCount || pinePlaced < pineCount) && guard++ < 9500) {
+    while ((placed < treeCount || pinePlaced < pineCount) && guard++ < 10500) {
       let x: number;
       let z: number;
+      let localY = GROUND_Y;
       if (rand() < 0.78) {
-        // Place along immediate trackside parkland belt right outside barriers & grandstands
         const s = samples[Math.floor(rand() * nSeg)];
         const side = rand() > 0.5 ? 1 : -1;
         const distOut = minTreeClear + 2 + Math.pow(rand(), 1.35) * 90;
         x = s.x + s.rx * side * distOut;
         z = s.z + s.rz * side * distOut;
+        localY = Math.max(GROUND_Y, s.y - 0.55);
       } else {
         x = bounds.centerX + (rand() - 0.5) * treeSearchSpan;
         z = bounds.centerZ + (rand() - 0.5) * treeSearchSpan;
       }
 
-      // Check EVERY centerline sample (i = 0..nSeg-1) so no tree ever spawns on or between tracks!
       let ok = true;
       for (let i = 0; i < nSeg; i++) {
         const dx = samples[i].x - x;
@@ -2266,10 +2726,10 @@ export function buildTrackScenery(
 
       const sc = isDesert ? 0.8 + rand() * 0.7 : 0.95 + rand() * 1.25;
       const yaw = rand() * Math.PI * 2;
-      const isPineHere = pinePlaced < pineCount && (placed >= treeCount || rand() < 0.26);
+      const isPineHere = pinePlaced < pineCount && (placed >= treeCount || rand() < 0.28);
 
       const trunkIdx = placed + pinePlaced;
-      dummy.position.set(x, 1.7 * sc + GROUND_Y, z);
+      dummy.position.set(x, 1.7 * sc + localY, z);
       dummy.scale.setScalar(sc);
       dummy.rotation.set(0, yaw, 0);
       dummy.updateMatrix();
@@ -2282,7 +2742,7 @@ export function buildTrackScenery(
       }
 
       if (isPineHere) {
-        dummy.position.set(x, 5.8 * sc + GROUND_Y, z);
+        dummy.position.set(x, 6.2 * sc + localY, z);
         dummy.scale.set(sc * 1.05, sc * 1.15, sc * 1.05);
         dummy.rotation.set(0, yaw, 0);
         dummy.updateMatrix();
@@ -2290,17 +2750,15 @@ export function buildTrackScenery(
         pines.setColorAt(pinePlaced, treeColor);
         pinePlaced++;
       } else {
-        // Lower wide canopy
-        dummy.position.set(x, 4.7 * sc + GROUND_Y, z);
+        dummy.position.set(x, 4.7 * sc + localY, z);
         dummy.scale.set(sc * 1.18, sc * 0.94, sc * 1.18);
         dummy.rotation.set(0, yaw, 0);
         dummy.updateMatrix();
         leaves.setMatrixAt(placed * 2, dummy.matrix);
 
-        // Upper offset crown
         dummy.position.set(
           x + Math.cos(yaw) * 0.7 * sc,
-          6.2 * sc + GROUND_Y,
+          6.2 * sc + localY,
           z + Math.sin(yaw) * 0.7 * sc
         );
         dummy.scale.set(sc * 0.88, sc * 0.88, sc * 0.88);
@@ -2326,6 +2784,45 @@ export function buildTrackScenery(
     pines.computeBoundingSphere();
     group.add(trunks, leaves, pines);
     disposables.push(trunkGeo, leafGeo, pineGeo, trunkMat, leafMat);
+
+    // Desktop High/Ultra trackside low shrubs & dune bushes lining outer verges (1 InstancedMesh draw call)
+    if (!isLowDetail && !isStreet) {
+      const bushCount = quality === 'ultra' ? 240 : 150;
+      const bushGeo = new THREE.DodecahedronGeometry(1.15, 1);
+      bushGeo.scale(1.35, 0.72, 1.35);
+      const bushes = new THREE.InstancedMesh(bushGeo, leafMat, bushCount);
+      const bushColor = new THREE.Color();
+      let bi = 0;
+      const bushBaseLat = track.barrierOffset + 4.8;
+      for (let i = 0; i < bushCount; i++) {
+        const bu = wrapU((i + rand() * 0.7) / bushCount);
+        const bs = sampleAt(bu, track);
+        const sd = i % 2 === 0 ? 1 : -1;
+        const dist = bushBaseLat + rand() * 14.0;
+        const bx = bs.x + bs.rx * (sd * dist);
+        const bz = bs.z + bs.rz * (sd * dist);
+        if (!isClearOfOtherTrackLoops(bx, bz, bu, 17, 0.03)) continue;
+        const bsc = 0.65 + rand() * 0.9;
+        dummy.position.set(bx, bs.y + 0.35 * bsc - 0.15, bz);
+        dummy.rotation.set(0, rand() * Math.PI * 2, 0);
+        dummy.scale.setScalar(bsc);
+        dummy.updateMatrix();
+        bushes.setMatrixAt(bi, dummy.matrix);
+        if (isDesert) {
+          bushColor.setHSL(0.14 + rand() * 0.05, 0.32, 0.56 + rand() * 0.14);
+        } else {
+          bushColor.setHSL(0.28 + rand() * 0.07, 0.28, 0.44 + rand() * 0.18);
+        }
+        bushes.setColorAt(bi, bushColor);
+        bi++;
+      }
+      bushes.count = bi;
+      bushes.instanceMatrix.needsUpdate = true;
+      if (bushes.instanceColor) bushes.instanceColor.needsUpdate = true;
+      bushes.computeBoundingSphere();
+      group.add(bushes);
+      disposables.push(bushGeo);
+    }
   }
 
   // 12. Continuous Sculpted Horizon Terrain Ridge Ring (replaces flat low-poly spheres)
@@ -2401,6 +2898,13 @@ export function buildTrackScenery(
     obj.matrixAutoUpdate = false;
   });
 
+  // Subtle stadium crowd camera-flash & excitement shimmer on desktop High/Ultra
+  const animateCrowd = !isLowDetail;
+  if (animateCrowd) {
+    crowdMat.emissive.setHex(isNight ? 0x26344a : 0x10141a);
+    crowdMat.emissiveIntensity = isNight ? 0.35 : 0.04;
+  }
+
   return {
     group,
     floodlightPositions,
@@ -2427,12 +2931,28 @@ export function buildTrackScenery(
         floodCones.visible = coneAlpha > 0.005;
       }
       if (floodHaloMat && floodHalos) {
-        const haloAlpha = intensity > 1.2 ? Math.min(0.76, (intensity - 1.2) * 0.30) : 0;
+        const haloAlpha = intensity > 1.2 ? Math.min(0.76, (intensity - 1.2) * 0.3) : 0;
         floodHaloMat.opacity = haloAlpha;
         floodHalos.visible = haloAlpha > 0.01;
       }
     },
+    setTrackWetness: (wetness: number) => {
+      const clamped = Math.max(0, Math.min(1, wetness));
+      if (asphaltUniforms) {
+        asphaltUniforms.uWetness.value = clamped;
+      }
+      // Wet track subtly raises environment reflection intensity on asphalt
+      asphaltMat.envMapIntensity = 0.3 + clamped * 0.95;
+    },
     update: (elapsed: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => {
+      if (asphaltUniforms) {
+        asphaltUniforms.uTime.value = elapsed;
+      }
+      if (animateCrowd) {
+        // Subtle periodic stadium camera-flash & crowd shimmer pulse
+        const flashPulse = Math.pow(0.5 + 0.5 * Math.sin(elapsed * 5.7) * Math.cos(elapsed * 9.1), 3);
+        crowdMat.emissiveIntensity = (isNight ? 0.3 : 0.04) + flashPulse * (isNight ? 0.28 : 0.06);
+      }
       if (updateWater) {
         updateWater(elapsed, sunDir, fogColor);
       }

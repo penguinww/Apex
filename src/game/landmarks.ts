@@ -602,7 +602,31 @@ export function buildCircuitLandmarks(
     l2.position.set(4, 21, 14);
     coaster.add(l1, l2);
     heroGroup.add(coaster);
-    disposables.push(loopGeo);
+
+    // Architectural Figure-8 Crossover Bridge Piers & Concrete Deck Framing (u ~ 0.84 overpass)
+    const sOver = sampleAt(0.84, track);
+    const bridgeGrp = new THREE.Group();
+    bridgeGrp.position.set(sOver.x, sOver.y, sOver.z);
+    bridgeGrp.rotation.y = Math.atan2(sOver.tx, sOver.tz);
+    const spanW = track.barrierOffset + 2.2;
+    const deckUnderGeo = new THREE.BoxGeometry(spanW * 2, 1.35, 34);
+    const deckUnder = new THREE.Mesh(deckUnderGeo, concreteMat);
+    deckUnder.position.set(0, -0.78, 0);
+    const pierGeo = new THREE.BoxGeometry(2.6, 10.5, 4.2);
+    const parapetGeo = new THREE.BoxGeometry(0.65, 1.85, 34);
+    for (const sx of [-spanW + 1.2, spanW - 1.2]) {
+      for (const sz of [-13.5, 13.5]) {
+        const pier = new THREE.Mesh(pierGeo, concreteMat);
+        pier.position.set(sx, -5.8, sz);
+        bridgeGrp.add(pier);
+      }
+      const parapet = new THREE.Mesh(parapetGeo, whiteStuccoMat);
+      parapet.position.set(sx, 0.9, 0);
+      bridgeGrp.add(parapet);
+    }
+    bridgeGrp.add(deckUnder);
+    heroGroup.add(bridgeGrp);
+    disposables.push(loopGeo, deckUnderGeo, pierGeo, parapetGeo);
   } else if (slug === 'bahrain') {
     // Iconic Fluted White Sakhir VIP Tower + Billowing Desert Bedouin Tent Canopies
     const sakhirAnchor = findClearLandmarkAnchor(track, 0.04, 1, 68, 42);
@@ -762,21 +786,23 @@ export function buildCircuitLandmarks(
     heroGroup.add(basin);
     disposables.push(domeGeo, wireMat, innerCoreGeo, basinGeo);
   } else if (slug === 'monaco') {
-    // Iconic Fairmont Tunnel Portal spanning the circuit + Monte Carlo Belle Epoque Casino Palace!
+    // Iconic Fairmont Tunnel Portal spanning the circuit + Monte Carlo Hillside Apartments + Casino Palace!
     const tunnelHalfW = track.kerbOuter + 3.2;
-    const sTun = findClearOverTrackSample(track, 0.56, tunnelHalfW);
+    const sTun = findClearOverTrackSample(track, 0.60, tunnelHalfW);
     const tunnel = new THREE.Group();
     tunnel.position.set(sTun.x, sTun.y, sTun.z);
     tunnel.rotation.y = Math.atan2(sTun.tx, sTun.tz);
 
-    const tunLen = 78;
+    const tunLen = 92;
     const wallGeo = new THREE.BoxGeometry(2.6, 8.2, tunLen);
     const roofGeo = new THREE.BoxGeometry(tunnelHalfW * 2 + 5.2, 2.8, tunLen);
-    const stripGeo = new THREE.BoxGeometry(0.9, 0.25, tunLen - 6);
+    const ribGeo = new THREE.BoxGeometry(tunnelHalfW * 2 + 6.4, 1.35, 1.8);
+    const hillHotelGeo = new THREE.BoxGeometry(tunnelHalfW * 2 + 12, 16, tunLen - 12);
+    const stripGeo = new THREE.BoxGeometry(0.95, 0.25, tunLen - 6);
     const tunLightMat = new THREE.MeshStandardMaterial({
       color: 0xfff8e7,
       emissive: new THREE.Color(0xffdf99),
-      emissiveIntensity: 3.2,
+      emissiveIntensity: 3.6,
       roughness: 0.2,
     });
     const wL = new THREE.Mesh(wallGeo, concreteMat);
@@ -785,11 +811,18 @@ export function buildCircuitLandmarks(
     wR.position.x = tunnelHalfW;
     const rTop = new THREE.Mesh(roofGeo, warmStoneMat);
     rTop.position.set(0, 9.2, 0);
+    const hotelAbove = new THREE.Mesh(hillHotelGeo, whiteStuccoMat);
+    hotelAbove.position.set(0, 18.4, 0);
+    for (let r = -3; r <= 3; r++) {
+      const rib = new THREE.Mesh(ribGeo, concreteMat);
+      rib.position.set(0, 8.2, r * 13);
+      tunnel.add(rib);
+    }
     const lStripL = new THREE.Mesh(stripGeo, tunLightMat);
     lStripL.position.set(-tunnelHalfW * 0.45, 7.6, 0);
     const lStripR = lStripL.clone();
     lStripR.position.x = tunnelHalfW * 0.45;
-    tunnel.add(wL, wR, rTop, lStripL, lStripR);
+    tunnel.add(wL, wR, rTop, hotelAbove, lStripL, lStripR);
     heroGroup.add(tunnel);
 
     // Monte Carlo Casino Beaux-Arts Palace with Twin Verdigris Copper Domes
@@ -811,7 +844,17 @@ export function buildCircuitLandmarks(
     ped.position.set(0, 18.5, 5);
     casino.add(mainHall, dL, dR, ped);
     heroGroup.add(casino);
-    disposables.push(wallGeo, roofGeo, stripGeo, tunLightMat, mainHallGeo, domeGeo, pedimentGeo);
+    disposables.push(
+      wallGeo,
+      roofGeo,
+      ribGeo,
+      hillHotelGeo,
+      stripGeo,
+      tunLightMat,
+      mainHallGeo,
+      domeGeo,
+      pedimentGeo
+    );
   } else if (slug === 'barcelona') {
     // Iconic Catalunya Multi-Tiered Scoring Tower + Mediterranean Paddock Villas
     const scAnchor = findClearLandmarkAnchor(track, 0.08, 1, 54, 34);
@@ -1306,10 +1349,23 @@ export function buildCircuitLandmarks(
     ring.position.y = 21;
     sphereGroup.add(ring);
 
+    const meridianGeo = new THREE.TorusGeometry(38.4, 0.85, 8, 36, Math.PI);
+    const meridian1 = new THREE.Mesh(meridianGeo, ringMat);
+    meridian1.name = 'AnimatedLandmark_SphereArc1';
+    meridian1.position.y = 15;
+    const meridian2 = new THREE.Mesh(meridianGeo, ringMat);
+    meridian2.name = 'AnimatedLandmark_SphereArc2';
+    meridian2.position.y = 15;
+    meridian2.rotation.y = Math.PI / 2;
+    sphereGroup.add(meridian1, meridian2);
+
     animators.push((elapsed) => {
       domeMat.emissive.setHSL((0.54 + Math.sin(elapsed * 0.25) * 0.16 + 1) % 1, 0.95, 0.52);
       domeMat.emissiveIntensity = 1.7 + Math.sin(elapsed * 1.4) * 0.35;
+      ringMat.emissive.setHSL((0.92 + Math.cos(elapsed * 0.32) * 0.14 + 1) % 1, 0.95, 0.56);
       ringMat.emissiveIntensity = 2.3 + Math.cos(elapsed * 2.1) * 0.45;
+      meridian1.rotation.y = elapsed * 0.28;
+      meridian2.rotation.y = -elapsed * 0.22 + Math.PI / 2;
     });
     heroGroup.add(sphereGroup);
 
@@ -1358,7 +1414,17 @@ export function buildCircuitLandmarks(
       animators,
       disposables
     );
-    disposables.push(domeGeo, domeMat, ringGeo, ringMat, eifMat, baseConeGeo, topConeGeo, deckGeo);
+    disposables.push(
+      domeGeo,
+      domeMat,
+      ringGeo,
+      ringMat,
+      meridianGeo,
+      eifMat,
+      baseConeGeo,
+      topConeGeo,
+      deckGeo
+    );
   } else if (slug === 'lusail') {
     // Lusail Iconic Twin Curved Crescent Katara Towers (Giant Glowing Scimitar Arch Hotel!)
     const katAnchor = findClearLandmarkAnchor(track, 0.36, 1, 132, 74);
@@ -1381,29 +1447,32 @@ export function buildCircuitLandmarks(
     heroGroup.add(katara);
     disposables.push(crescentGeo, trimGeo, podiumGeo);
   } else if (slug === 'yas-marina') {
-    // Iconic Illuminated W Abu Dhabi LED Canopy Arch spanning the track + Ferrari World Giant Crimson Tri-Lobe Roof!
+    // Iconic Illuminated W Abu Dhabi Multi-Rib LED Canopy Arch spanning the track + Ferrari World!
     const sArch = findClearOverTrackSample(track, 0.76, 26);
     const archGroup = new THREE.Group();
     archGroup.position.set(sArch.x, sArch.y, sArch.z);
     archGroup.rotation.y = Math.atan2(sArch.tx, sArch.tz);
 
-    const archGeo = new THREE.TorusGeometry(24, 2.2, 10, 28, Math.PI);
+    const archGeo = new THREE.TorusGeometry(24, 1.65, 10, 28, Math.PI);
     const archMat = new THREE.MeshStandardMaterial({
       color: 0x1e293b,
       emissive: new THREE.Color(0x6366f1),
-      emissiveIntensity: 2.0,
+      emissiveIntensity: 2.1,
       roughness: 0.2,
       metalness: 0.6,
     });
-    const arch = new THREE.Mesh(archGeo, archMat);
-    arch.position.y = 2.5;
-    archGroup.add(arch);
+    for (let rib = -2; rib <= 2; rib++) {
+      const arch = new THREE.Mesh(archGeo, archMat);
+      arch.position.set(0, 2.5, rib * 7.2);
+      archGroup.add(arch);
+    }
 
     animators.push((elapsed) => {
-      archMat.emissive.setHSL((0.68 + Math.sin(elapsed * 0.35) * 0.16 + 1) % 1, 0.92, 0.56);
+      archMat.emissive.setHSL((0.68 + Math.sin(elapsed * 0.35) * 0.18 + 1) % 1, 0.94, 0.56);
+      archMat.emissiveIntensity = 1.9 + Math.sin(elapsed * 1.6) * 0.35;
     });
 
-    const podLGeo = new THREE.BoxGeometry(16, 18, 28);
+    const podLGeo = new THREE.BoxGeometry(16, 18, 36);
     const podL = new THREE.Mesh(podLGeo, glassMat);
     podL.position.set(-28, 9, 0);
     const podR = podL.clone();
