@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   Camera,
   Eye,
@@ -64,7 +64,7 @@ function getTireStatusClass(status: RaceHudSnapshot['tireStatus']): string {
   }
 }
 
-export function RaceHud({
+export const RaceHud = memo(function RaceHud({
   snapshot,
   showTouchControls,
   compactLandscape,
@@ -160,13 +160,13 @@ export function RaceHud({
             className="absolute left-[1.6%] top-[44%] flex flex-col items-start gap-1 opacity-75"
           >
             <div className="h-3 w-3 rounded-full border border-white/25 bg-[#12161e] shadow-inner" />
-            <div className="h-5 w-2.5 rounded-r border border-white/20 bg-white/10 backdrop-blur-[1px]" />
+            <div className="h-5 w-2.5 rounded-r border border-white/20 bg-white/10" />
           </div>
           <div
             className="absolute right-[1.6%] top-[44%] flex flex-col items-end gap-1 opacity-75"
           >
             <div className="h-3 w-3 rounded-full border border-white/25 bg-[#12161e] shadow-inner" />
-            <div className="h-5 w-2.5 rounded-l border border-white/20 bg-white/10 backdrop-blur-[1px]" />
+            <div className="h-5 w-2.5 rounded-l border border-white/20 bg-white/10" />
           </div>
           {/* Inner neoprene visor seal gasket line */}
           <div className="absolute inset-[1.2%] rounded-[44px] border-2 border-black/55 shadow-[inset_0_0_54px_rgba(0,0,0,0.72)]" />
@@ -877,4 +877,4 @@ export function RaceHud({
       )}
     </div>
   );
-}
+});

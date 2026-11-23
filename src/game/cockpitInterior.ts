@@ -1,7 +1,84 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { CarLivery } from './liveries';
 import type { TireCompound } from './physics';
 import type { CarSeriesSpec } from './carFactory';
+
+const _bakePos = new THREE.Vector3();
+const _bakeEuler = new THREE.Euler();
+const _bakeQuat = new THREE.Quaternion();
+const _bakeScale = new THREE.Vector3();
+const _bakeMat = new THREE.Matrix4();
+const _bakeColor = new THREE.Color();
+
+function freezeStatic(obj: THREE.Object3D): void {
+  obj.updateMatrix();
+  obj.matrixAutoUpdate = false;
+}
+
+/**
+ * Clones a primitive geometry into a normalized non-indexed BufferGeometry with baked local transform
+ * (and optional uniform vertex color) so multiple static cockpit sub-parts merge into 1 GPU draw call.
+ */
+function bakeGeometry(
+  source: THREE.BufferGeometry,
+  px = 0,
+  py = 0,
+  pz = 0,
+  rx = 0,
+  ry = 0,
+  rz = 0,
+  sx = 1,
+  sy = 1,
+  sz = 1,
+  keepUv = false,
+  vertexColorHex?: number
+): THREE.BufferGeometry {
+  const g = source.index ? source.toNonIndexed() : source.clone();
+  _bakePos.set(px, py, pz);
+  _bakeEuler.set(rx, ry, rz, 'XYZ');
+  _bakeQuat.setFromEuler(_bakeEuler);
+  _bakeScale.set(sx, sy, sz);
+  _bakeMat.compose(_bakePos, _bakeQuat, _bakeScale);
+  g.applyMatrix4(_bakeMat);
+
+  if (!g.attributes.normal) g.computeVertexNormals();
+  const posAttr = g.attributes.position;
+
+  // Normalize attribute sets so mergeGeometries never fails across mixed BufferGeometry types
+  for (const attrName of Object.keys(g.attributes)) {
+    if (attrName === 'position' || attrName === 'normal') continue;
+    if (attrName === 'uv' && keepUv) continue;
+    g.deleteAttribute(attrName);
+  }
+  if (keepUv && !g.attributes.uv) {
+    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(posAttr.count * 2), 2));
+  }
+  if (vertexColorHex !== undefined) {
+    _bakeColor.setHex(vertexColorHex);
+    const colors = new Float32Array(posAttr.count * 3);
+    for (let i = 0; i < posAttr.count; i++) {
+      colors[i * 3] = _bakeColor.r;
+      colors[i * 3 + 1] = _bakeColor.g;
+      colors[i * 3 + 2] = _bakeColor.b;
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  }
+  return g;
+}
+
+function mergeBakedGeometries(
+  parts: THREE.BufferGeometry[],
+  disposables: Array<{ dispose: () => void }>
+): THREE.BufferGeometry {
+  const merged = mergeGeometries(parts, false);
+  for (let i = 0; i < parts.length; i++) parts[i].dispose();
+  if (!merged) {
+    throw new Error('Failed to merge static cockpit BufferGeometries');
+  }
+  disposables.push(merged);
+  return merged;
+}
 
 export interface CockpitOledTelemetry {
   speedKmh: number;
@@ -456,32 +533,33 @@ function buildSculptedDriverHand(
   handGroup.name = side > 0 ? 'DriverGloveLeft' : 'DriverGloveRight';
   handGroup.position.set(side * 0.146, -0.012, -0.012);
 
-  // Sculpted metacarpal palm / back-of-hand shell (rounded capsule + tapered wrist)
-  const palmGeo = new THREE.CapsuleGeometry(0.024, 0.048, 6, 12);
+  // Batch static same-material glove geometry (palm + 4 proximal fingers + thumb base + wrist cuff -> 1 draw call)
+  const gloveParts: THREE.BufferGeometry[] = [];
+  const palmGripParts: THREE.BufferGeometry[] = [];
+  const accentParts: THREE.BufferGeometry[] = [];
+
+  const palmGeo = new THREE.CapsuleGeometry(0.024, 0.048, 5, 10);
   palmGeo.scale(0.88, 1.0, 1.18);
-  const palm = new THREE.Mesh(palmGeo, gloveMat);
-  palm.position.set(side * 0.014, 0.0, -0.014);
-  palm.rotation.set(0.18, side * 0.16, side * 0.1);
-  handGroup.add(palm);
+  gloveParts.push(bakeGeometry(palmGeo, side * 0.014, 0.0, -0.014, 0.18, side * 0.16, side * 0.1));
+  palmGeo.dispose();
 
-  // Dark silicone palm grip inner bolster pressed against the Alcantara handle
-  const innerPalmGeo = new THREE.CapsuleGeometry(0.019, 0.042, 5, 10);
-  const innerPalm = new THREE.Mesh(innerPalmGeo, palmGripMat);
-  innerPalm.position.set(-side * 0.002, -0.004, 0.002);
-  handGroup.add(innerPalm);
+  const innerPalmGeo = new THREE.CapsuleGeometry(0.019, 0.042, 4, 8);
+  palmGripParts.push(bakeGeometry(innerPalmGeo, -side * 0.002, -0.004, 0.002));
+  innerPalmGeo.dispose();
 
-  // Carbon-weave racing knuckle guard plate across the back of the glove
+  // Carbon-weave racing knuckle guard plate across the back of the glove (keeps UV for 3K carbon weave)
   const knuckleGeo = new THREE.BoxGeometry(0.014, 0.068, 0.026);
   const knuckle = new THREE.Mesh(knuckleGeo, knuckleCarbonMat);
   knuckle.position.set(side * 0.031, 0.002, 0.004);
   knuckle.rotation.y = side * 0.24;
+  freezeStatic(knuckle);
   handGroup.add(knuckle);
+  disposables.push(knuckleGeo);
 
-  // Accent racing stripe along outer glove ridge
+  // Accent racing stripe + wrist cuff color band merged into 1 draw call
   const stripeGeo = new THREE.BoxGeometry(0.008, 0.056, 0.01);
-  const stripe = new THREE.Mesh(stripeGeo, accentMat);
-  stripe.position.set(side * 0.035, 0.002, -0.016);
-  handGroup.add(stripe);
+  accentParts.push(bakeGeometry(stripeGeo, side * 0.035, 0.002, -0.016));
+  stripeGeo.dispose();
 
   // 4 individually sculpted fingers curling naturally around the front of the wheel grip
   const fingerGeo = new THREE.CapsuleGeometry(0.0085, 0.026, 4, 8);
@@ -491,48 +569,41 @@ function buildSculptedDriverHand(
   for (let f = 0; f < 4; f++) {
     const fy = 0.026 - f * 0.0175;
     const fLenScale = f === 1 ? 1.08 : f === 3 ? 0.86 : 1.0;
-
-    const prox = new THREE.Mesh(fingerGeo, gloveMat);
-    prox.position.set(side * 0.012, fy, 0.014);
-    prox.rotation.y = -side * 0.36;
-    prox.scale.set(1, 1, fLenScale);
-    handGroup.add(prox);
-
-    const distal = new THREE.Mesh(tipGeo, palmGripMat);
-    distal.position.set(-side * 0.008, fy, 0.025);
-    distal.rotation.y = side * 0.18;
-    handGroup.add(distal);
+    gloveParts.push(bakeGeometry(fingerGeo, side * 0.012, fy, 0.014, 0, -side * 0.36, 0, 1, 1, fLenScale));
+    palmGripParts.push(bakeGeometry(tipGeo, -side * 0.008, fy, 0.025, 0, side * 0.18, 0));
   }
+  fingerGeo.dispose();
+  tipGeo.dispose();
 
   // Articulated curved thumb resting naturally on the upper thumb recess next to the rotary encoder
   const thumbBaseGeo = new THREE.CapsuleGeometry(0.0105, 0.026, 4, 8);
   thumbBaseGeo.rotateZ(Math.PI / 2);
-  const thumbBase = new THREE.Mesh(thumbBaseGeo, gloveMat);
-  thumbBase.position.set(-side * 0.014, 0.034, -0.014);
-  thumbBase.rotation.set(0.22, -side * 0.32, -side * 0.25);
-  handGroup.add(thumbBase);
+  gloveParts.push(bakeGeometry(thumbBaseGeo, -side * 0.014, 0.034, -0.014, 0.22, -side * 0.32, -side * 0.25));
+  thumbBaseGeo.dispose();
 
   const thumbTipGeo = new THREE.CapsuleGeometry(0.009, 0.018, 4, 8);
   thumbTipGeo.rotateZ(Math.PI / 2);
-  const thumbTip = new THREE.Mesh(thumbTipGeo, palmGripMat);
-  thumbTip.position.set(-side * 0.032, 0.038, -0.016);
-  thumbTip.rotation.set(0.1, -side * 0.15, -side * 0.08);
-  handGroup.add(thumbTip);
+  palmGripParts.push(bakeGeometry(thumbTipGeo, -side * 0.032, 0.038, -0.016, 0.1, -side * 0.15, -side * 0.08));
+  thumbTipGeo.dispose();
 
   // Fireproof Nomex wrist cuff + team colour band
-  const cuffGeo = new THREE.CylinderGeometry(0.027, 0.031, 0.068, 12);
+  const cuffGeo = new THREE.CylinderGeometry(0.027, 0.031, 0.068, 10);
   cuffGeo.rotateX(Math.PI / 2);
-  const cuff = new THREE.Mesh(cuffGeo, gloveMat);
-  cuff.position.set(side * 0.02, -0.024, -0.062);
-  cuff.rotation.set(-0.22, -side * 0.16, 0);
-  handGroup.add(cuff);
+  gloveParts.push(bakeGeometry(cuffGeo, side * 0.02, -0.024, -0.062, -0.22, -side * 0.16, 0));
+  cuffGeo.dispose();
 
-  const wristBandGeo = new THREE.CylinderGeometry(0.0285, 0.0295, 0.014, 12);
+  const wristBandGeo = new THREE.CylinderGeometry(0.0285, 0.0295, 0.014, 10);
   wristBandGeo.rotateX(Math.PI / 2);
-  const wristBand = new THREE.Mesh(wristBandGeo, accentMat);
-  wristBand.position.set(side * 0.021, -0.028, -0.072);
-  wristBand.rotation.set(-0.22, -side * 0.16, 0);
-  handGroup.add(wristBand);
+  accentParts.push(bakeGeometry(wristBandGeo, side * 0.021, -0.028, -0.072, -0.22, -side * 0.16, 0));
+  wristBandGeo.dispose();
+
+  const mergedGloveMesh = new THREE.Mesh(mergeBakedGeometries(gloveParts, disposables), gloveMat);
+  const mergedPalmMesh = new THREE.Mesh(mergeBakedGeometries(palmGripParts, disposables), palmGripMat);
+  const mergedAccentMesh = new THREE.Mesh(mergeBakedGeometries(accentParts, disposables), accentMat);
+  freezeStatic(mergedGloveMesh);
+  freezeStatic(mergedPalmMesh);
+  freezeStatic(mergedAccentMesh);
+  handGroup.add(mergedGloveMesh, mergedPalmMesh, mergedAccentMesh);
 
   // Sculpted curved racing suit forearm angling naturally downward toward the driver's elbows/shoulders
   const armCurve = new THREE.CatmullRomCurve3([
@@ -540,24 +611,13 @@ function buildSculptedDriverHand(
     new THREE.Vector3(side * 0.056, -0.092, -0.21),
     new THREE.Vector3(side * 0.084, -0.168, -0.35),
   ]);
-  const forearmGeo = new THREE.TubeGeometry(armCurve, 12, 0.034, 10, false);
+  const forearmGeo = new THREE.TubeGeometry(armCurve, 10, 0.034, 8, false);
   const forearm = new THREE.Mesh(forearmGeo, suitMat);
+  freezeStatic(forearm);
   handGroup.add(forearm);
+  disposables.push(forearmGeo);
 
-  disposables.push(
-    palmGeo,
-    innerPalmGeo,
-    knuckleGeo,
-    stripeGeo,
-    fingerGeo,
-    tipGeo,
-    thumbBaseGeo,
-    thumbTipGeo,
-    cuffGeo,
-    wristBandGeo,
-    forearmGeo
-  );
-
+  freezeStatic(handGroup);
   return handGroup;
 }
 
@@ -686,37 +746,44 @@ export function buildRealisticCockpitInterior(
   );
 
   // =========================================================================
-  // 1. SURVIVAL CELL INTERIOR, FIA HEADREST COLLAR & MICRO-WINDSCREEN
+  // 1. SURVIVAL CELL INTERIOR, FIA HEADREST COLLAR & MICRO-WINDSCREEN (Merged Static Batches)
   // =========================================================================
   const tubGroup = new THREE.Group();
   tubGroup.name = 'CockpitSurvivalCell';
 
-  // Inner carbon survival-cell side bolsters & front dashboard bulkhead (closes any light leaks)
+  // Merge all static carbon survival-cell parts (left/right bolsters + bulkhead + steering column -> 1 draw call)
+  const tubCarbonParts: THREE.BufferGeometry[] = [];
   const sideWallGeo = new THREE.BoxGeometry(0.035, 0.22, 0.88);
   const frontBulkheadGeo = new THREE.BoxGeometry(0.46, 0.24, 0.05);
-  const dashCowlGeo = new THREE.CylinderGeometry(0.245, 0.265, 0.34, 18, 1, true, -Math.PI * 0.42, Math.PI * 0.84);
-  // Rotate -PI/2 around X so theta=0 (+Z) maps to +Y (top arch over the steering column)
-  dashCowlGeo.rotateX(-Math.PI / 2);
-  disposables.push(sideWallGeo, frontBulkheadGeo, dashCowlGeo);
+  const columnGeo = new THREE.CylinderGeometry(0.017, 0.019, 0.24, 10);
+  columnGeo.rotateX(Math.PI / 2);
 
   for (const side of [-1, 1] as const) {
-    const wall = new THREE.Mesh(sideWallGeo, carbonMat);
-    wall.position.set(side * 0.255 * sx, 0.47 * sy, 0.14 * sz);
-    wall.rotation.z = side * 0.08;
-    tubGroup.add(wall);
+    tubCarbonParts.push(
+      bakeGeometry(sideWallGeo, side * 0.255 * sx, 0.47 * sy, 0.14 * sz, 0, 0, side * 0.08, 1, 1, 1, true)
+    );
   }
+  tubCarbonParts.push(bakeGeometry(frontBulkheadGeo, 0, 0.44 * sy, 0.56 * sz, 0, 0, 0, 1, 1, 1, true));
+  tubCarbonParts.push(bakeGeometry(columnGeo, 0, 0.542 * sy, 0.48 * sz, 0.26, 0, 0, 1, 1, 1, true));
+  sideWallGeo.dispose();
+  frontBulkheadGeo.dispose();
+  columnGeo.dispose();
 
-  const bulkhead = new THREE.Mesh(frontBulkheadGeo, carbonMat);
-  bulkhead.position.set(0, 0.44 * sy, 0.56 * sz);
-  tubGroup.add(bulkhead);
+  const tubCarbonMesh = new THREE.Mesh(mergeBakedGeometries(tubCarbonParts, disposables), carbonMat);
+  freezeStatic(tubCarbonMesh);
+  tubGroup.add(tubCarbonMesh);
 
   // Curved anti-glare matte carbon instrument cowl arching above the steering column
+  const dashCowlGeo = new THREE.CylinderGeometry(0.245, 0.265, 0.34, 16, 1, true, -Math.PI * 0.42, Math.PI * 0.84);
+  dashCowlGeo.rotateX(-Math.PI / 2);
   const dashCowl = new THREE.Mesh(dashCowlGeo, alcantaraMat);
   dashCowl.position.set(0, 0.42 * sy, 0.44 * sz);
   dashCowl.scale.set(sx, sy * 0.78, sz);
+  freezeStatic(dashCowl);
   tubGroup.add(dashCowl);
+  disposables.push(dashCowlGeo);
 
-  // Sculpted FIA Energy-Absorbing U-Shaped Cockpit Headrest Padding (Confor-foam + quick-release pins)
+  // Sculpted FIA Energy-Absorbing U-Shaped Cockpit Headrest Padding (Confor-foam)
   const headrestCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(-0.235 * sx, 0.615 * sy, 0.36 * sz),
     new THREE.Vector3(-0.245 * sx, 0.625 * sy, 0.08 * sz),
@@ -726,28 +793,31 @@ export function buildRealisticCockpitInterior(
     new THREE.Vector3(0.245 * sx, 0.625 * sy, 0.08 * sz),
     new THREE.Vector3(0.235 * sx, 0.615 * sy, 0.36 * sz),
   ]);
-  const headrestGeo = new THREE.TubeGeometry(headrestCurve, 28, 0.036, 10, false);
+  const headrestGeo = new THREE.TubeGeometry(headrestCurve, 24, 0.036, 8, false);
   const headrestMesh = new THREE.Mesh(headrestGeo, conforFoamMat);
+  freezeStatic(headrestMesh);
   tubGroup.add(headrestMesh);
   disposables.push(headrestGeo);
 
-  // Titanium quick-release headrest locking pins on left & right cockpit rims
-  const pinGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.016, 10);
-  disposables.push(pinGeo);
+  // Merge 4 titanium quick-release headrest locking pins into 1 draw call
+  const pinParts: THREE.BufferGeometry[] = [];
+  const pinGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.016, 8);
   for (const side of [-1, 1]) {
     for (const pz of [0.22, 0.02]) {
-      const pin = new THREE.Mesh(pinGeo, titaniumMat);
-      pin.position.set(side * 0.245 * sx, 0.652 * sy, pz * sz);
-      tubGroup.add(pin);
+      pinParts.push(bakeGeometry(pinGeo, side * 0.245 * sx, 0.652 * sy, pz * sz));
     }
   }
+  pinGeo.dispose();
+  const pinsMesh = new THREE.Mesh(mergeBakedGeometries(pinParts, disposables), titaniumMat);
+  freezeStatic(pinsMesh);
+  tubGroup.add(pinsMesh);
 
-  // Iconic Curved Clear Polycarbonate Micro-Windscreen (Aero Lip) + 5 Miniature Titanium Bolts
+  // Iconic Curved Clear Polycarbonate Micro-Windscreen (Aero Lip) + 5 Merged Titanium Bolts
   const screenGeo = new THREE.CylinderGeometry(
     0.22 * sx,
     0.235 * sx,
     0.056 * sy,
-    20,
+    18,
     1,
     true,
     -0.88,
@@ -756,27 +826,36 @@ export function buildRealisticCockpitInterior(
   const microWindscreen = new THREE.Mesh(screenGeo, visorGlassMat);
   microWindscreen.position.set(0, 0.632 * sy, 0.38 * sz);
   microWindscreen.rotation.x = -0.22;
+  freezeStatic(microWindscreen);
   tubGroup.add(microWindscreen);
+  disposables.push(screenGeo);
 
+  const boltParts: THREE.BufferGeometry[] = [];
   const boltGeo = new THREE.CylinderGeometry(0.0045, 0.0045, 0.009, 6);
   boltGeo.rotateX(Math.PI / 2);
-  disposables.push(screenGeo, boltGeo);
   for (let b = -2; b <= 2; b++) {
     const ang = b * 0.34;
-    const bolt = new THREE.Mesh(boltGeo, cncAluminumMat);
-    bolt.position.set(
-      Math.sin(ang) * 0.228 * sx,
-      0.612 * sy,
-      (0.38 + Math.cos(ang) * 0.228) * sz
+    boltParts.push(
+      bakeGeometry(
+        boltGeo,
+        Math.sin(ang) * 0.228 * sx,
+        0.612 * sy,
+        (0.38 + Math.cos(ang) * 0.228) * sz,
+        0,
+        ang,
+        0
+      )
     );
-    bolt.rotation.y = ang;
-    tubGroup.add(bolt);
   }
+  boltGeo.dispose();
+  const boltsMesh = new THREE.Mesh(mergeBakedGeometries(boltParts, disposables), cncAluminumMat);
+  freezeStatic(boltsMesh);
+  tubGroup.add(boltsMesh);
 
   // Left-side (+X) Coiled Driver Radio / Drink-Tube Umbilical Cord + Red Fire/Neutral Pull Ring
   const coilPts: THREE.Vector3[] = [];
-  for (let i = 0; i <= 32; i++) {
-    const t = i / 32;
+  for (let i = 0; i <= 24; i++) {
+    const t = i / 24;
     const ang = t * Math.PI * 10;
     coilPts.push(
       new THREE.Vector3(
@@ -786,16 +865,18 @@ export function buildRealisticCockpitInterior(
       )
     );
   }
-  const coilGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(coilPts), 40, 0.0042, 6, false);
+  const coilGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(coilPts), 32, 0.0042, 6, false);
   const coilCable = new THREE.Mesh(coilGeo, cableMat);
+  freezeStatic(coilCable);
   tubGroup.add(coilCable);
   disposables.push(coilGeo);
 
   // Crimson anodized cockpit Fire-Extinguisher / Neutral Safety T-Handle on driver's left inner wall (+X)
-  const pullRingGeo = new THREE.TorusGeometry(0.015, 0.0036, 6, 14);
+  const pullRingGeo = new THREE.TorusGeometry(0.015, 0.0036, 6, 12);
   const pullRing = new THREE.Mesh(pullRingGeo, crimsonAnodizedMat);
   pullRing.position.set(0.222 * sx, 0.565 * sy, 0.36 * sz);
   pullRing.rotation.y = -Math.PI * 0.42;
+  freezeStatic(pullRing);
   tubGroup.add(pullRing);
   disposables.push(pullRingGeo);
 
@@ -811,52 +892,67 @@ export function buildRealisticCockpitInterior(
     const plaque = new THREE.Mesh(plaqueGeo, plaqueMat);
     plaque.position.set(-0.228 * sx, 0.555 * sy, 0.34 * sz);
     plaque.rotation.y = Math.PI * 0.62;
+    freezeStatic(plaque);
     tubGroup.add(plaque);
     disposables.push(plaqueTex, plaqueGeo, plaqueMat);
   }
 
-  // Twin Stainless-Steel L-Shaped Nosecone Pitot / Kiel Airspeed Sensor Array ahead of Halo Base!
-  const pitotStemGeo = new THREE.CylinderGeometry(0.003, 0.0045, 0.095, 8);
-  const pitotTipGeo = new THREE.CylinderGeometry(0.0024, 0.0024, 0.082, 8);
-  pitotTipGeo.rotateX(Math.PI / 2);
-  const pitotRackGeo = new THREE.BoxGeometry(0.055, 0.006, 0.008);
-  disposables.push(pitotStemGeo, pitotTipGeo, pitotRackGeo);
-
+  // Twin Stainless-Steel L-Shaped Nosecone Pitot / Kiel Airspeed Sensor Array (5 parts merged -> 2 draw calls)
   const pitotGroup = new THREE.Group();
   pitotGroup.name = 'NoseconePitotArray';
   pitotGroup.position.set(0, 0.605 * sy, 0.92 * sz);
-  const pStem = new THREE.Mesh(pitotStemGeo, titaniumMat);
-  pStem.position.y = 0.045;
-  pStem.rotation.x = -0.18;
-  const pRack = new THREE.Mesh(pitotRackGeo, titaniumMat);
-  pRack.position.set(0, 0.09, -0.008);
-  const pTipL = new THREE.Mesh(pitotTipGeo, cncAluminumMat);
-  pTipL.position.set(-0.022, 0.092, 0.032);
-  const pTipR = new THREE.Mesh(pitotTipGeo, cncAluminumMat);
-  pTipR.position.set(0.022, 0.092, 0.032);
-  const pTipCenter = new THREE.Mesh(pitotTipGeo, cncAluminumMat);
-  pTipCenter.position.set(0, 0.104, 0.038);
-  pitotGroup.add(pStem, pRack, pTipL, pTipR, pTipCenter);
+
+  const pitotStemGeo = new THREE.CylinderGeometry(0.003, 0.0045, 0.095, 6);
+  const pitotRackGeo = new THREE.BoxGeometry(0.055, 0.006, 0.008);
+  const pitotTiMesh = new THREE.Mesh(
+    mergeBakedGeometries(
+      [
+        bakeGeometry(pitotStemGeo, 0, 0.045, 0, -0.18, 0, 0),
+        bakeGeometry(pitotRackGeo, 0, 0.09, -0.008),
+      ],
+      disposables
+    ),
+    titaniumMat
+  );
+  pitotStemGeo.dispose();
+  pitotRackGeo.dispose();
+
+  const pitotTipGeo = new THREE.CylinderGeometry(0.0024, 0.0024, 0.082, 6);
+  pitotTipGeo.rotateX(Math.PI / 2);
+  const pitotAlMesh = new THREE.Mesh(
+    mergeBakedGeometries(
+      [
+        bakeGeometry(pitotTipGeo, -0.022, 0.092, 0.032),
+        bakeGeometry(pitotTipGeo, 0.022, 0.092, 0.032),
+        bakeGeometry(pitotTipGeo, 0, 0.104, 0.038),
+      ],
+      disposables
+    ),
+    cncAluminumMat
+  );
+  pitotTipGeo.dispose();
+
+  freezeStatic(pitotTiMesh);
+  freezeStatic(pitotAlMesh);
+  pitotGroup.add(pitotTiMesh, pitotAlMesh);
+  freezeStatic(pitotGroup);
   tubGroup.add(pitotGroup);
 
-  // Carbon Steering Column Shaft & Anodized Gold Quick-Release Collar sloping downward into bulkhead
-  const columnGeo = new THREE.CylinderGeometry(0.017, 0.019, 0.24, 12);
-  columnGeo.rotateX(Math.PI / 2);
-  const columnMesh = new THREE.Mesh(columnGeo, carbonMat);
-  columnMesh.position.set(0, 0.542 * sy, 0.48 * sz);
-  columnMesh.rotation.x = 0.26;
-  const qrCollarGeo = new THREE.CylinderGeometry(0.027, 0.029, 0.034, 16);
+  // Anodized Gold Quick-Release Collar
+  const qrCollarGeo = new THREE.CylinderGeometry(0.027, 0.029, 0.034, 14);
   qrCollarGeo.rotateX(Math.PI / 2);
   const qrCollar = new THREE.Mesh(qrCollarGeo, anodizedGoldMat);
   qrCollar.position.set(0, 0.562 * sy, 0.405 * sz);
   qrCollar.rotation.x = 0.34;
-  tubGroup.add(columnMesh, qrCollar);
-  disposables.push(columnGeo, qrCollarGeo);
+  freezeStatic(qrCollar);
+  tubGroup.add(qrCollar);
+  disposables.push(qrCollarGeo);
 
+  freezeStatic(tubGroup);
   cockpitGroup.add(tubGroup);
 
   // =========================================================================
-  // 2. HYPER-DETAILED SCULPTED F1 BUTTERFLY STEERING WHEEL + GLOVED HANDS
+  // 2. HYPER-DETAILED SCULPTED F1 BUTTERFLY STEERING WHEEL + GLOVED HANDS (Merged Static Hardware)
   // =========================================================================
   const steeringWheel = new THREE.Group();
   steeringWheel.name = 'RealisticF1SteeringWheel';
@@ -864,29 +960,37 @@ export function buildRealisticCockpitInterior(
   steeringWheel.position.set(0, 0.576 * sy, 0.368 * sz);
   steeringWheel.rotation.x = 0.34;
 
-  // Extruded woven-carbon butterfly chassis
+  // Extruded woven-carbon butterfly chassis + upper glare hood brow merged into 1 carbon draw call (keeps UV)
   const bodyGeo = createButterflyWheelBodyGeometry();
-  const bodyMesh = new THREE.Mesh(bodyGeo, carbonMat);
-  steeringWheel.add(bodyMesh);
-  disposables.push(bodyGeo);
-
-  // Sculpted upper carbon glare hood brow shielding the OLED & 15 shift LEDs
   const browGeo = new THREE.BoxGeometry(0.185, 0.014, 0.028);
-  const browMesh = new THREE.Mesh(browGeo, carbonMat);
-  browMesh.position.set(0, 0.084, -0.018);
-  browMesh.rotation.x = 0.14;
-  steeringWheel.add(browMesh);
-  disposables.push(browGeo);
+  const wheelCarbonMesh = new THREE.Mesh(
+    mergeBakedGeometries(
+      [
+        bakeGeometry(bodyGeo, 0, 0, 0, 0, 0, 0, 1, 1, 1, true),
+        bakeGeometry(browGeo, 0, 0.084, -0.018, 0.14, 0, 0, 1, 1, 1, true),
+      ],
+      disposables
+    ),
+    carbonMat
+  );
+  bodyGeo.dispose();
+  browGeo.dispose();
+  freezeStatic(wheelCarbonMesh);
+  steeringWheel.add(wheelCarbonMesh);
 
-  // Contoured Alcantara suede grips (left & right)
-  for (const side of [-1, 1] as const) {
-    const gripGeo = createErgonomicGripGeometry(side);
-    const gripMesh = new THREE.Mesh(gripGeo, alcantaraMat);
-    steeringWheel.add(gripMesh);
-    disposables.push(gripGeo);
-  }
+  // Contoured Alcantara suede grips (left & right merged -> 1 draw call)
+  const gripL = createErgonomicGripGeometry(-1);
+  const gripR = createErgonomicGripGeometry(1);
+  const gripsMesh = new THREE.Mesh(
+    mergeBakedGeometries([bakeGeometry(gripL), bakeGeometry(gripR)], disposables),
+    alcantaraMat
+  );
+  gripL.dispose();
+  gripR.dispose();
+  freezeStatic(gripsMesh);
+  steeringWheel.add(gripsMesh);
 
-  // Faceplate stencil decal with rotary tick marks & button legends (rotation.y = PI maps canvas left -> +X screen left)
+  // Faceplate stencil decal with rotary tick marks & button legends
   const faceplateTex = createWheelFaceplateTexture();
   if (faceplateTex) {
     const fpGeo = new THREE.PlaneGeometry(0.245, 0.135);
@@ -898,22 +1002,18 @@ export function buildRealisticCockpitInterior(
     const fpMesh = new THREE.Mesh(fpGeo, fpMat);
     fpMesh.position.set(0, -0.008, -0.0175);
     fpMesh.rotation.y = Math.PI;
+    freezeStatic(fpMesh);
     steeringWheel.add(fpMesh);
     disposables.push(faceplateTex, fpGeo, fpMat);
   }
 
-  // Recessed PCU-8D Live 512x256 OLED Display + Metallic Bezel + Specular Glass Cover
+  // Recessed PCU-8D Live 512x256 OLED Display + Specular Glass Cover
   const oledHandle = createPcu8dOledDisplay(disposables);
-  const bezelGeo = new THREE.BoxGeometry(0.156, 0.082, 0.008);
   const bezelMat = new THREE.MeshStandardMaterial({
     color: 0x0b0e14,
     roughness: 0.32,
     metalness: 0.72,
   });
-  const bezelMesh = new THREE.Mesh(bezelGeo, bezelMat);
-  bezelMesh.position.set(0, 0.012, -0.0155);
-  steeringWheel.add(bezelMesh);
-
   const oledGeo = new THREE.PlaneGeometry(0.144, 0.072);
   const oledFallbackMat = new THREE.MeshStandardMaterial({
     color: 0x07131e,
@@ -924,31 +1024,37 @@ export function buildRealisticCockpitInterior(
   const oledMesh = new THREE.Mesh(oledGeo, oledHandle ? oledHandle.mat : oledFallbackMat);
   oledMesh.position.set(0, 0.012, -0.0202);
   oledMesh.rotation.y = Math.PI;
+  freezeStatic(oledMesh);
   steeringWheel.add(oledMesh);
 
   const glassCoverGeo = new THREE.PlaneGeometry(0.148, 0.075);
   const glassCover = new THREE.Mesh(glassCoverGeo, visorGlassMat);
   glassCover.position.set(0, 0.012, -0.0212);
   glassCover.rotation.y = Math.PI;
+  freezeStatic(glassCover);
   steeringWheel.add(glassCover);
-  disposables.push(bezelGeo, bezelMat, oledGeo, oledFallbackMat, glassCoverGeo);
+  disposables.push(bezelMat, oledGeo, oledFallbackMat, glassCoverGeo);
+
+  // Merge OLED bezel + all 15 RPM LED sockets into 1 dark-anodized draw call!
+  const bezelParts: THREE.BufferGeometry[] = [];
+  const bezelGeo = new THREE.BoxGeometry(0.156, 0.082, 0.008);
+  bezelParts.push(bakeGeometry(bezelGeo, 0, 0.012, -0.0155));
+  bezelGeo.dispose();
 
   // 15 Physical 3D Curved-Brow Sequential RPM Shift LEDs sweeping LEFT (+X) -> RIGHT (-X)
   const rpmLedMats: THREE.MeshStandardMaterial[] = [];
-  const rpmLedGeo = new THREE.SphereGeometry(0.0038, 8, 8);
+  const rpmLedGeo = new THREE.SphereGeometry(0.0038, 6, 6);
   const rpmSocketGeo = new THREE.CylinderGeometry(0.005, 0.005, 0.004, 8);
   rpmSocketGeo.rotateX(Math.PI / 2);
-  disposables.push(rpmLedGeo, rpmSocketGeo);
+  disposables.push(rpmLedGeo);
 
   for (let i = 0; i < 15; i++) {
-    const frac = (i - 7) / 7; // -1 (leftmost) .. +1 (rightmost)
-    const lx = -frac * 0.074; // +X is driver's left, -X is driver's right
-    const ly = 0.068 - frac * frac * 0.006; // subtle real-life curved LED brow arc
+    const frac = (i - 7) / 7;
+    const lx = -frac * 0.074;
+    const ly = 0.068 - frac * frac * 0.006;
     const ledHex = i < 5 ? 0x22c55e : i < 10 ? 0xef4444 : 0x38bdf8;
 
-    const socket = new THREE.Mesh(rpmSocketGeo, bezelMat);
-    socket.position.set(lx, ly, -0.018);
-    steeringWheel.add(socket);
+    bezelParts.push(bakeGeometry(rpmSocketGeo, lx, ly, -0.018));
 
     const mat = new THREE.MeshStandardMaterial({
       color: 0x0b0f16,
@@ -961,8 +1067,13 @@ export function buildRealisticCockpitInterior(
 
     const led = new THREE.Mesh(rpmLedGeo, mat);
     led.position.set(lx, ly, -0.0205);
+    freezeStatic(led);
     steeringWheel.add(led);
   }
+  rpmSocketGeo.dispose();
+  const bezelAndSocketsMesh = new THREE.Mesh(mergeBakedGeometries(bezelParts, disposables), bezelMat);
+  freezeStatic(bezelAndSocketsMesh);
+  steeringWheel.add(bezelAndSocketsMesh);
 
   // 6 Vertical FIA Track-Status / Marshal Flag / DRS / ERS Side LEDs (3 Driver-Left +X, 3 Driver-Right -X)
   const leftFlagMats: THREE.MeshStandardMaterial[] = [];
@@ -990,16 +1101,21 @@ export function buildRealisticCockpitInterior(
 
     const lLed = new THREE.Mesh(flagLedGeo, lMat);
     lLed.position.set(0.083, fy, -0.019);
+    freezeStatic(lLed);
     const rLed = new THREE.Mesh(flagLedGeo, rMat);
     rLed.position.set(-0.083, fy, -0.019);
+    freezeStatic(rLed);
     steeringWheel.add(lLed, rLed);
   }
 
-  // 12 Color-Coded Anodized CNC Tactile Buttons aligned to exact faceplate stencil legends (+X = driver left)
+  // Merge all 12 color-coded CNC button caps into 1 vertex-colored draw call,
+  // and merge all 12 aluminum shrouds + 3 rotary pointers into 1 CNC aluminum draw call!
+  const btnCapParts: THREE.BufferGeometry[] = [];
+  const wheelAlParts: THREE.BufferGeometry[] = [];
+
   const btnCapGeo = new THREE.CylinderGeometry(0.0058, 0.0062, 0.007, 10);
   btnCapGeo.rotateX(Math.PI / 2);
-  const btnShroudGeo = new THREE.TorusGeometry(0.0072, 0.0014, 6, 12);
-  disposables.push(btnCapGeo, btnShroudGeo);
+  const btnShroudGeo = new THREE.TorusGeometry(0.0072, 0.0014, 6, 10);
 
   const buttonLayout: Array<[number, number, number]> = [
     // Driver-left flank (+X): DRS green, OVT cyan, PIT yellow, RAD white, BB- orange, -1 slate
@@ -1019,26 +1135,27 @@ export function buildRealisticCockpitInterior(
   ];
 
   for (const [bx, by, bHex] of buttonLayout) {
-    const bMat = new THREE.MeshStandardMaterial({
-      color: bHex,
-      emissive: bHex,
-      emissiveIntensity: 0.14,
-      roughness: 0.34,
-      metalness: 0.2,
-    });
-    disposables.push(bMat);
-    const cap = new THREE.Mesh(btnCapGeo, bMat);
-    cap.position.set(bx, by, -0.0195);
-    const shroud = new THREE.Mesh(btnShroudGeo, cncAluminumMat);
-    shroud.position.set(bx, by, -0.0182);
-    steeringWheel.add(cap, shroud);
+    btnCapParts.push(bakeGeometry(btnCapGeo, bx, by, -0.0195, 0, 0, 0, 1, 1, 1, false, bHex));
+    wheelAlParts.push(bakeGeometry(btnShroudGeo, bx, by, -0.0182));
   }
+  btnCapGeo.dispose();
+  btnShroudGeo.dispose();
 
-  // 3 Central Knurled Metallic Rotary Mode Switches (STRAT left +X / DIFF center / ENG right -X)
-  const rotaryBaseGeo = new THREE.CylinderGeometry(0.0125, 0.0135, 0.011, 14);
+  const btnVertexMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.34,
+    metalness: 0.2,
+  });
+  disposables.push(btnVertexMat);
+  const allButtonsMesh = new THREE.Mesh(mergeBakedGeometries(btnCapParts, disposables), btnVertexMat);
+  freezeStatic(allButtonsMesh);
+  steeringWheel.add(allButtonsMesh);
+
+  // Merge all 3 central knurled metallic rotary switches into 1 vertex-colored metallic draw call!
+  const rotaryParts: THREE.BufferGeometry[] = [];
+  const rotaryBaseGeo = new THREE.CylinderGeometry(0.0125, 0.0135, 0.011, 12);
   rotaryBaseGeo.rotateX(Math.PI / 2);
   const rotaryPointerGeo = new THREE.BoxGeometry(0.0032, 0.013, 0.004);
-  disposables.push(rotaryBaseGeo, rotaryPointerGeo);
 
   const rotarySpecs: Array<[number, number, number]> = [
     [0.044, -0.048, 0xef4444],
@@ -1047,40 +1164,55 @@ export function buildRealisticCockpitInterior(
   ];
   for (let r = 0; r < rotarySpecs.length; r++) {
     const [rx, ry, rHex] = rotarySpecs[r];
-    const rMat = new THREE.MeshStandardMaterial({
-      color: rHex,
-      roughness: 0.28,
-      metalness: 0.65,
-    });
-    disposables.push(rMat);
-    const knob = new THREE.Mesh(rotaryBaseGeo, rMat);
-    knob.position.set(rx, ry, -0.02);
-    const ptr = new THREE.Mesh(rotaryPointerGeo, cncAluminumMat);
-    ptr.position.set(rx, ry + 0.002, -0.0255);
-    ptr.rotation.z = -0.35 + r * 0.4;
-    steeringWheel.add(knob, ptr);
+    rotaryParts.push(bakeGeometry(rotaryBaseGeo, rx, ry, -0.02, 0, 0, 0, 1, 1, 1, false, rHex));
+    wheelAlParts.push(bakeGeometry(rotaryPointerGeo, rx, ry + 0.002, -0.0255, 0, 0, -0.35 + r * 0.4));
   }
+  rotaryBaseGeo.dispose();
+  rotaryPointerGeo.dispose();
 
-  // 2 Recessed Side Thumbwheel Encoders (BBAL / TRQ) tucked beside driver's thumbs
-  const thumbWheelGeo = new THREE.CylinderGeometry(0.011, 0.011, 0.007, 14);
+  const rotaryVertexMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.28,
+    metalness: 0.65,
+  });
+  disposables.push(rotaryVertexMat);
+  const allRotariesMesh = new THREE.Mesh(mergeBakedGeometries(rotaryParts, disposables), rotaryVertexMat);
+  const allWheelAlMesh = new THREE.Mesh(mergeBakedGeometries(wheelAlParts, disposables), cncAluminumMat);
+  freezeStatic(allRotariesMesh);
+  freezeStatic(allWheelAlMesh);
+  steeringWheel.add(allRotariesMesh, allWheelAlMesh);
+
+  // 2 Recessed Side Thumbwheel Encoders + Dual Titanium Clutch Paddles (merged titanium parts -> 1 draw call)
+  const thumbWheelGeo = new THREE.CylinderGeometry(0.011, 0.011, 0.007, 12);
   thumbWheelGeo.rotateZ(Math.PI / 2);
-  disposables.push(thumbWheelGeo);
-  for (const side of [-1, 1]) {
-    const tw = new THREE.Mesh(thumbWheelGeo, side > 0 ? anodizedGoldMat : titaniumMat);
-    tw.position.set(side * 0.118, 0.036, -0.016);
-    steeringWheel.add(tw);
-  }
-
-  // Rear Carbon-Fiber Magnetic Downshift (Driver Left +X) / Upshift (Driver Right -X) Rocker Paddles + Dual Clutch Paddles
-  const shiftPaddleGeo = new THREE.BoxGeometry(0.056, 0.024, 0.0045);
   const clutchPaddleGeo = new THREE.BoxGeometry(0.052, 0.02, 0.004);
-  disposables.push(shiftPaddleGeo, clutchPaddleGeo);
+
+  const leftThumbEncoder = new THREE.Mesh(thumbWheelGeo, anodizedGoldMat);
+  leftThumbEncoder.position.set(0.118, 0.036, -0.016);
+  freezeStatic(leftThumbEncoder);
+  steeringWheel.add(leftThumbEncoder);
+  disposables.push(thumbWheelGeo);
+
+  const wheelTiParts: THREE.BufferGeometry[] = [
+    bakeGeometry(thumbWheelGeo, -0.118, 0.036, -0.016),
+    bakeGeometry(clutchPaddleGeo, -0.095, -0.026, 0.022, 0, 0.16, 0),
+    bakeGeometry(clutchPaddleGeo, 0.095, -0.026, 0.022, 0, -0.16, 0),
+  ];
+  clutchPaddleGeo.dispose();
+  const wheelTiMesh = new THREE.Mesh(mergeBakedGeometries(wheelTiParts, disposables), titaniumMat);
+  freezeStatic(wheelTiMesh);
+  steeringWheel.add(wheelTiMesh);
+
+  // Rear Carbon-Fiber Magnetic Downshift (Driver Left +X) / Upshift (Driver Right -X) Rocker Paddles (Animated!)
+  const shiftPaddleGeo = new THREE.BoxGeometry(0.056, 0.024, 0.0045);
+  disposables.push(shiftPaddleGeo);
 
   const leftShiftPivot = new THREE.Group();
   leftShiftPivot.position.set(0.072, 0.016, 0.018);
   const leftShiftMesh = new THREE.Mesh(shiftPaddleGeo, carbonMat);
   leftShiftMesh.position.set(0.028, 0, 0.006);
   leftShiftMesh.rotation.y = -0.18;
+  freezeStatic(leftShiftMesh);
   leftShiftPivot.add(leftShiftMesh);
 
   const rightShiftPivot = new THREE.Group();
@@ -1088,14 +1220,8 @@ export function buildRealisticCockpitInterior(
   const rightShiftMesh = new THREE.Mesh(shiftPaddleGeo, carbonMat);
   rightShiftMesh.position.set(-0.028, 0, 0.006);
   rightShiftMesh.rotation.y = 0.18;
+  freezeStatic(rightShiftMesh);
   rightShiftPivot.add(rightShiftMesh);
-
-  for (const side of [-1, 1]) {
-    const clutch = new THREE.Mesh(clutchPaddleGeo, titaniumMat);
-    clutch.position.set(side * 0.095, -0.026, 0.022);
-    clutch.rotation.y = -side * 0.16;
-    steeringWheel.add(clutch);
-  }
   steeringWheel.add(leftShiftPivot, rightShiftPivot);
 
   // Sculpted 3D Driver Gloved Hands & Forearms mounted directly on the steering wheel
@@ -1120,9 +1246,11 @@ export function buildRealisticCockpitInterior(
     disposables
   );
   glovesGroup.add(leftHand, rightHand);
+  freezeStatic(glovesGroup);
   steeringWheel.add(glovesGroup);
 
   cockpitGroup.add(steeringWheel);
+  freezeStatic(cockpitGroup);
 
   // Dynamic paddle-click & side FIA status LED animation state
   let paddleAnimLeft = 0;

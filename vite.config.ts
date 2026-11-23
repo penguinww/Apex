@@ -33,6 +33,22 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      target: 'es2022',
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('/three/')) return 'vendor-three';
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/lucide-react/') || id.includes('/motion/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('/peerjs/') || id.includes('/@google/genai/')) return 'vendor-net';
+            return undefined;
+          },
+        },
+      },
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

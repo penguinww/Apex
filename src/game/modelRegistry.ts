@@ -338,14 +338,32 @@ function upgradeMaterialPbr(
 
   if (std.map) {
     std.map.colorSpace = THREE.SRGBColorSpace;
-    std.map.anisotropy = isMobile ? 2 : 6;
+    std.map.anisotropy = isMobile ? 2 : 4;
   }
 
   if (hasPbrMaps) {
+    if (isMobile) {
+      // Mobile GPU bandwidth guardrail: keep diffuse albedo + scalar roughness/metalness to save 2 texture fetches/pixel
+      if (std.normalMap) {
+        std.normalMap.dispose();
+        std.normalMap = null;
+      }
+      if (std.roughnessMap) {
+        std.roughnessMap.dispose();
+        std.roughnessMap = null;
+        std.roughness = category === 'foliage' ? 0.85 : 0.65;
+      }
+      if (std.metalnessMap) {
+        std.metalnessMap.dispose();
+        std.metalnessMap = null;
+        std.metalness = category === 'lamp' ? 0.5 : 0.1;
+      }
+    } else {
+      if (std.roughnessMap) std.roughness = 1.0;
+      if (std.metalnessMap) std.metalness = 1.0;
+    }
     // Photorealistic Poly Haven scans already carry calibrated ARM + normal maps
     std.envMapIntensity = category === 'foliage' ? 0.55 : 1.05;
-    if (std.roughnessMap) std.roughness = 1.0;
-    if (std.metalnessMap) std.metalness = 1.0;
     if (isFoliage) {
       std.side = THREE.DoubleSide;
       if (std.alphaTest === 0 && std.transparent) std.alphaTest = 0.35;
@@ -528,7 +546,10 @@ export function preloadWorldModels(isMobile = false): Promise<WorldModelLibrary>
   }
 
   const loader = new GLTFLoader();
-  const entries = Object.entries(WORLD_MODEL_MANIFEST) as Array<[WorldModelKey, string]>;
+  // Prioritize compact structural/circuit GLBs first (~15-120 KB) before larger scanned PBR props
+  const entries = (Object.entries(WORLD_MODEL_MANIFEST) as Array<[WorldModelKey, string]>).sort(
+    ([a], [b]) => (a.startsWith('ph_') ? 1 : 0) - (b.startsWith('ph_') ? 1 : 0)
+  );
 
   preloadPromise = (async () => {
     // Load in bounded parallel batches so the browser doesn't saturate HTTP connections

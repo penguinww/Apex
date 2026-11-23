@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { AUDIO_CAMERA_PROFILES, F1AudioEngine } from './audio';
 import {
   buildFallbackCarRig,
+  buildRealCarRig,
   updateCarRigAnimation,
 } from './carFactory';
 import { DEFAULT_LIVERY } from './liveries';
@@ -16,6 +17,7 @@ import {
   clampBaseFov,
   isFirstPersonCamera,
   nextCameraMode,
+  resolveOptimalDpr,
 } from './raceEngine';
 import type { ProceduralTextureSet } from './textures';
 
@@ -164,8 +166,82 @@ test('Live player cockpit rig attaches realistic survival cell, 15-LED PCU-8D wh
     );
     rig.setMirrorTexture(tex);
     rig.setMirrorTexture(null);
+
+    // Performance guardrail: merged realistic cockpit must stay <= 56 draw calls (down from ~115+)
+    const cockpitRoot = rig.bodyGroup.getObjectByName('RealisticF1CockpitInterior')!;
+    let cockpitMeshes = 0;
+    cockpitRoot.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) cockpitMeshes++;
+    });
+    assert.ok(
+      cockpitMeshes <= 56,
+      `Expected merged realistic cockpit <= 56 draw calls, got ${cockpitMeshes}`
+    );
   } finally {
     rig.dispose();
+    tex.dispose();
+  }
+});
+
+test('Performance optimizations: resolveOptimalDpr never supersamples above native DPR, and AI rivals swap to 3-draw-call CarLod2Proxy at distance', () => {
+  // 1080p 1x monitor on Ultra must stay at 1.0x (never forced to 2.0x 4K supersampling!)
+  assert.equal(resolveOptimalDpr(1.0, 'ultra', false, false, 1.0, 1920, 1080), 1.0);
+  // 5K Retina screen caps total pixels cleanly instead of shading 15M+ pixels
+  const retinaDpr = resolveOptimalDpr(2.0, 'ultra', false, false, 1.0, 2560, 1440);
+  assert.ok(retinaDpr < 1.5 && retinaDpr >= 1.0, `Expected pixel-budgeted Retina DPR, got ${retinaDpr}`);
+  // Adaptive DRS scales smoothly below 1.0 when GPU load rises
+  const scaled = resolveOptimalDpr(1.0, 'ultra', false, false, 0.85, 1920, 1080);
+  assert.equal(scaled, 0.85);
+  // Software GL stays at 1.0
+  assert.equal(resolveOptimalDpr(2.0, 'medium', false, true, 1.0, 1280, 720), 1.0);
+
+  // Verify buildRealCarRig attaches CarLod2Proxy for AI rivals, skips shadow casting on non-silhouette wheel markings, and swaps cleanly on LOD 2
+  const tex = new THREE.Texture();
+  const mockTextures = {
+    contactShadow: tex,
+    carbonNormal: tex,
+    carbonBump: tex,
+    carbonAlbedo: tex,
+    tireAlbedo: tex,
+    tireBump: tex,
+  } as unknown as ProceduralTextureSet;
+
+  const mockModel = new THREE.Group();
+  const bodyGeo = new THREE.BoxGeometry(1, 0.5, 4);
+  const bodyMat = new THREE.MeshStandardMaterial({ name: 'body', color: 0xff0000 });
+  const bodyMesh = new THREE.Mesh(bodyGeo, bodyMat);
+  bodyMesh.name = 'Bodywork_body';
+  const markingMesh = new THREE.Mesh(bodyGeo, bodyMat);
+  markingMesh.name = 'FrontLeftWheel_marking';
+  mockModel.add(bodyMesh, markingMesh);
+
+  const aiRig = buildRealCarRig(mockModel, DEFAULT_LIVERY, mockTextures, true, false, 'f1', 'soft', false, false, false);
+  try {
+    const lod2 = aiRig.bodyGroup.getObjectByName('CarLod2Proxy');
+    assert.ok(lod2, 'AI rival real car rig must attach lightweight CarLod2Proxy');
+    assert.equal(lod2.visible, false, 'CarLod2Proxy should be hidden at LOD 0');
+
+    // Non-silhouette marking mesh must not cast shadows
+    const clonedMarking = aiRig.bodyGroup.getObjectByName('FrontLeftWheel_marking') as THREE.Mesh;
+    const clonedBody = aiRig.bodyGroup.getObjectByName('Bodywork_body') as THREE.Mesh;
+    assert.equal(clonedBody.castShadow, true);
+    assert.equal(clonedMarking.castShadow, false);
+
+    // LOD 1 hides high-poly detail submeshes; LOD 2 swaps to 3-mesh CarLod2Proxy
+    aiRig.setLodLevel(1);
+    assert.equal(clonedMarking.visible, false);
+    assert.equal(lod2.visible, false);
+
+    aiRig.setLodLevel(2);
+    assert.equal(lod2.visible, true);
+
+    aiRig.setLodLevel(0);
+    assert.equal(lod2.visible, false);
+    assert.equal(clonedMarking.visible, true);
+  } finally {
+    aiRig.dispose();
+    bodyGeo.dispose();
+    bodyMat.dispose();
     tex.dispose();
   }
 });

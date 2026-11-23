@@ -2,49 +2,49 @@
   "version": 1,
   "license": "CC0-1.0",
   "count": 55,
-  "totalBytes": 20641108,
+  "totalBytes": 8489092,
   "models": [
     {
       "key": "ph_concrete_barrier",
       "file": "ph_concrete_barrier.glb",
       "source": "polyhaven:concrete_road_barrier_02",
       "license": "CC0",
-      "bytes": 2927052
+      "bytes": 678500
     },
     {
       "key": "ph_tyre_stack",
       "file": "ph_tyre_stack.glb",
       "source": "polyhaven:old_tyre",
       "license": "CC0",
-      "bytes": 2236212
+      "bytes": 209884
     },
     {
       "key": "ph_street_lamp",
       "file": "ph_street_lamp.glb",
       "source": "polyhaven:street_lamp_01",
       "license": "CC0",
-      "bytes": 2471576
+      "bytes": 855340
     },
     {
       "key": "ph_shrub",
       "file": "ph_shrub.glb",
       "source": "polyhaven:shrub_02",
       "license": "CC0",
-      "bytes": 1963264
+      "bytes": 849204
     },
     {
       "key": "ph_tool_cart",
       "file": "ph_tool_cart.glb",
       "source": "polyhaven:tool_cart",
       "license": "CC0",
-      "bytes": 3171480
+      "bytes": 1022336
     },
     {
       "key": "ph_generator",
       "file": "ph_generator.glb",
       "source": "polyhaven:portable_generator",
       "license": "CC0",
-      "bytes": 4185568
+      "bytes": 1187872
     },
     {
       "key": "grandstand_covered",

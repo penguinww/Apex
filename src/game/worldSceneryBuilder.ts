@@ -553,7 +553,8 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       floodlightPositions.push({ x: px, y: fs.y + 11.4, z: pz });
 
       const faceRot = Math.atan2(-sd * fs.rx, -sd * fs.rz);
-      if (isStreet && streetLampTpl && idx % 2 === 0) {
+      // Showcase high-poly scanned ph_street_lamp on hero pit-straight/start zone; use fast GLB double lamps around circuit
+      if (isStreet && streetLampTpl && idx < 4) {
         const sc = fitModelScale(streetLampTpl, { uniformHeight: 9.8 });
         pushBatch('ph_street_lamp', composeModelMatrix(px, fs.y, pz, faceRot, sc), false);
       } else if (qLampTpl && (isStreet || idx % 2 === 1)) {
@@ -598,7 +599,7 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
   const fenceTpl = getTpl('fence_straight');
   const phTyreTpl = getTpl('ph_tyre_stack');
 
-  const segStep = isLowDetail ? 9.2 : 6.4;
+  const segStep = isLowDetail ? 9.6 : 6.8;
   const wallSegCount = Math.max(40, Math.floor(trackLen / segStep));
   const wallHeight = isStreet ? 1.85 : 1.15;
 
@@ -618,6 +619,11 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
     ? fitModelScale(fenceTpl, { width: segStep * 1.02, height: 2.45, depth: 0.25 })
     : null;
 
+  // Budget high-poly 24k-tri scanned concrete barriers to hero pit-straight & periodic corner accents (~32 max)
+  // so street circuits stay <1M barrier tris instead of 41M tris!
+  let phBarrierPlaced = 0;
+  const phBarrierCap = isLowDetail ? 12 : quality === 'ultra' ? 32 : 20;
+
   for (let i = 0; i < wallSegCount; i++) {
     const wu = i / wallSegCount;
     const ws = sampleAt(wu, track);
@@ -631,9 +637,15 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       const wy = bankedY(ws, off, 0);
       const faceRot = Math.atan2(-sd * ws.rx, -sd * ws.rz);
 
-      if (isStreet && phBarrierScale) {
-        // Photorealistic 1K PBR scanned concrete road barriers on street circuits
+      if (
+        isStreet &&
+        phBarrierScale &&
+        phBarrierPlaced < phBarrierCap &&
+        (inPitWindow || i % 24 === 0)
+      ) {
+        // Photorealistic scanned concrete barriers on hero pit-straight & showcase zones
         pushBatch('ph_concrete_barrier', composeModelMatrix(wx, wy, wz, faceRot, phBarrierScale), false);
+        phBarrierPlaced++;
       } else if (i % 5 === 0 && redBarrierScale) {
         pushBatch('barrier_red', composeModelMatrix(wx, wy, wz, faceRot, redBarrierScale), false);
       } else if (i % 5 === 1 && whiteBarrierScale) {
@@ -986,11 +998,13 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       }
     }
 
-    // Trackside Photorealistic Poly Haven Scanned PBR Shrubs + Quaternius/Kenney Bushes
+    // Trackside Photorealistic Poly Haven Scanned PBR Shrubs (capped hero count) + fast Quaternius/Kenney Bushes
     if (!isStreet) {
-      const bushCount = isLowDetail ? 70 : quality === 'ultra' ? 210 : 140;
-      const bushKeys: WorldModelKey[] = ['ph_shrub', 'k_bush_detailed', 'q_bush_1'];
+      const bushCount = isLowDetail ? 70 : quality === 'ultra' ? 185 : 130;
+      const fastBushKeys: WorldModelKey[] = ['k_bush_detailed', 'q_bush_1'];
       const bushBaseLat = track.barrierOffset + 4.4;
+      let phShrubPlaced = 0;
+      const phShrubCap = isLowDetail ? 4 : quality === 'ultra' ? 16 : 10;
       for (let i = 0; i < bushCount; i++) {
         const bu = wrapU((i + rand() * 0.7) / bushCount);
         const bs = sampleAt(bu, track);
@@ -1000,9 +1014,9 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
         const bz = bs.z + bs.rz * (sd * dist);
         if (!isClearOfOtherTrackLoops(bx, bz, bu, 17, 0.03)) continue;
 
-        // Place Poly Haven PBR shrubs closer to the driver sightline, Kenney/Quaternius behind
-        const bKey: WorldModelKey =
-          dist < bushBaseLat + 5.5 && !isLowDetail ? 'ph_shrub' : bushKeys[i % bushKeys.length];
+        const useHeroShrub = dist < bushBaseLat + 4.5 && phShrubPlaced < phShrubCap && i % 6 === 0;
+        const bKey: WorldModelKey = useHeroShrub ? 'ph_shrub' : fastBushKeys[i % fastBushKeys.length];
+        if (useHeroShrub) phShrubPlaced++;
         const tpl = getTpl(bKey);
         if (!tpl) continue;
         const sc = fitModelScale(tpl, { uniformHeight: 1.15 + rand() * 1.15 });

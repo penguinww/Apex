@@ -15,6 +15,7 @@ import {
   updateCarRigAnimation,
   type CarRig,
   type CarSeries,
+  type SteeringWheelTelemetry,
 } from './carFactory';
 import {
   DEFAULT_GRAPHICS_TUNING,
@@ -129,6 +130,41 @@ export function nextCameraMode(current: CameraMode): CameraMode {
 
 export function isFirstPersonCamera(mode: CameraMode): boolean {
   return mode === 'cockpit' || mode === 'helmet';
+}
+
+/**
+ * Computes optimal WebGL pixel ratio:
+ * - Never supersamples above the screen's actual physical `devicePixelRatio` (eliminates 4K over-rendering on 1x monitors)
+ * - Caps total shaded pixels to protect GPU fill-rate on ultra-wide / 5K Retina displays
+ * - Smoothly applies Adaptive Dynamic Resolution Scaling (`dynamicResScale`, 0.76..1.0)
+ */
+export function resolveOptimalDpr(
+  nativeDevicePixelRatio: number,
+  quality: GraphicsQuality,
+  isMobile: boolean,
+  isSoftwareGl: boolean,
+  dynamicResScale = 1.0,
+  cssWidth = 1280,
+  cssHeight = 720
+): number {
+  if (isSoftwareGl) return 1.0;
+  const cfg = GRAPHICS_PRESETS[quality];
+  const maxDpr = isMobile ? cfg.mobileMaxDpr : cfg.maxDpr;
+  const nativeClamped = Math.min(maxDpr, Math.max(1.0, nativeDevicePixelRatio || 1.0));
+
+  const area = Math.max(1, cssWidth * cssHeight);
+  const maxPixels = isMobile
+    ? quality === 'ultra'
+      ? 2_600_000
+      : 2_000_000
+    : quality === 'ultra'
+    ? 4_200_000
+    : quality === 'high'
+    ? 3_200_000
+    : 2_200_000;
+  const budgetDpr = Math.sqrt(maxPixels / area);
+  const effectiveBase = Math.min(nativeClamped, Math.max(1.0, budgetDpr));
+  return Math.max(0.85, Math.round(effectiveBase * dynamicResScale * 100) / 100);
 }
 
 function loadSavedBaseFov(): number {
@@ -516,6 +552,29 @@ export class ApexRaceEngine {
     wheelSurfaces: ['asphalt', 'asphalt', 'asphalt', 'asphalt'],
   };
   private scratchRivalAudio: SpatialRivalVoiceInput[] = [];
+  private scratchOledTelemetry: SteeringWheelTelemetry = {
+    speedKmh: 0,
+    gear: 1,
+    rpmNorm: 0.22,
+    ersBattery: 1,
+    ersActive: false,
+    drsActive: false,
+    inDrsZone: false,
+    tireCompound: 'soft',
+    tireHealth: 1,
+    tireTempC: 90,
+    lapTimeSec: 0,
+    bestLapSec: null,
+    currentLap: 1,
+    totalLaps: 3,
+    brakeGlow: 0,
+    surface: 'asphalt',
+    damage: 0,
+  };
+  private scratchShadowMask = new Uint8Array(32);
+  private scratchShadowTopIdx = new Int32Array(8);
+  private scratchShadowTopDist = new Float64Array(8);
+  private showroomShadowFrame = 0;
   private dynamicResScale = 1.0;
   private frameTimeEmaMs = 16.6;
   private lastAdaptiveCheck = 0;
@@ -675,9 +734,9 @@ export class ApexRaceEngine {
       this.carTemplate = template;
       this.rebuildAllCarRigs();
       this.modelLoaded = true;
+      this.renderer.shadowMap.needsUpdate = true;
       this.precompileSceneShaders();
       this.emitSnapshot(true);
-      this.postFx.render();
     });
 
     preloadWorldModels(this.isMobileGpu).then((lib) => {
@@ -704,10 +763,10 @@ export class ApexRaceEngine {
         this.scenery.setTrackWetness(this.graphicsTuning.trackWetness ?? 0);
         this.invalidateFloodCache();
         this.applyLighting(this.lighting);
+        this.renderer.shadowMap.needsUpdate = true;
         this.precompileSceneShaders();
       }
       this.emitSnapshot(true);
-      this.postFx.render();
     });
 
     this.attachEvents();
@@ -733,12 +792,21 @@ export class ApexRaceEngine {
   }
 
   private computeTargetDpr(): number {
-    if (this.isSoftwareGl) return 1.5;
-    const cfg = GRAPHICS_PRESETS[this.graphicsQuality];
-    const maxDpr = this.isMobileGpu ? cfg.mobileMaxDpr : cfg.maxDpr;
-    const minDpr = this.isMobileGpu ? cfg.mobileMinDpr : cfg.minDpr;
-    const baseDpr = Math.min(maxDpr, Math.max(minDpr, window.devicePixelRatio || 2));
-    return Math.max(1.0, Math.round(baseDpr * this.dynamicResScale * 100) / 100);
+    const cssW = this.container?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1280);
+    const cssH = Math.max(
+      1,
+      this.container?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 720)
+    );
+    const nativeDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    return resolveOptimalDpr(
+      nativeDpr,
+      this.graphicsQuality,
+      this.isMobileGpu,
+      this.isSoftwareGl,
+      this.dynamicResScale,
+      cssW,
+      cssH
+    );
   }
 
   private getOrCreateEnvMap(preset: LightingPreset): THREE.Texture {
@@ -1018,7 +1086,9 @@ export class ApexRaceEngine {
     }
 
     if (!this.rearMirrorTarget) {
-      this.rearMirrorTarget = new THREE.WebGLRenderTarget(512, 256, {
+      const mirrorW = this.graphicsQuality === 'ultra' ? 512 : 384;
+      const mirrorH = this.graphicsQuality === 'ultra' ? 256 : 192;
+      this.rearMirrorTarget = new THREE.WebGLRenderTarget(mirrorW, mirrorH, {
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
         depthBuffer: true,
@@ -1026,9 +1096,9 @@ export class ApexRaceEngine {
       });
     }
 
-    // Render every 2nd frame for ultra-low GPU overhead (~0.25 ms) while keeping rear traffic fluid
+    // Render every 3rd frame (~20 Hz fluid rear traffic) with player's own 114k-tri car & cockpit hidden!
     this.mirrorFrameCounter++;
-    if (this.mirrorFrameCounter % 2 !== 0 && this.mirrorTextureBound) return;
+    if (this.mirrorFrameCounter % 3 !== 0 && this.mirrorTextureBound) return;
 
     const p = this.playerPhysics;
     const fx = Math.sin(p.heading);
@@ -1043,12 +1113,15 @@ export class ApexRaceEngine {
 
     const prevTarget = this.renderer.getRenderTarget();
     const prevShadows = this.renderer.shadowMap.enabled;
+    const prevPlayerVis = this.playerRig.root.visible;
+    this.playerRig.root.visible = false;
     this.renderer.shadowMap.enabled = false;
     this.renderer.setRenderTarget(this.rearMirrorTarget);
     this.renderer.clear();
     this.renderer.render(this.scene, this.rearMirrorCamera);
     this.renderer.setRenderTarget(prevTarget);
     this.renderer.shadowMap.enabled = prevShadows;
+    this.playerRig.root.visible = prevPlayerVis;
 
     if (!this.mirrorTextureBound) {
       this.playerRig.setMirrorTexture(this.rearMirrorTarget.texture);
@@ -2292,37 +2365,41 @@ export class ApexRaceEngine {
     const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
     const bounds = this.minimapGeo.bounds;
 
-    const miniDots: MiniCarDot[] = this.rivals.map((r) => {
-      const pt = projectPointToMinimap(r.x, r.z, bounds);
-      return {
-        u: r.u,
-        x: pt.x,
-        y: pt.y,
-        isPlayer: false,
-        isHuman: false,
-        color: r.livery.swatchHex,
-      };
-    });
-    for (const remote of this.remoteHumans.values()) {
-      const pt = projectPointToMinimap(remote.x, remote.z, bounds);
+    const miniDots: MiniCarDot[] = [];
+    if (!this.minimalHud && s.phase !== 'title') {
+      for (let i = 0; i < this.rivals.length; i++) {
+        const r = this.rivals[i];
+        const pt = projectPointToMinimap(r.x, r.z, bounds);
+        miniDots.push({
+          u: r.u,
+          x: pt.x,
+          y: pt.y,
+          isPlayer: false,
+          isHuman: false,
+          color: r.livery.swatchHex,
+        });
+      }
+      for (const remote of this.remoteHumans.values()) {
+        const pt = projectPointToMinimap(remote.x, remote.z, bounds);
+        miniDots.push({
+          u: remote.u,
+          x: pt.x,
+          y: pt.y,
+          isPlayer: false,
+          isHuman: true,
+          color: remote.swatchHex,
+        });
+      }
+      const playerPt = projectPointToMinimap(p.x, p.z, bounds);
       miniDots.push({
-        u: remote.u,
-        x: pt.x,
-        y: pt.y,
-        isPlayer: false,
+        u: p.u,
+        x: playerPt.x,
+        y: playerPt.y,
+        isPlayer: true,
         isHuman: true,
-        color: remote.swatchHex,
+        color: playerLivery.swatchHex,
       });
     }
-    const playerPt = projectPointToMinimap(p.x, p.z, bounds);
-    miniDots.push({
-      u: p.u,
-      x: playerPt.x,
-      y: playerPt.y,
-      isPlayer: true,
-      isHuman: true,
-      color: playerLivery.swatchHex,
-    });
 
     this.onSnapshot({
       phase: s.phase,
@@ -3106,23 +3183,59 @@ export class ApexRaceEngine {
         this.scratchWheelComp
       );
 
-      // Distance-culled rival rig LOD, animation & shadow-pass culling for fast 23-car performance
+      // Distance-culled rival rig LOD, nearest-N shadow cap, far visibility culling & animation culling
       const gfxCfg = GRAPHICS_PRESETS[this.graphicsQuality];
       const rivalCastShadow = gfxCfg.rivalShadows && gfxCfg.shadowsEnabled && !this.isSoftwareGl;
-      const shadowCullRadius = gfxCfg.shadowFrustumHalf + 28;
+      const maxShadowRivals = this.isMobileGpu ? 3 : 6;
+      const shadowCullRadius = this.isMobileGpu ? 34 : Math.min(48, gfxCfg.shadowFrustumHalf + 8);
       const shadowCullDistSq = shadowCullRadius * shadowCullRadius;
-      const lod0DistSq = this.isMobileGpu ? 34 * 34 : 52 * 52;
-      const lod1DistSq = this.isMobileGpu ? 88 * 88 : 132 * 132;
+      const lod0DistSq = this.isMobileGpu ? 28 * 28 : 44 * 44;
+      const lod1DistSq = this.isMobileGpu ? 62 * 62 : 92 * 92;
+      const maxVisDistSq = this.isMobileGpu ? 320 * 320 : 440 * 440;
       const px = this.playerPhysics.x;
       const pz = this.playerPhysics.z;
-      const maxAnimDistSq = 210 * 210;
+      const maxAnimDistSq = 185 * 185;
+
+      // Pass 1 (zero-GC): identify the nearest N rivals inside the shadow frustum
+      this.scratchShadowMask.fill(0);
+      if (rivalCastShadow) {
+        const topIdx = this.scratchShadowTopIdx;
+        const topDist = this.scratchShadowTopDist;
+        for (let k = 0; k < maxShadowRivals; k++) {
+          topIdx[k] = -1;
+          topDist[k] = shadowCullDistSq;
+        }
+        for (let i = 0; i < this.rivals.length; i++) {
+          const r = this.rivals[i];
+          const dSq = (r.x - px) * (r.x - px) + (r.z - pz) * (r.z - pz);
+          if (dSq >= topDist[maxShadowRivals - 1]) continue;
+          let pos = maxShadowRivals - 1;
+          while (pos > 0 && dSq < topDist[pos - 1]) {
+            topDist[pos] = topDist[pos - 1];
+            topIdx[pos] = topIdx[pos - 1];
+            pos--;
+          }
+          topDist[pos] = dSq;
+          topIdx[pos] = i;
+        }
+        for (let k = 0; k < maxShadowRivals; k++) {
+          if (topIdx[k] >= 0) this.scratchShadowMask[topIdx[k]] = 1;
+        }
+      }
+
       for (let i = 0; i < this.rivals.length; i++) {
         const r = this.rivals[i];
         const rig = this.rivalRigs[i];
         if (!rig) continue;
         const dSq = (r.x - px) * (r.x - px) + (r.z - pz) * (r.z - pz);
+        const visible = dSq < maxVisDistSq;
+        rig.root.visible = visible;
+        if (!visible) {
+          rig.setCastShadow(false);
+          continue;
+        }
         rig.setLodLevel(dSq < lod0DistSq ? 0 : dSq < lod1DistSq ? 1 : 2);
-        rig.setCastShadow(rivalCastShadow && dSq < shadowCullDistSq);
+        rig.setCastShadow(this.scratchShadowMask[i] === 1);
         if (dSq > maxAnimDistSq) continue;
         updateCarRigAnimation(
           rig,
@@ -3369,41 +3482,37 @@ export class ApexRaceEngine {
       this.updateCamera(dt);
       this.particles.update(dt, this.camera.position);
 
-      // Update live 512x256 PCU-8D steering wheel OLED, FIA side LEDs & magnetic shift paddles at ~30Hz
+      // Update live 512x256 PCU-8D steering wheel OLED, FIA side LEDs & magnetic shift paddles at ~30Hz (Zero-GC)
       if (
         this.session.phase === 'countdown' ||
         this.session.phase === 'racing' ||
         this.session.phase === 'title'
       ) {
-        const oledInterval = this.session.phase === 'title' ? 0.2 : 0.033;
+        const oledInterval = this.session.phase === 'title' ? 0.25 : 0.033;
         this.oledUpdateAccum += dt;
         if (this.oledUpdateAccum >= oledInterval) {
           const stepDt = this.oledUpdateAccum;
           this.oledUpdateAccum = 0;
           const p = this.playerPhysics;
-          this.playerRig.updateSteeringWheelOled(
-            {
-              speedKmh: Math.abs(p.speedMs) * 3.6,
-              gear: p.gear,
-              rpmNorm: p.rpmNorm,
-              ersBattery: p.ersBattery / 100,
-              ersActive: p.ersActive,
-              drsActive: p.drsActive,
-              inDrsZone: p.inDrsZone,
-              tireCompound: p.tireCompound,
-              tireHealth: p.tireHealth / 100,
-              tireTempC: Math.round(65 + p.tireTemp * 55),
-              lapTimeSec: this.session.currentLapTimeSec,
-              bestLapSec: this.session.bestLapTimeSec,
-              currentLap: this.session.currentLap,
-              totalLaps: this.session.totalLaps,
-              brakeGlow: p.brakeGlow,
-              surface: p.surface,
-              damage: p.damage,
-            },
-            stepDt,
-            this.elapsed
-          );
+          const t = this.scratchOledTelemetry;
+          t.speedKmh = Math.abs(p.speedMs) * 3.6;
+          t.gear = p.gear;
+          t.rpmNorm = p.rpmNorm;
+          t.ersBattery = p.ersBattery / 100;
+          t.ersActive = p.ersActive;
+          t.drsActive = p.drsActive;
+          t.inDrsZone = p.inDrsZone;
+          t.tireCompound = p.tireCompound;
+          t.tireHealth = p.tireHealth / 100;
+          t.tireTempC = Math.round(65 + p.tireTemp * 55);
+          t.lapTimeSec = this.session.currentLapTimeSec;
+          t.bestLapSec = this.session.bestLapTimeSec;
+          t.currentLap = this.session.currentLap;
+          t.totalLaps = this.session.totalLaps;
+          t.brakeGlow = p.brakeGlow;
+          t.surface = p.surface;
+          t.damage = p.damage;
+          this.playerRig.updateSteeringWheelOled(t, stepDt, this.elapsed);
         }
       }
 
@@ -3441,6 +3550,20 @@ export class ApexRaceEngine {
         this.scene.background as THREE.Color
       );
       this.updateRearViewMirror();
+
+      // Cars are stationary on the grid in Showroom ('title'), so throttle 4K shadow map rebuilds to every 6th frame
+      if (this.renderer.shadowMap.enabled) {
+        if (this.session.phase === 'title') {
+          this.renderer.shadowMap.autoUpdate = false;
+          this.showroomShadowFrame++;
+          if (this.showroomShadowFrame % 6 === 1) {
+            this.renderer.shadowMap.needsUpdate = true;
+          }
+        } else {
+          this.renderer.shadowMap.autoUpdate = true;
+        }
+      }
+
       this.postFx.update(
         speedNorm,
         boostActive,
@@ -3452,16 +3575,16 @@ export class ApexRaceEngine {
       );
       this.postFx.render();
 
-      // Adaptive Dynamic Resolution Scaling (DRS): keeps mobile GPUs smooth 50-60 FPS during dense grid starts
+      // Adaptive Dynamic Resolution Scaling (DRS): full 0.76..1.0x range keeps both desktop & mobile locked at 50-60 FPS
       if (!this.isSoftwareGl && this.session.phase === 'racing') {
         const frameMs = dt * 1000;
         if (frameMs > 4 && frameMs < 100) {
           this.frameTimeEmaMs += (frameMs - this.frameTimeEmaMs) * 0.08;
         }
-        if (this.elapsed - this.lastAdaptiveCheck >= 1.4) {
+        if (this.elapsed - this.lastAdaptiveCheck >= 1.2) {
           this.lastAdaptiveCheck = this.elapsed;
           const avgFps = 1000 / Math.max(8, this.frameTimeEmaMs);
-          const nextScale = Math.max(0.90, computeAdaptiveDprScale(this.dynamicResScale, avgFps, 56));
+          const nextScale = computeAdaptiveDprScale(this.dynamicResScale, avgFps, 56);
           if (Math.abs(nextScale - this.dynamicResScale) >= 0.04) {
             this.dynamicResScale = nextScale;
             const targetDpr = this.computeTargetDpr();

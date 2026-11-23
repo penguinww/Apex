@@ -866,7 +866,9 @@ export function createPostProcessingPipeline(
     const isWebGL2 = renderer.capabilities.isWebGL2;
     const maxSamples = isWebGL2 ? renderer.capabilities.maxSamples : 0;
     const desiredSamples = isMobile ? cfg.mobileMsaaSamples : cfg.msaaSamples;
-    const samples = isWebGL2 ? Math.min(desiredSamples, maxSamples) : 0;
+    // On HiDPI screens (dpr >= 1.5), 4x MSAA is visually indistinguishable from 8x while halving GPU fill-rate & resolve VRAM
+    const hiDpiCapped = dpr >= 1.5 ? Math.min(4, desiredSamples) : desiredSamples;
+    const samples = isWebGL2 ? Math.min(hiDpiCapped, maxSamples) : 0;
 
     renderTarget = new THREE.WebGLRenderTarget(rtW, rtH, {
       type: THREE.HalfFloatType,
