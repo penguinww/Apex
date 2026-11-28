@@ -33,15 +33,21 @@ import {
 } from './graphics';
 import { DEFAULT_LIVERY, SHOWCASE_LIVERIES } from './liveries';
 import {
+  ASSIST_PRESETS,
   SERIES_PHYSICS,
+  TIRE_COMPOUNDS,
   applyLapTireWear,
   createInitialCarState,
   getTireHealthStatus,
+  getWeatherWetness,
+  nextTireCompound,
   stepCarPhysics,
+  type AssistPresetId,
   type CarPhysicsState,
   type ControlInputs,
   type TireCompound,
   type TireHealthStatus,
+  type WeatherCondition,
 } from './physics';
 import {
   createRaceParticleSystem,
@@ -50,9 +56,12 @@ import {
 import {
   createRaceSession,
   stepRaceSession,
+  type MarshalFlag,
   type RacePhase,
   type RaceSessionState,
+  type RaceSessionTelemetryInput,
   type RemoteStandingInput,
+  type SectorColor,
   type StandingEntry,
 } from './raceRules';
 import type { RemoteTelemetryUpdate } from './multiplayerClient';
@@ -79,6 +88,7 @@ import {
 import { createProceduralTextures } from './textures';
 import {
   TRACK,
+  elevationSlopeAt,
   fetchTrackData,
   getTrackBounds,
   sampleAt,
@@ -262,6 +272,8 @@ export interface RaceHudSnapshot {
   worldModelsLoaded: boolean;
   loadingTrack: boolean;
   aiDifficulty: AiDifficulty;
+  weather: WeatherCondition;
+  assistPreset: AssistPresetId;
 
   // Live race telemetry & tire wear status
   speedKmh: number;
@@ -269,20 +281,29 @@ export interface RaceHudSnapshot {
   rpmNorm: number;
   ersBattery: number;
   ersActive: boolean;
+  ersHarvesting: boolean;
   inDrsZone: boolean;
   drsActive: boolean;
+  drsDetectionArmed: boolean;
   slipstreamActive: boolean;
   tireTemp: number;
   tireCompound: TireCompound;
   tireHealth: number;
   tireStatus: TireHealthStatus;
+  flatSpot: number;
+  brakeBias: number;
+  inPitLane: boolean;
+  pitLimiterActive: boolean;
+  pitStopTimer: number;
+  pitRequested: boolean;
+  nextPitCompound: TireCompound;
   damage: number;
   frontWingDamage: number;
   retired: boolean;
   surface: string;
   cornerName: string;
 
-  // Race progress & timing
+  // Race progress, FIA sector splits, flags & timing
   position: number;
   totalCars: number;
   currentLap: number;
@@ -291,6 +312,13 @@ export interface RaceHudSnapshot {
   currentLapTimeSec: number;
   bestLapTimeSec: number | null;
   lastLapTimeSec: number | null;
+  sectorColors: [SectorColor, SectorColor, SectorColor];
+  lastSectorTimes: [number | null, number | null, number | null];
+  flagStatus: MarshalFlag;
+  trackLimitsWarnings: number;
+  timePenaltySec: number;
+  gapAheadSec: number | null;
+  radioMessage: string;
   redLights: number;
   lightsOut: boolean;
   lightsBannerTimer: number;
@@ -447,6 +475,22 @@ export class ApexRaceEngine {
   private liveryId = DEFAULT_LIVERY.id;
   private tireCompound: TireCompound = 'soft';
   private aiDifficulty: AiDifficulty = 'easy';
+  private weather: WeatherCondition = 'dry';
+  private assistPreset: AssistPresetId = 'sport';
+  private brakeBias = 0.56;
+  private pitRequested = false;
+  private nextPitCompound: TireCompound = 'medium';
+  private radioMessage = '';
+  private radioTimer = 0;
+  private radioWarnedWornTires = false;
+  private radioAnnouncedDrsLap2 = false;
+  private lastInPitLane = false;
+  private scratchSessionTelemetry: RaceSessionTelemetryInput = {
+    surface: 'asphalt',
+    speedMs: 0,
+    throttle: 0,
+    inPitLane: false,
+  };
   private lighting: LightingPreset = this.activeCatalog.defaultLighting;
   private graphicsQuality: GraphicsQuality;
   private cameraMode: CameraMode = 'cockpit';
@@ -549,6 +593,12 @@ export class ApexRaceEngine {
     revLimiterActive: false,
     engineLoad: 0,
     downshiftBlip: false,
+    shiftCutTimer: 0,
+    drsActive: false,
+    inDrsZone: false,
+    bottoming: 0,
+    series: 'f1',
+    dt: 0.016,
     wheelSurfaces: ['asphalt', 'asphalt', 'asphalt', 'asphalt'],
   };
   private scratchRivalAudio: SpatialRivalVoiceInput[] = [];
@@ -622,7 +672,7 @@ export class ApexRaceEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xb8d8f8);
-    this.scene.fog = new THREE.Fog(0xb8d8f8, 70, 280);
+    this.scene.fog = new THREE.Fog(0xb8d8f8, 380, 2400);
 
     const aspect = initW / initH;
     this.camera = new THREE.PerspectiveCamera(60, aspect, 0.035, 7600);
@@ -889,7 +939,7 @@ export class ApexRaceEngine {
         r.livery,
         rivalCastShadow,
         false,
-        rivalCompounds[idx % rivalCompounds.length]
+        r.phys?.tireCompound ?? rivalCompounds[idx % rivalCompounds.length]
       );
       this.scene.add(rig.root);
       return rig;
@@ -913,7 +963,8 @@ export class ApexRaceEngine {
     const startU = track.startLineU ?? 0;
 
     const aiCount = this.multiplayerActive ? this.multiplayerAiCount : 22;
-    this.rivals = createRivalGrid(track, this.liveryId, aiCount, this.rivalryHeatMap);
+    const wetness = this.getEffectiveWetness();
+    this.rivals = createRivalGrid(track, this.liveryId, aiCount, this.rivalryHeatMap, wetness);
 
     // In multiplayer, human players start at the front slots (P1..P8) and AI fillers line up behind them
     const totalGridCars = this.multiplayerActive
@@ -964,6 +1015,13 @@ export class ApexRaceEngine {
       playerSlot.lateralOffset,
       this.tireCompound
     );
+    this.playerPhysics.brakeBias = this.brakeBias;
+    this.pitRequested = false;
+    this.lastInPitLane = false;
+    this.radioMessage = '';
+    this.radioTimer = 0;
+    this.radioWarnedWornTires = false;
+    this.radioAnnouncedDrsLap2 = false;
 
     // Place remote human cars on their assigned starting grid slots
     for (const remote of this.remoteHumans.values()) {
@@ -1006,6 +1064,7 @@ export class ApexRaceEngine {
     } else {
       for (let i = 0; i < this.rivals.length; i++) {
         applyLiveryToCarRig(this.rivalRigs[i], this.rivals[i].livery);
+        applyTireCompoundToCarRig(this.rivalRigs[i], this.rivals[i].phys.tireCompound);
       }
       this.syncCarMeshes();
     }
@@ -1018,6 +1077,9 @@ export class ApexRaceEngine {
   }
 
   private syncCarMeshes(): void {
+    const playerSlopePitch = -Math.atan(
+      elevationSlopeAt(this.playerPhysics.trackIdx, this.activeTrack)
+    );
     this.playerRig.root.position.set(
       this.playerPhysics.x,
       this.playerPhysics.y + this.playerPhysics.groundClearance,
@@ -1025,7 +1087,7 @@ export class ApexRaceEngine {
     );
     this.playerRig.root.rotation.order = 'YXZ';
     this.playerRig.root.rotation.set(
-      0,
+      playerSlopePitch,
       this.playerPhysics.heading,
       -this.playerPhysics.bankAngleRad
     );
@@ -1034,9 +1096,12 @@ export class ApexRaceEngine {
       const r = this.rivals[i];
       const rig = this.rivalRigs[i];
       if (!rig) continue;
+      const rivalSlopePitch = -Math.atan(
+        elevationSlopeAt(r.phys.trackIdx, this.activeTrack)
+      );
       rig.root.position.set(r.x, r.y + r.phys.groundClearance, r.z);
       rig.root.rotation.order = 'YXZ';
-      rig.root.rotation.set(0, r.heading, -r.phys.bankAngleRad);
+      rig.root.rotation.set(rivalSlopePitch, r.heading, -r.phys.bankAngleRad);
     }
 
     for (const remote of this.remoteHumans.values()) {
@@ -1104,17 +1169,24 @@ export class ApexRaceEngine {
     const fx = Math.sin(p.heading);
     const fz = Math.cos(p.heading);
     const baseY = p.y + p.groundClearance;
+    const trackSlope = elevationSlopeAt(p.trackIdx, this.activeTrack);
 
     // Anchor just behind rear wing looking cleanly back down the racing line
     this.rearMirrorCamera.position.set(p.x - fx * 2.48, baseY + 0.94, p.z - fz * 2.48);
     this.rearMirrorCamera.up.set(0, 1, 0);
-    this.rearMirrorCamera.lookAt(p.x - fx * 48, baseY + 0.72, p.z - fz * 48);
+    this.rearMirrorCamera.lookAt(
+      p.x - fx * 48,
+      baseY + 0.72 - trackSlope * 45.5,
+      p.z - fz * 48
+    );
     this.rearMirrorCamera.updateMatrixWorld();
 
     const prevTarget = this.renderer.getRenderTarget();
     const prevShadows = this.renderer.shadowMap.enabled;
     const prevPlayerVis = this.playerRig.root.visible;
+    const prevSpeedVis = this.speedOverlay.mesh.visible;
     this.playerRig.root.visible = false;
+    this.speedOverlay.mesh.visible = false;
     this.renderer.shadowMap.enabled = false;
     this.renderer.setRenderTarget(this.rearMirrorTarget);
     this.renderer.clear();
@@ -1122,6 +1194,7 @@ export class ApexRaceEngine {
     this.renderer.setRenderTarget(prevTarget);
     this.renderer.shadowMap.enabled = prevShadows;
     this.playerRig.root.visible = prevPlayerVis;
+    this.speedOverlay.mesh.visible = prevSpeedVis;
 
     if (!this.mirrorTextureBound) {
       this.playerRig.setMirrorTexture(this.rearMirrorTarget.texture);
@@ -1136,6 +1209,7 @@ export class ApexRaceEngine {
     const spec = CAR_SERIES_SPECS[this.series];
     const sy = spec.bodyScale[1];
     const sz = spec.bodyScale[2];
+    const trackSlope = elevationSlopeAt(p.trackIdx, this.activeTrack);
 
     this.smoothHeadLong = 0;
     this.smoothHeadLat = 0;
@@ -1147,16 +1221,32 @@ export class ApexRaceEngine {
       const eyeY = (isHelmet ? 0.715 : 0.735) * sy;
       const eyeZ = (isHelmet ? -0.065 : -0.045) * sz;
       this.smoothCamPos.set(p.x + fx * eyeZ, p.y + eyeY, p.z + fz * eyeZ);
-      this.smoothLookTarget.set(p.x + fx * 34, p.y + eyeY - (isHelmet ? 1.50 : 1.45), p.z + fz * 34);
+      this.smoothLookTarget.set(
+        p.x + fx * 34,
+        p.y + eyeY - (isHelmet ? 1.50 : 1.45) + trackSlope * 34,
+        p.z + fz * 34
+      );
     } else if (this.cameraMode === 'tcam') {
       this.smoothCamPos.set(p.x - fx * 0.24, p.y + 1.18 * sy, p.z - fz * 0.24);
-      this.smoothLookTarget.set(p.x + fx * 28, p.y + 0.86, p.z + fz * 28);
+      this.smoothLookTarget.set(
+        p.x + fx * 28,
+        p.y + 0.86 + trackSlope * 28,
+        p.z + fz * 28
+      );
     } else if (this.cameraMode === 'nose') {
       this.smoothCamPos.set(p.x + fx * (1.68 * sz), p.y + 0.42 * sy, p.z + fz * (1.68 * sz));
-      this.smoothLookTarget.set(p.x + fx * 36, p.y + 0.36, p.z + fz * 36);
+      this.smoothLookTarget.set(
+        p.x + fx * 36,
+        p.y + 0.36 + trackSlope * 36,
+        p.z + fz * 36
+      );
     } else {
       this.smoothCamPos.set(p.x - fx * 6.9, p.y + 2.74, p.z - fz * 6.9);
-      this.smoothLookTarget.set(p.x + fx * 11.2, p.y + 0.12, p.z + fz * 11.2);
+      this.smoothLookTarget.set(
+        p.x + fx * 11.2,
+        p.y + 0.12 + trackSlope * 11.2,
+        p.z + fz * 11.2
+      );
     }
     this.camera.position.copy(this.smoothCamPos);
     this.camera.up.set(0, 1, 0);
@@ -1234,6 +1324,7 @@ export class ApexRaceEngine {
     this.smoothBrakeFov += (targetBrakeFov - this.smoothBrakeFov) * (1 - Math.exp(-11 * dt));
 
     const baseCarY = p.y + p.groundClearance;
+    const trackSlope = elevationSlopeAt(p.trackIdx, this.activeTrack);
 
     if (this.cameraMode === 'cockpit' || this.cameraMode === 'helmet') {
       const isHelmet = this.cameraMode === 'helmet';
@@ -1254,58 +1345,55 @@ export class ApexRaceEngine {
 
       this.scratchCamGoal.set(
         p.x + fx * eyeZ + rx * eyeLat,
-        baseCarY + eyeY - p.pitchAngle * 0.14 + rpmBuzz,
+        baseCarY + eyeY - p.pitchAngle * 0.14 + eyeZ * trackSlope + rpmBuzz,
         p.z + fz * eyeZ + rz * eyeLat
       );
       this.scratchLookGoal.set(
         this.scratchCamGoal.x + gfx * lookDist,
-        this.scratchCamGoal.y - (isHelmet ? 1.50 : 1.45) - p.pitchAngle * 14,
+        this.scratchCamGoal.y - (isHelmet ? 1.50 : 1.45) - p.pitchAngle * 14 + trackSlope * lookDist,
         this.scratchCamGoal.z + gfz * lookDist
       );
-      // Rigid-fast cockpit attachment with subtle G-force suspension absorption (no lag behind Halo/wheel!)
-      const cockpitDamp = 1 - Math.exp(-42 * dt);
-      this.smoothCamPos.lerp(this.scratchCamGoal, cockpitDamp);
-      this.smoothLookTarget.lerp(this.scratchLookGoal, cockpitDamp);
+      // Rigid car-local attachment: smoothed G-force head motion is already in eyeZ/eyeLat, so copy directly to eliminate world-space lag into the Halo/headrest at 340 km/h
+      this.smoothCamPos.copy(this.scratchCamGoal);
+      this.smoothLookTarget.copy(this.scratchLookGoal);
     } else if (this.cameraMode === 'tcam') {
       this.scratchCamGoal.set(
         p.x - fx * 0.24 + rx * (this.smoothLateralLean * 0.18),
-        baseCarY + 1.18 * sy,
+        baseCarY + 1.18 * sy - 0.24 * trackSlope,
         p.z - fz * 0.24 + rz * (this.smoothLateralLean * 0.18)
       );
       this.scratchLookGoal.set(
         p.x + fx * 28 + rx * this.smoothLateralLean,
-        baseCarY + 0.84 - p.pitchAngle * 14,
+        baseCarY + 0.84 - p.pitchAngle * 14 + trackSlope * 28,
         p.z + fz * 28 + rz * this.smoothLateralLean
       );
-      const tcamDamp = 1 - Math.exp(-28 * dt);
-      this.smoothCamPos.lerp(this.scratchCamGoal, tcamDamp);
-      this.smoothLookTarget.lerp(this.scratchLookGoal, tcamDamp);
+      this.smoothCamPos.copy(this.scratchCamGoal);
+      this.smoothLookTarget.copy(this.scratchLookGoal);
     } else if (this.cameraMode === 'nose') {
       const noseZ = 1.68 * sz;
       this.scratchCamGoal.set(
         p.x + fx * noseZ,
-        baseCarY + 0.42 * sy,
+        baseCarY + 0.42 * sy + noseZ * trackSlope,
         p.z + fz * noseZ
       );
       this.scratchLookGoal.set(
         this.scratchCamGoal.x + fx * 38 + rx * (this.smoothLateralLean * 0.6),
-        baseCarY + 0.34 - p.pitchAngle * 16,
+        baseCarY + 0.34 - p.pitchAngle * 16 + trackSlope * 38,
         this.scratchCamGoal.z + fz * 38 + rz * (this.smoothLateralLean * 0.6)
       );
-      const noseDamp = 1 - Math.exp(-36 * dt);
-      this.smoothCamPos.lerp(this.scratchCamGoal, noseDamp);
-      this.smoothLookTarget.lerp(this.scratchLookGoal, noseDamp);
+      this.smoothCamPos.copy(this.scratchCamGoal);
+      this.smoothLookTarget.copy(this.scratchLookGoal);
     } else {
       const distBack = 6.9 + speedRatio * 1.15;
       const heightUp = 2.74 + speedRatio * 0.24;
       this.scratchCamGoal.set(
         p.x - fx * distBack + rx * (this.smoothLateralLean * 0.65),
-        p.y + p.groundClearance * 0.45 + heightUp,
+        p.y + p.groundClearance * 0.45 + heightUp - distBack * trackSlope * 0.5,
         p.z - fz * distBack + rz * (this.smoothLateralLean * 0.65)
       );
       this.scratchLookGoal.set(
         p.x + fx * 11.2,
-        p.y + p.groundClearance * 0.5 + 0.12,
+        p.y + p.groundClearance * 0.5 + 0.12 + trackSlope * 11.2,
         p.z + fz * 11.2
       );
 
@@ -1315,11 +1403,19 @@ export class ApexRaceEngine {
       this.smoothLookTarget.lerp(this.scratchLookGoal, lookDamp);
     }
 
-    // Subtle kerb/gravel/impact & high-speed helmet aero buffet vibration
+    // Subtle kerb/gravel/impact & high-speed helmet aero buffet vibration (projected along car-local right & vertical axes)
     this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 2.8);
+    const wheelOnKerb = p.wheels.some((w) => w.surface === 'kerb');
+    const wheelOnGravel = p.wheels.some((w) => w.surface === 'gravel');
+    const wheelOnGrass = p.wheels.some((w) => w.surface === 'grass');
     const roughShake =
-      (p.surface === 'gravel' ? 0.14 : p.surface === 'kerb' ? 0.042 : p.surface === 'grass' ? 0.08 : 0) *
-      speedRatio;
+      (p.surface === 'gravel' || wheelOnGravel
+        ? 0.14
+        : p.surface === 'kerb' || wheelOnKerb
+        ? 0.042
+        : p.surface === 'grass' || wheelOnGrass
+        ? 0.08
+        : 0) * speedRatio;
     const isFpv = isFirstPersonCamera(this.cameraMode);
     const aeroBuffet =
       this.cameraMode === 'helmet'
@@ -1327,16 +1423,31 @@ export class ApexRaceEngine {
         : this.cameraMode === 'cockpit' || this.cameraMode === 'nose'
         ? speedRatio * speedRatio * 0.0045
         : 0;
+    const curSlip = this.scratchInputs.slipstreamFactor ?? 0;
+    const wakeTurbulence =
+      curSlip > 0.4 && speedRatio > 0.52
+        ? (curSlip - 0.4) * speedRatio * (isFpv ? 0.009 : 0.016)
+        : 0;
+    const flatSpotBuzz =
+      p.flatSpot > 0.04 && p.groundClearance < 0.03
+        ? p.flatSpot * speedRatio * (isFpv ? 0.014 : 0.024)
+        : 0;
     const traumaScale = isFpv ? 0.055 : 0.18;
     const totalShake =
       this.cameraTrauma * this.cameraTrauma * traumaScale +
       roughShake * (isFpv ? 0.24 : 1.0) +
-      aeroBuffet;
+      aeroBuffet +
+      wakeTurbulence;
 
     this.camera.position.copy(this.smoothCamPos);
-    if (totalShake > 0.001) {
-      this.camera.position.x += Math.sin(this.elapsed * 59) * totalShake;
-      this.camera.position.y += Math.cos(this.elapsed * 67) * totalShake * 0.72;
+    if (totalShake > 0.001 || flatSpotBuzz > 0.0005) {
+      const wheelFreq = Math.max(18, Math.min(88, Math.abs(p.speedMs) * 2.8));
+      const flatVib = flatSpotBuzz > 0 ? Math.sin(this.elapsed * wheelFreq) * flatSpotBuzz : 0;
+      const latVib = Math.sin(this.elapsed * 59) * totalShake + flatVib * 0.45;
+      const vertVib = Math.cos(this.elapsed * 67) * totalShake * 0.72 + flatVib;
+      this.camera.position.x += rx * latVib;
+      this.camera.position.y += vertVib;
+      this.camera.position.z += rz * latVib;
     }
 
     // Horizon tilt: road banking alignment + subtle lateral neck roll in cockpit/helmet POV
@@ -1404,7 +1515,12 @@ export class ApexRaceEngine {
     if (preset === 'night') {
       const fogColor = 0x0b1424;
       (this.scene.background as THREE.Color).setHex(fogColor);
-      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) {
+        this.scene.fog.color.setHex(fogColor);
+        this.scene.fog.near = 420;
+        this.scene.fog.far = 2600;
+      }
+      this.renderer.toneMappingExposure = 1.14;
       this.hemiLight.color.setHex(0x6688c4);
       this.hemiLight.groundColor.setHex(0x131b29);
       this.hemiLight.intensity = 0.88;
@@ -1417,7 +1533,12 @@ export class ApexRaceEngine {
     } else if (preset === 'golden') {
       const fogColor = 0xe4a26c;
       (this.scene.background as THREE.Color).setHex(fogColor);
-      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) {
+        this.scene.fog.color.setHex(fogColor);
+        this.scene.fog.near = 360;
+        this.scene.fog.far = 2300;
+      }
+      this.renderer.toneMappingExposure = 1.05;
       this.hemiLight.color.setHex(0xf6cca2);
       this.hemiLight.groundColor.setHex(0x333620);
       this.hemiLight.intensity = 0.74;
@@ -1430,7 +1551,12 @@ export class ApexRaceEngine {
     } else if (preset === 'desert') {
       const fogColor = 0xe5cfa8;
       (this.scene.background as THREE.Color).setHex(fogColor);
-      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) {
+        this.scene.fog.color.setHex(fogColor);
+        this.scene.fog.near = 350;
+        this.scene.fog.far = 2250;
+      }
+      this.renderer.toneMappingExposure = 0.92;
       this.hemiLight.color.setHex(0xfaecd2);
       this.hemiLight.groundColor.setHex(0x846743);
       this.hemiLight.intensity = 0.76;
@@ -1443,7 +1569,12 @@ export class ApexRaceEngine {
     } else if (preset === 'coastal') {
       const fogColor = 0xb8d8f8;
       (this.scene.background as THREE.Color).setHex(fogColor);
-      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) {
+        this.scene.fog.color.setHex(fogColor);
+        this.scene.fog.near = 420;
+        this.scene.fog.far = 2600;
+      }
+      this.renderer.toneMappingExposure = 0.94;
       this.hemiLight.color.setHex(0xcce8fa);
       this.hemiLight.groundColor.setHex(0x33584f);
       this.hemiLight.intensity = 0.82;
@@ -1456,7 +1587,12 @@ export class ApexRaceEngine {
     } else {
       const fogColor = 0xb8d8f8;
       (this.scene.background as THREE.Color).setHex(fogColor);
-      if (this.scene.fog instanceof THREE.Fog) this.scene.fog.color.setHex(fogColor);
+      if (this.scene.fog instanceof THREE.Fog) {
+        this.scene.fog.color.setHex(fogColor);
+        this.scene.fog.near = 380;
+        this.scene.fog.far = 2400;
+      }
+      this.renderer.toneMappingExposure = 0.93;
       this.hemiLight.color.setHex(0xc4dff8);
       this.hemiLight.groundColor.setHex(0x395426);
       this.hemiLight.intensity = 0.78;
@@ -1468,12 +1604,37 @@ export class ApexRaceEngine {
       this.scenery.setFloodlights(0.5);
     }
 
+    const wetness = this.getEffectiveWetness();
+    this.skyDome.setWeatherWetness(wetness);
+    this.scenery.setTrackWetness(wetness);
+    if (wetness > 0.05) {
+      const rainFogTarget = new THREE.Color(preset === 'night' ? 0x0d1522 : 0x6b7888);
+      (this.scene.background as THREE.Color).lerp(rainFogTarget, wetness * 0.85);
+      if (this.scene.fog instanceof THREE.Fog) {
+        this.scene.fog.color.copy(this.scene.background as THREE.Color);
+        this.scene.fog.near *= 1 - wetness * 0.48;
+        this.scene.fog.far *= 1 - wetness * 0.52;
+      }
+      if (preset !== 'night') {
+        this.sunLight.intensity *= 1 - wetness * 0.62;
+        this.hemiLight.intensity *= 1 - wetness * 0.14;
+        this.scenery.setFloodlights(Math.max(0.5, wetness * 1.45));
+      }
+    }
+
     if (this.customTuningActive) {
       this.applyGraphicsTuningToScene();
     }
 
     this.invalidateFloodCache();
     this.updateSunForPlayer();
+  }
+
+  private getEffectiveWetness(): number {
+    if (this.customTuningActive && this.graphicsTuning.trackWetness !== undefined) {
+      return Math.max(getWeatherWetness(this.weather), this.graphicsTuning.trackWetness);
+    }
+    return getWeatherWetness(this.weather);
   }
 
   private invalidateFloodCache(): void {
@@ -1500,23 +1661,33 @@ export class ApexRaceEngine {
     const leadX = Math.round(rawLeadX / texelStep) * texelStep;
     const leadZ = Math.round(rawLeadZ / texelStep) * texelStep;
 
+    const sunDist = 340;
     if (this.customTuningActive) {
       const elRad = (Math.max(5, Math.min(85, this.graphicsTuning.sunElevation)) * Math.PI) / 180;
-      const dist = 340;
-      const horiz = Math.cos(elRad) * dist;
-      const vert = Math.sin(elRad) * dist;
-      this.sunLight.position.set(leadX + horiz * 0.78, p.y + vert, leadZ + horiz * 0.62);
-      this.rimLight.position.set(leadX - 160, p.y + 125, leadZ - 120);
-      this.skyDome.getSunDir().set(Math.cos(elRad) * 0.78, Math.sin(elRad), Math.cos(elRad) * 0.62).normalize();
-    } else if (this.lighting === 'golden') {
-      this.sunLight.position.set(leadX + 240, p.y + 110, leadZ - 180);
-      this.rimLight.position.set(leadX - 180, p.y + 95, leadZ + 150);
-    } else if (this.lighting === 'night') {
-      this.sunLight.position.set(leadX - 120, p.y + 240, leadZ - 140);
-      this.rimLight.position.set(leadX + 140, p.y + 110, leadZ + 120);
+      const sunDir = this.skyDome.getSunDir();
+      sunDir.set(Math.cos(elRad) * 0.78, Math.sin(elRad), Math.cos(elRad) * 0.62).normalize();
+      this.sunLight.position.set(
+        leadX + sunDir.x * sunDist,
+        p.y + sunDir.y * sunDist,
+        leadZ + sunDir.z * sunDist
+      );
+      this.rimLight.position.set(
+        leadX - sunDir.x * 220,
+        p.y + 125,
+        leadZ - sunDir.z * 220
+      );
     } else {
-      this.sunLight.position.set(leadX + 180, p.y + 290, leadZ + 140);
-      this.rimLight.position.set(leadX - 160, p.y + 125, leadZ - 120);
+      const sunDir = this.skyDome.getSunDir();
+      this.sunLight.position.set(
+        leadX + sunDir.x * sunDist,
+        p.y + Math.max(85, sunDir.y * sunDist),
+        leadZ + sunDir.z * sunDist
+      );
+      this.rimLight.position.set(
+        leadX - sunDir.x * 220,
+        p.y + 115,
+        leadZ - sunDir.z * 220
+      );
     }
     this.sunLight.target.position.set(leadX, p.y, leadZ);
     this.rimLight.target.position.set(p.x, p.y, p.z);
@@ -1985,6 +2156,7 @@ export class ApexRaceEngine {
     this.audio.setCameraMode(this.cameraMode);
     if (this.session.phase !== 'title') {
       this.snapCameraImmediate();
+      this.postFx?.render();
     } else {
       this.syncPlayerCockpitVisibility();
     }
@@ -2175,10 +2347,10 @@ export class ApexRaceEngine {
   public resetGraphicsTuning(): void {
     this.customTuningActive = false;
     this.graphicsTuning = { ...DEFAULT_GRAPHICS_TUNING };
-    this.renderer.toneMappingExposure = 0.88;
+    this.renderer.toneMappingExposure = 0.93;
     if (this.scene.fog instanceof THREE.Fog) {
-      this.scene.fog.near = 70;
-      this.scene.fog.far = 280;
+      this.scene.fog.near = 380;
+      this.scene.fog.far = 2400;
     }
     this.postFx.setTuningOverrides({
       exposure: undefined,
@@ -2217,8 +2389,8 @@ export class ApexRaceEngine {
     this.scenery.setTrackWetness(t.trackWetness ?? 0);
     if (this.scene.fog instanceof THREE.Fog) {
       const fogScale = Math.max(0.15, t.fogDensity);
-      this.scene.fog.near = 70 / fogScale;
-      this.scene.fog.far = 280 / fogScale;
+      this.scene.fog.near = 380 / fogScale;
+      this.scene.fog.far = 2400 / fogScale;
     }
     this.postFx.setTuningOverrides({
       exposure: t.exposure,
@@ -2231,18 +2403,106 @@ export class ApexRaceEngine {
     this.emitSnapshot(true);
   }
 
+  public setWeather(weather: WeatherCondition): void {
+    if (this.weather === weather) return;
+    this.weather = weather;
+    const wetness = this.getEffectiveWetness();
+    if (this.session.phase === 'title') {
+      const autoStartTire: TireCompound =
+        weather === 'rain' ? 'wet' : weather === 'damp' ? 'inter' : 'soft';
+      this.tireCompound = autoStartTire;
+      this.nextPitCompound = weather === 'rain' ? 'wet' : weather === 'damp' ? 'inter' : 'medium';
+      if (this.playerPhysics) {
+        this.playerPhysics.tireCompound = autoStartTire;
+      }
+      applyTireCompoundToCarRig(this.playerRig, autoStartTire);
+      this.rivals = createRivalGrid(
+        this.activeTrack,
+        this.liveryId,
+        22,
+        this.rivalryHeatMap,
+        wetness
+      );
+      for (let i = 0; i < this.rivals.length; i++) {
+        if (this.rivalRigs[i]) {
+          applyTireCompoundToCarRig(this.rivalRigs[i], this.rivals[i].phys.tireCompound);
+        }
+      }
+      this.syncCarMeshes();
+    } else if (this.session.phase === 'racing') {
+      if (weather === 'rain') {
+        this.nextPitCompound = 'wet';
+        this.triggerEngineerRadio('Heavy rain hitting the circuit — DRS disabled, box for Full Wets!');
+      } else if (weather === 'damp') {
+        this.nextPitCompound = 'inter';
+        this.triggerEngineerRadio('Track is damp — Inters are the crossover tyre, watch painted kerbs.');
+      } else {
+        this.nextPitCompound = 'medium';
+        this.triggerEngineerRadio('Track drying rapidly — slicks ready in the pit lane.');
+      }
+    }
+    this.applyLighting(this.lighting);
+    this.emitSnapshot(true);
+  }
+
+  public setAssistPreset(preset: AssistPresetId): void {
+    if (this.assistPreset === preset) return;
+    this.assistPreset = preset;
+    this.emitSnapshot(true);
+  }
+
+  public adjustBrakeBias(delta: number): void {
+    const next = Math.round(Math.max(0.50, Math.min(0.64, this.brakeBias + delta)) * 1000) / 1000;
+    if (next === this.brakeBias) return;
+    this.brakeBias = next;
+    if (this.playerPhysics) {
+      this.playerPhysics.brakeBias = next;
+    }
+    this.emitSnapshot(true);
+  }
+
+  public togglePitRequest(): void {
+    if (this.playerPhysics?.inPitLane) return;
+    this.pitRequested = !this.pitRequested;
+    if (this.pitRequested) {
+      const label = TIRE_COMPOUNDS[this.nextPitCompound]?.label ?? 'Medium';
+      this.triggerEngineerRadio(`Copy, box this lap for ${label}s — pit entry right, 80 km/h limit.`);
+    } else {
+      this.triggerEngineerRadio('Copy — stay out, stay out!');
+    }
+    this.emitSnapshot(true);
+  }
+
+  public cycleNextPitCompound(): void {
+    this.nextPitCompound = nextTireCompound(this.nextPitCompound);
+    this.emitSnapshot(true);
+  }
+
+  public triggerEngineerRadio(message: string, durationSec = 4.4): void {
+    this.radioMessage = message;
+    this.radioTimer = durationSec;
+    this.audio.playRadioSquelch(true);
+  }
+
   public setLivery(liveryId: string): void {
     const livery = SHOWCASE_LIVERIES.find((l) => l.id === liveryId);
     if (!livery) return;
     this.liveryId = livery.id;
     applyLiveryToCarRig(this.playerRig, livery);
-    this.rivals = createRivalGrid(this.activeTrack, this.liveryId, 22, this.rivalryHeatMap);
+    this.rivals = createRivalGrid(
+      this.activeTrack,
+      this.liveryId,
+      22,
+      this.rivalryHeatMap,
+      this.getEffectiveWetness()
+    );
     if (this.rivalRigs.length !== this.rivals.length) {
       this.rebuildAllCarRigs();
     } else {
       for (let i = 0; i < this.rivals.length; i++) {
         if (this.rivalRigs[i]) {
           applyLiveryToCarRig(this.rivalRigs[i], this.rivals[i].livery);
+          applyTireCompoundToCarRig(this.rivalRigs[i], this.rivals[i].phys.tireCompound);
         }
       }
     }
@@ -2344,14 +2604,26 @@ export class ApexRaceEngine {
     const keyRight = k.has('KeyD') || k.has('ArrowRight') ? 1 : 0;
     const keyErs = k.has('Space') || k.has('ShiftLeft') || k.has('ShiftRight');
 
+    const wetness = this.getEffectiveWetness();
+    // FIA Sporting Regs: DRS disabled on Lap 1 (in multi-lap races), under Yellow Flag, or in Wet conditions
+    const drsLapAllowed =
+      (this.session?.totalLaps ?? 1) <= 1 || (this.session?.currentLap ?? 1) >= 2;
+    const drsEligible =
+      wetness < 0.35 && this.session?.flagStatus !== 'yellow' && drsLapAllowed;
+
     const inp = this.scratchInputs;
     inp.throttle = Math.max(keyThrottle, this.touchInputs.throttle);
     inp.brake = Math.max(keyBrake, this.touchInputs.brake);
     inp.steer = Math.max(-1, Math.min(1, keyRight - keyLeft + this.touchInputs.steer));
     inp.ers = keyErs || this.touchInputs.ers;
-    inp.drsRequested = true;
+    inp.drsRequested = drsEligible;
     inp.slipstreamFactor = this.computePlayerSlipstream();
     inp.currentLap = this.session?.currentLap ?? 1;
+    inp.assists = ASSIST_PRESETS[this.assistPreset];
+    inp.brakeBias = this.brakeBias;
+    inp.trackWetness = wetness;
+    inp.pitRequested = this.pitRequested;
+    inp.nextPitCompound = this.nextPitCompound;
     return inp;
   }
 
@@ -2427,19 +2699,30 @@ export class ApexRaceEngine {
       worldModelsLoaded: this.worldModelsLoaded,
       loadingTrack: this.loadingTrack,
       aiDifficulty: this.aiDifficulty,
+      weather: this.weather,
+      assistPreset: this.assistPreset,
 
       speedKmh: Math.round(Math.abs(p.speedMs) * 3.6),
       gear: p.gear,
       rpmNorm: p.rpmNorm,
       ersBattery: Math.round(p.ersBattery),
       ersActive: p.ersActive,
+      ersHarvesting: p.ersHarvesting,
       inDrsZone: p.inDrsZone,
       drsActive: p.drsActive,
+      drsDetectionArmed: s.drsDetectionArmed,
       slipstreamActive: p.slipstreamActive,
-      tireTemp: Math.round(p.tireTemp * 100),
+      tireTemp: Math.round(65 + p.tireTemp * 55),
       tireCompound: p.tireCompound,
       tireHealth: Math.round(p.tireHealth),
       tireStatus: p.tireStatus,
+      flatSpot: Math.round(p.flatSpot * 100),
+      brakeBias: this.brakeBias,
+      inPitLane: p.inPitLane,
+      pitLimiterActive: p.pitLimiterActive,
+      pitStopTimer: Math.round(p.pitStopTimer * 10) / 10,
+      pitRequested: this.pitRequested,
+      nextPitCompound: this.nextPitCompound,
       damage: Math.round(p.damage),
       frontWingDamage: Math.round(p.frontWingDamage * 100),
       retired: p.retired,
@@ -2454,6 +2737,13 @@ export class ApexRaceEngine {
       currentLapTimeSec: s.currentLapTimeSec,
       bestLapTimeSec: s.bestLapTimeSec,
       lastLapTimeSec: s.lastLapTimeSec,
+      sectorColors: [s.sectorColors[0], s.sectorColors[1], s.sectorColors[2]],
+      lastSectorTimes: [s.lastSectorTimes[0], s.lastSectorTimes[1], s.lastSectorTimes[2]],
+      flagStatus: s.flagStatus,
+      trackLimitsWarnings: s.trackLimitsWarnings,
+      timePenaltySec: s.timePenaltySec,
+      gapAheadSec: s.gapAheadSec,
+      radioMessage: this.radioMessage,
       redLights: s.redLights,
       lightsOut: s.lightsOut,
       lightsBannerTimer: s.lightsBannerTimer,
@@ -2513,6 +2803,14 @@ export class ApexRaceEngine {
       }
     } else if (e.code === 'KeyC') {
       this.toggleCameraMode();
+    } else if (e.code === 'KeyB') {
+      this.togglePitRequest();
+    } else if (e.code === 'KeyT') {
+      this.cycleNextPitCompound();
+    } else if (e.code === 'KeyV') {
+      this.adjustBrakeBias(-0.01);
+    } else if (e.code === 'KeyN') {
+      this.adjustBrakeBias(0.01);
     } else if (e.code === 'BracketLeft') {
       this.adjustBaseFov(-2);
     } else if (e.code === 'BracketRight') {
@@ -2560,7 +2858,7 @@ export class ApexRaceEngine {
   private handleWheel = (e: WheelEvent): void => {
     if (this.session.phase !== 'title') return;
     this.showroomTargetDist = Math.max(
-      3.1,
+      1.9,
       Math.min(14.5, this.showroomTargetDist + e.deltaY * 0.0045)
     );
     this.showroomLastInteractTime = this.elapsed;
@@ -2653,6 +2951,15 @@ export class ApexRaceEngine {
       this.elapsed += dt;
 
       const phase = this.session.phase;
+      const effectiveWetness = this.getEffectiveWetness();
+      if (this.radioTimer > 0) {
+        this.radioTimer = Math.max(0, this.radioTimer - dt);
+        if (this.radioTimer === 0) {
+          this.radioMessage = '';
+          this.audio.playRadioSquelch(false);
+          this.emitSnapshot(true);
+        }
+      }
       const inputs = this.gatherInputs();
       const playerLivery = SHOWCASE_LIVERIES.find((l) => l.id === this.liveryId) ?? DEFAULT_LIVERY;
 
@@ -2676,8 +2983,36 @@ export class ApexRaceEngine {
           this.series,
           dt,
           canMove,
-          this.aiDifficulty
+          this.aiDifficulty,
+          effectiveWetness
         );
+
+        // Pit lane entry, pneumatic wheel guns & fresh tire compound 3D rig swap
+        const pPit = this.playerPhysics;
+        if (pPit.inPitLane && !this.lastInPitLane) {
+          this.pitRequested = false;
+          this.triggerEngineerRadio('Pit limiter engaged — 80 km/h. Guide to your team pit box.');
+          this.emitSnapshot(true);
+        }
+        this.lastInPitLane = pPit.inPitLane;
+        if (pPit.pitStopJustStarted) {
+          this.audio.playPitStopWheelGuns();
+          this.emitSnapshot(true);
+        }
+        if (pPit.pitStopJustCompleted) {
+          this.tireCompound = pPit.tireCompound;
+          applyTireCompoundToCarRig(this.playerRig, pPit.tireCompound);
+          const fittedLbl = TIRE_COMPOUNDS[pPit.tireCompound]?.label ?? 'Medium';
+          this.triggerEngineerRadio(`2.4s stop — fresh ${fittedLbl}s fitted, wing repaired. Go go!`);
+          this.radioWarnedWornTires = false;
+          this.emitSnapshot(true);
+        }
+        for (let ri = 0; ri < this.rivals.length; ri++) {
+          const rp = this.rivals[ri].phys;
+          if (rp.pitStopJustCompleted && this.rivalRigs[ri]) {
+            applyTireCompoundToCarRig(this.rivalRigs[ri], rp.tireCompound);
+          }
+        }
 
         if (canMove) {
           const bump = resolveCarCollisions(this.playerPhysics, this.rivals, this.collisionEvent);
@@ -2972,6 +3307,12 @@ export class ApexRaceEngine {
 
         this.stepRemoteHumanCars(dt, canMove);
 
+        const sessTel = this.scratchSessionTelemetry;
+        sessTel.surface = this.playerPhysics.surface;
+        sessTel.speedMs = this.playerPhysics.speedMs;
+        sessTel.throttle = inputs.throttle;
+        sessTel.inPitLane = this.playerPhysics.inPitLane;
+
         const events = stepRaceSession(
           this.session,
           this.playerPhysics.u,
@@ -2981,8 +3322,40 @@ export class ApexRaceEngine {
           playerLivery.swatchHex,
           this.activeTrack,
           dt,
-          remoteStandings
+          remoteStandings,
+          sessTel
         );
+
+        // Contextual Race Engineer Radio Callouts (FIA Flags, Track Limits, DRS Lap 2, Tyre Wear)
+        if (events.flagChangedTo === 'yellow') {
+          this.triggerEngineerRadio('Yellow flag ahead — slow car on circuit, DRS disabled.');
+          this.emitSnapshot(true);
+        } else if (events.flagChangedTo === 'blue') {
+          this.triggerEngineerRadio('Blue flag — faster car lapping, hold a predictable line.');
+          this.emitSnapshot(true);
+        }
+        if (events.trackLimitsWarningTriggered !== null) {
+          const w = events.trackLimitsWarningTriggered;
+          if (w < 3) {
+            this.triggerEngineerRadio(`Track limits warning (${w}/3) — keep it inside the white lines.`);
+          } else if (w === 3) {
+            this.triggerEngineerRadio('Black & white flag (3/3) — next track limits is a +3.0s penalty!');
+          } else {
+            this.triggerEngineerRadio(`+3.0s FIA time penalty — exceeding track limits (${this.session.timePenaltySec.toFixed(0)}s total).`);
+          }
+          this.emitSnapshot(true);
+        }
+        if (
+          phase === 'racing' &&
+          !this.radioWarnedWornTires &&
+          !this.playerPhysics.retired &&
+          !this.playerPhysics.inPitLane &&
+          this.playerPhysics.tireHealth < 34
+        ) {
+          this.radioWarnedWornTires = true;
+          this.triggerEngineerRadio('Tyres are worn past the cliff — press [B] to box this lap.');
+          this.emitSnapshot(true);
+        }
 
         // Transition to RETIRED (finished) once the crippled 3-wheeled car skids to a halt (or after 1.5s)
         if (this.playerPhysics.retired && this.session.phase === 'racing') {
@@ -3007,6 +3380,20 @@ export class ApexRaceEngine {
           if (Math.abs(this.playerPhysics.speedMs) > 45) {
             this.audio.playRivalFlyby(Math.abs(this.playerPhysics.speedMs) * 0.65, 0);
           }
+          if (
+            this.session.currentLap === 2 &&
+            !this.radioAnnouncedDrsLap2 &&
+            effectiveWetness < 0.35 &&
+            this.session.phase === 'racing'
+          ) {
+            this.radioAnnouncedDrsLap2 = true;
+            this.triggerEngineerRadio('DRS enabled from this lap — push to close the gap!');
+          } else if (
+            this.session.currentLap === this.session.totalLaps &&
+            this.session.phase === 'racing'
+          ) {
+            this.triggerEngineerRadio('Final lap — deploy overtake battery, everything you have!');
+          }
           this.emitSnapshot(true);
         }
 
@@ -3019,6 +3406,11 @@ export class ApexRaceEngine {
         if (events.lightsOutJustTriggered) {
           this.scenery.setStartLights(0, true);
           this.audio.playStartLightTone(true);
+          if (effectiveWetness >= 0.35) {
+            this.triggerEngineerRadio('Lights out — low grip in the spray, watch painted kerbs into T1!');
+          } else {
+            this.triggerEngineerRadio('Good launch — elbows out into Turn 1, DRS active Lap 2.');
+          }
           if (events.launchSpeedMs !== null) {
             const fx = Math.sin(this.playerPhysics.heading);
             const fz = Math.cos(this.playerPhysics.heading);
@@ -3063,13 +3455,22 @@ export class ApexRaceEngine {
         this.scratchAudioTelemetry.brakeGlow = pAudio.brakeGlow;
         this.scratchAudioTelemetry.brakeLockup = pAudio.brakeLockup;
         this.scratchAudioTelemetry.revLimiterActive = pAudio.revLimiterActive;
+        this.scratchAudioTelemetry.pitLimiterActive = pAudio.pitLimiterActive;
+        this.scratchAudioTelemetry.inPitLane = pAudio.inPitLane;
+        this.scratchAudioTelemetry.trackWetness = effectiveWetness;
         this.scratchAudioTelemetry.engineLoad = pAudio.engineLoad;
         this.scratchAudioTelemetry.downshiftBlip = pAudio.downshiftBlipTimer > 0;
+        this.scratchAudioTelemetry.shiftCutTimer = pAudio.shiftCutTimer;
+        this.scratchAudioTelemetry.drsActive = pAudio.drsActive;
+        this.scratchAudioTelemetry.inDrsZone = pAudio.inDrsZone;
+        this.scratchAudioTelemetry.bottoming = pAudio.bottoming;
+        this.scratchAudioTelemetry.series = this.series;
+        this.scratchAudioTelemetry.dt = dt;
         this.scratchAudioTelemetry.wheelSurfaces = this.scratchWheelSurfaces;
 
         // Environment acoustics: Monaco Fairmont Tunnel echo -> street canyon walls -> pit wall -> open plains
         const inMonacoTunnel =
-          this.activeCatalog.slug === 'monaco' && pAudio.u > 0.56 && pAudio.u < 0.68;
+          this.activeCatalog.slug === 'monaco' && pAudio.u > 0.58 && pAudio.u < 0.625;
         const nearPitComplex = pAudio.u > 0.96 || pAudio.u < 0.04;
         const wallProximity =
           this.activeCatalog.hasStreetWalls
@@ -3124,7 +3525,7 @@ export class ApexRaceEngine {
           pAudio.vz,
           pAudio.heading,
           this.scratchRivalAudio,
-          phase === 'racing' && !pAudio.retired
+          engineActive
         );
 
         if (phase === 'racing' && !pAudio.retired) {
@@ -3180,7 +3581,10 @@ export class ApexRaceEngine {
         this.playerPhysics.rollAngle,
         this.playerPhysics.groundClearance,
         this.playerPhysics.rpmNorm,
-        this.scratchWheelComp
+        this.scratchWheelComp,
+        this.playerPhysics.ersHarvesting,
+        this.playerPhysics.pitLimiterActive,
+        effectiveWetness
       );
 
       // Distance-culled rival rig LOD, nearest-N shadow cap, far visibility culling & animation culling
@@ -3189,8 +3593,8 @@ export class ApexRaceEngine {
       const maxShadowRivals = this.isMobileGpu ? 3 : 6;
       const shadowCullRadius = this.isMobileGpu ? 34 : Math.min(48, gfxCfg.shadowFrustumHalf + 8);
       const shadowCullDistSq = shadowCullRadius * shadowCullRadius;
-      const lod0DistSq = this.isMobileGpu ? 28 * 28 : 44 * 44;
-      const lod1DistSq = this.isMobileGpu ? 62 * 62 : 92 * 92;
+      const lod0DistSq = this.isMobileGpu ? 38 * 38 : 58 * 58;
+      const lod1DistSq = this.isMobileGpu ? 95 * 95 : 145 * 145;
       const maxVisDistSq = this.isMobileGpu ? 320 * 320 : 440 * 440;
       const px = this.playerPhysics.x;
       const pz = this.playerPhysics.z;
@@ -3257,11 +3661,15 @@ export class ApexRaceEngine {
           r.phys.pitchAngle,
           r.phys.rollAngle,
           r.phys.groundClearance,
-          r.phys.rpmNorm
+          r.phys.rpmNorm,
+          undefined,
+          r.phys.ersHarvesting,
+          r.phys.pitLimiterActive,
+          effectiveWetness
         );
       }
 
-      // Pooled Zero-GC particle effects: titanium floor sparks + volumetric tire smoke + crash smoke + per-wheel skid marks
+      // Pooled Zero-GC particle effects: titanium floor sparks + wet rooster-tail spray + volumetric tire smoke + crash smoke + skid marks
       this.carLightFlash = Math.max(0, this.carLightFlash - dt * 6.5);
       if (phase === 'racing') {
         const p = this.playerPhysics;
@@ -3271,6 +3679,42 @@ export class ApexRaceEngine {
         const rz = fx;
         const absSpd = Math.abs(p.speedMs);
         const onGround = p.groundClearance < 0.05;
+
+        // Dense wet-weather diffuser & rear-tire rooster-tail mist spray (player + nearby rivals)
+        if (effectiveWetness > 0.22) {
+          if (onGround && absSpd > 13) {
+            const sprayInt = Math.min(1.4, (absSpd / 55) * effectiveWetness * 1.35);
+            const side = Math.random() > 0.5 ? 0.72 : -0.72;
+            this.particles.emitWaterSpray(
+              p.x - fx * 2.15 + rx * side * (Math.random() > 0.35 ? 1 : 0),
+              p.y + 0.22,
+              p.z - fz * 2.15 + rz * side * (Math.random() > 0.35 ? 1 : 0),
+              p.vx * 0.26 - fx * 3.5,
+              1.6 + Math.min(2.4, absSpd * 0.035),
+              p.vz * 0.26 - fz * 3.5,
+              sprayInt
+            );
+          }
+          for (let i = 0; i < this.rivals.length; i++) {
+            const rv = this.rivals[i];
+            if (rv.speedMs < 15 || rv.phys.retired) continue;
+            const dSq = (rv.x - px) * (rv.x - px) + (rv.z - pz) * (rv.z - pz);
+            if (dSq > 155 * 155) continue;
+            if (Math.random() < Math.min(0.68, effectiveWetness * 0.72)) {
+              const rfx = Math.sin(rv.heading);
+              const rfz = Math.cos(rv.heading);
+              this.particles.emitWaterSpray(
+                rv.x - rfx * 2.2,
+                rv.y + 0.24,
+                rv.z - rfz * 2.2,
+                rv.phys.vx * 0.24 - rfx * 3.2,
+                1.5 + Math.min(2.2, rv.speedMs * 0.03),
+                rv.phys.vz * 0.24 - rfz * 3.2,
+                Math.min(1.35, (rv.speedMs / 56) * effectiveWetness * 1.3)
+              );
+            }
+          }
+        }
 
         const highDownforceCompression =
           onGround && absSpd > 75 && (p.surface === 'kerb' || Math.sin(this.elapsed * 23) > 0.9);
@@ -3480,6 +3924,20 @@ export class ApexRaceEngine {
 
       this.updateSunForPlayer();
       this.updateCamera(dt);
+      const rainIntensity =
+        this.weather === 'rain'
+          ? 0.96
+          : this.weather === 'damp'
+          ? 0.36
+          : effectiveWetness > 0.25
+          ? Math.min(1, (effectiveWetness - 0.2) * 1.1)
+          : 0;
+      this.particles.setRainIntensity(
+        rainIntensity,
+        this.camera.position,
+        this.playerPhysics.vx,
+        this.playerPhysics.vz
+      );
       this.particles.update(dt, this.camera.position);
 
       // Update live 512x256 PCU-8D steering wheel OLED, FIA side LEDs & magnetic shift paddles at ~30Hz (Zero-GC)
@@ -3502,6 +3960,7 @@ export class ApexRaceEngine {
           t.ersActive = p.ersActive;
           t.drsActive = p.drsActive;
           t.inDrsZone = p.inDrsZone;
+          t.drsDetectionArmed = this.session.drsDetectionArmed;
           t.tireCompound = p.tireCompound;
           t.tireHealth = p.tireHealth / 100;
           t.tireTempC = Math.round(65 + p.tireTemp * 55);
@@ -3512,6 +3971,11 @@ export class ApexRaceEngine {
           t.brakeGlow = p.brakeGlow;
           t.surface = p.surface;
           t.damage = p.damage;
+          t.brakeBias = this.brakeBias;
+          t.inPitLane = p.inPitLane;
+          t.pitLimiterActive = p.pitLimiterActive;
+          t.pitStopTimer = p.pitStopTimer;
+          t.flagStatus = this.session.flagStatus;
           this.playerRig.updateSteeringWheelOled(t, stepDt, this.elapsed);
         }
       }

@@ -44,20 +44,22 @@ export function LoadingScreen({
       />
 
       {/* Looping horizontal high-speed aero streaks */}
-      <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
-        {STREAK_ROWS.map((s, idx) => (
-          <div
-            key={idx}
-            className={`animate-speed-streak absolute left-0 h-[2px] bg-gradient-to-r ${s.color}`}
-            style={{
-              top: s.top,
-              width: s.width,
-              animationDelay: s.delay,
-              animationDuration: s.duration,
-            }}
-          />
-        ))}
-      </div>
+      {visible && (
+        <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
+          {STREAK_ROWS.map((s, idx) => (
+            <div
+              key={idx}
+              className={`animate-speed-streak absolute left-0 h-[2px] bg-gradient-to-r ${s.color}`}
+              style={{
+                top: s.top,
+                width: s.width,
+                animationDelay: s.delay,
+                animationDuration: s.duration,
+              }}
+            />
+          ))}
+        </div>
+      )}
 
       {/* Main animated centerpiece */}
       <div className="relative z-10 flex w-full max-w-md flex-col items-center">
@@ -110,8 +112,8 @@ export function LoadingScreen({
               stroke="url(#apexLoopGlow)"
               strokeWidth="4.5"
               strokeLinecap="round"
-              filter="url(#apexNeonBlur)"
-              className="animate-circuit-loop"
+              filter={visible ? 'url(#apexNeonBlur)' : undefined}
+              className={visible ? 'animate-circuit-loop' : ''}
             />
 
             {/* Secondary bright hot-white lead tip */}
@@ -120,7 +122,7 @@ export function LoadingScreen({
               stroke="#ffffff"
               strokeWidth="2.5"
               strokeLinecap="round"
-              className="animate-circuit-loop-slow"
+              className={visible ? 'animate-circuit-loop-slow' : ''}
             />
 
             {/* Start/finish checkered marker + sector dots */}
@@ -133,7 +135,7 @@ export function LoadingScreen({
           <div className="pointer-events-none absolute flex h-12 w-12 items-center justify-center rounded-full border-2 border-[#dc0700]/80 bg-[#0d121a]/95 shadow-[0_0_20px_rgba(220,7,0,0.35)]">
             <svg
               viewBox="0 0 40 40"
-              className="animate-wheel-spin h-8 w-8 text-slate-200"
+              className={`${visible ? 'animate-wheel-spin' : ''} h-8 w-8 text-slate-200`}
               fill="none"
               aria-hidden="true"
             >
@@ -155,7 +157,7 @@ export function LoadingScreen({
           {[0, 1, 2, 3, 4].map((idx) => (
             <span
               key={idx}
-              className="animate-fia-light h-2.5 w-2.5 rounded-full border border-white/15"
+              className={`${visible ? 'animate-fia-light' : ''} h-2.5 w-2.5 rounded-full border border-white/15`}
               style={{ animationDelay: `${idx * 0.22}s` }}
             />
           ))}
@@ -171,7 +173,7 @@ export function LoadingScreen({
 
         {/* Continuous Looping Neon Shimmer Bar */}
         <div className="mt-3.5 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-white/10">
-          <div className="animate-loading-bar h-full w-2/5 rounded-full bg-gradient-to-r from-[#dc0700] via-amber-400 to-cyan-300 shadow-[0_0_12px_rgba(220,7,0,0.8)]" />
+          <div className={`${visible ? 'animate-loading-bar' : ''} h-full w-2/5 rounded-full bg-gradient-to-r from-[#dc0700] via-amber-400 to-cyan-300 shadow-[0_0_12px_rgba(220,7,0,0.8)]`} />
         </div>
 
         {/* Live Telemetry Subsystems Checklist */}

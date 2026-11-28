@@ -218,7 +218,8 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
   for (let i = 0; i < 5; i++) {
     const px = -2.8 + i * 1.4;
     const housing = new THREE.Mesh(podHousingGeo, steelMat);
-    housing.position.set(px, 5.55, 0);
+    // Beam underside is at Y = 7.20m; mount 1.32m housing at Y = 6.52m so top meets beam flush
+    housing.position.set(px, 6.52, 0);
     gantryGroup.add(housing);
 
     const lensMat = new THREE.MeshStandardMaterial({
@@ -230,9 +231,9 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
     lightPodMats.push(lensMat);
 
     const lensLow = new THREE.Mesh(lensGeo, lensMat);
-    lensLow.position.set(px, 5.3, -0.26);
+    lensLow.position.set(px, 6.27, -0.26);
     const lensHigh = new THREE.Mesh(lensGeo, lensMat);
-    lensHigh.position.set(px, 5.8, -0.26);
+    lensHigh.position.set(px, 6.77, -0.26);
     gantryGroup.add(lensLow, lensHigh);
   }
   group.add(gantryGroup);
@@ -262,6 +263,10 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
   const flagTpl = getTpl('flag_checkered');
   const radarTpl = getTpl('radar_tower');
 
+  // Pit lane spans [barrierOffset + 0.8 .. barrierOffset + 9.0], garages start at ~23.75m
+  const pitWallConeLat = track.barrierOffset + 0.55;
+  const pitApronToolLat = Math.max(23.1, track.barrierOffset + 9.25);
+
   for (let b = 0; b < pitBayCount; b++) {
     const zOff = -pitLen * 0.5 + (b + 0.5) * bayWidth;
     const gx = pitCenterX + pitS.tx * zOff;
@@ -286,10 +291,10 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       );
     }
 
-    // Photorealistic Poly Haven scanned Tool Carts & Generators on the pit lane apron!
+    // Photorealistic Poly Haven scanned Tool Carts & Generators on the pit lane apron outside the fast lane
     if (toolCartTpl && !useClosed && (!isLowDetail || b % 2 === 0)) {
-      const ax = pitS.x + pitS.rx * 22.8 + pitS.tx * (zOff + 1.4);
-      const az = pitS.z + pitS.rz * 22.8 + pitS.tz * (zOff + 1.4);
+      const ax = pitS.x + pitS.rx * pitApronToolLat + pitS.tx * (zOff + 1.4);
+      const az = pitS.z + pitS.rz * pitApronToolLat + pitS.tz * (zOff + 1.4);
       const tcScale = fitModelScale(toolCartTpl, { uniformHeight: 1.18 });
       pushBatch(
         'ph_tool_cart',
@@ -298,8 +303,8 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       );
     }
     if (generatorTpl && b % 3 === 1 && !isLowDetail) {
-      const ax = pitS.x + pitS.rx * 23.4 + pitS.tx * (zOff - 2.2);
-      const az = pitS.z + pitS.rz * 23.4 + pitS.tz * (zOff - 2.2);
+      const ax = pitS.x + pitS.rx * (pitApronToolLat + 0.35) + pitS.tx * (zOff - 2.2);
+      const az = pitS.z + pitS.rz * (pitApronToolLat + 0.35) + pitS.tz * (zOff - 2.2);
       const genScale = fitModelScale(generatorTpl, { uniformHeight: 0.95 });
       pushBatch(
         'ph_generator',
@@ -308,17 +313,17 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       );
     }
     if (coneTpl && b % 2 === 0) {
-      const cx = pitS.x + pitS.rx * 17.5 + pitS.tx * zOff;
-      const cz = pitS.z + pitS.rz * 17.5 + pitS.tz * zOff;
+      const cx = pitS.x + pitS.rx * pitWallConeLat + pitS.tx * zOff;
+      const cz = pitS.z + pitS.rz * pitWallConeLat + pitS.tz * zOff;
       const cScale = fitModelScale(coneTpl, { uniformHeight: 0.72 });
       pushBatch('racing_cone', composeModelMatrix(cx, gy, cz, pitHeading, cScale), false);
     }
   }
 
-  // Multi-Story GLB Race Control Tower at north end of pit building
+  // Multi-Story GLB Race Control Tower placed cleanly past the north end of the pit garage bays (no overlap!)
   if (pitOfficeTpl && pitOfficeRoofTpl) {
-    const rcx = pitCenterX + pitS.tx * (pitLen * 0.44) - pitS.rx * 2.0;
-    const rcz = pitCenterZ + pitS.tz * (pitLen * 0.44) - pitS.rz * 2.0;
+    const rcx = pitCenterX + pitS.tx * (pitLen * 0.5 + 7.2) - pitS.rx * 1.5;
+    const rcz = pitCenterZ + pitS.tz * (pitLen * 0.5 + 7.2) - pitS.rz * 1.5;
     const baseSc = fitModelScale(pitOfficeTpl, { width: 10.5, height: 11.5, depth: 10.5 });
     pushBatch('pit_office', composeModelMatrix(rcx, pitS.y, rcz, pitFaceTrackRot, baseSc), castSceneryShadows);
     const roofSc = fitModelScale(pitOfficeRoofTpl, { width: 11.5, height: 6.5, depth: 11.5 });
@@ -362,7 +367,7 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
   }
 
   // =========================================================================
-  // 3. Pre-Made GLB Stadium Grandstands Around the Circuit
+  // 3. Pre-Made GLB Stadium Grandstands Around the Circuit + Spectator Crowd Tiers
   // =========================================================================
   const gsCoveredTpl = getTpl('grandstand_covered');
   const gsAwningTpl = getTpl('grandstand_awning');
@@ -385,6 +390,21 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
     { uPos: 0.81, lateralDist: -gsLat, lengthZ: 52, side: -1 },
     { uPos: 0.88, lateralDist: -gsLat, lengthZ: 58, side: -1 },
   ];
+
+  // Instanced spectator crowd planes seated inside every grandstand module
+  const crowdPlaneGeo = new THREE.PlaneGeometry(1, 1);
+  const crowdMat = new THREE.MeshStandardMaterial({
+    map: textures.crowdAlbedo,
+    roughness: 0.78,
+    metalness: 0.04,
+    emissive: isNight ? new THREE.Color(0x1e293b) : new THREE.Color(0x000000),
+    emissiveMap: isNight ? textures.crowdAlbedo : null,
+    emissiveIntensity: isNight ? 0.35 : 0,
+    side: THREE.DoubleSide,
+  });
+  const crowdMatrices: THREE.Matrix4[] = [];
+  const crowdDummy = new THREE.Object3D();
+  disposables.push(crowdPlaneGeo, crowdMat);
 
   for (let i = 0; i < candidateStands.length; i++) {
     const sp = candidateStands[i];
@@ -414,7 +434,24 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       const mx = wx + gs.tx * tOff;
       const mz = wz + gs.tz * tOff;
       pushBatch(key, composeModelMatrix(mx, gs.y, mz, faceTrackRot, modScale), castSceneryShadows);
+
+      // Sloped spectator crowd tier plane inside the grandstand bowl
+      crowdDummy.position.set(mx - sp.side * gs.rx * 0.6, gs.y + 4.3, mz - sp.side * gs.rz * 0.6);
+      crowdDummy.rotation.set(0, faceTrackRot, 0);
+      crowdDummy.rotateX(-0.62);
+      crowdDummy.scale.set(modWidth * 0.92, 7.6, 1);
+      crowdDummy.updateMatrix();
+      crowdMatrices.push(crowdDummy.matrix.clone());
     }
+  }
+  if (crowdMatrices.length > 0) {
+    const crowdInst = new THREE.InstancedMesh(crowdPlaneGeo, crowdMat, crowdMatrices.length);
+    for (let c = 0; c < crowdMatrices.length; c++) {
+      crowdInst.setMatrixAt(c, crowdMatrices[c]);
+    }
+    crowdInst.instanceMatrix.needsUpdate = true;
+    crowdInst.computeBoundingSphere();
+    group.add(crowdInst);
   }
 
   // =========================================================================
@@ -456,17 +493,19 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
     const ss = sampleAt(su, track);
     const inPit = isInsidePitWindow(su, pitEntryU, pitExitU);
     const sd: -1 | 1 = inPit ? -1 : i % 2 === 0 ? 1 : -1;
-    const spx = ss.x + ss.rx * (sd * sponsorLat);
-    const spz = ss.z + ss.rz * (sd * sponsorLat);
+    const spOff = sd * sponsorLat;
+    const spx = ss.x + ss.rx * spOff;
+    const spz = ss.z + ss.rz * spOff;
+    const spy = bankedY(ss, spOff, 0);
     if (!isClearOfOtherTrackLoops(spx, spz, su, 17, 0.025)) continue;
     const faceRot = Math.atan2(-sd * ss.rx, -sd * ss.rz);
 
     if (i % 5 === 0 && bannerTowerTpl) {
       const btSc = fitModelScale(bannerTowerTpl, { uniformHeight: 7.4 });
-      pushBatch('banner_tower', composeModelMatrix(spx, ss.y, spz, faceRot, btSc), false);
+      pushBatch('banner_tower', composeModelMatrix(spx, spy, spz, faceRot, btSc), false);
     } else if (billboardTpl) {
       const bbSc = fitModelScale(billboardTpl, { width: 7.4, height: 3.1, depth: 1.4 });
-      pushBatch('billboard_double', composeModelMatrix(spx, ss.y, spz, faceRot, bbSc), false);
+      pushBatch('billboard_double', composeModelMatrix(spx, spy, spz, faceRot, bbSc), false);
     }
   }
 
@@ -480,11 +519,12 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       const tu = wrapU(0.05 + t / tvCount);
       const ts = sampleAt(tu, track);
       const sd: -1 | 1 = t % 2 === 0 ? 1 : -1;
-      const tx = ts.x + ts.rx * (sd * tvLat);
-      const tz = ts.z + ts.rz * (sd * tvLat);
+      const tvOff = sd * tvLat;
+      const tx = ts.x + ts.rx * tvOff;
+      const tz = ts.z + ts.rz * tvOff;
       if (!isClearOfOtherTrackLoops(tx, tz, tu, 19, 0.03)) continue;
       const faceRot = Math.atan2(-sd * ts.rx, -sd * ts.rz);
-      pushBatch('tv_camera_tower', composeModelMatrix(tx, ts.y, tz, faceRot, tvSc), false);
+      pushBatch('tv_camera_tower', composeModelMatrix(tx, bankedY(ts, tvOff, 0), tz, faceRot, tvSc), false);
     }
   }
   if (radarTpl) {
@@ -497,7 +537,7 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       const tx = ts.x + ts.rx * (sd * tDist);
       const tz = ts.z + ts.rz * (sd * tDist);
       if (!isClearOfOtherTrackLoops(tx, tz, tu, 34, 0.05)) continue;
-      pushBatch('radar_tower', composeModelMatrix(tx, groundY, tz, Math.atan2(ts.tx, ts.tz), radSc), false);
+      pushBatch('radar_tower', composeModelMatrix(tx, Math.max(groundY, ts.y - 0.35), tz, Math.atan2(ts.tx, ts.tz), radSc), false);
     }
   }
 
@@ -548,25 +588,32 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
   floodUs.forEach((uu, idx) => {
     const fs = sampleAt(uu, track);
     ([-1, 1] as const).forEach((sd) => {
-      const px = fs.x + fs.rx * (sd * floodLat);
-      const pz = fs.z + fs.rz * (sd * floodLat);
-      floodlightPositions.push({ x: px, y: fs.y + 11.4, z: pz });
+      const flOff = sd * floodLat;
+      const px = fs.x + fs.rx * flOff;
+      const pz = fs.z + fs.rz * flOff;
+      const py = bankedY(fs, flOff, 0);
 
       const faceRot = Math.atan2(-sd * fs.rx, -sd * fs.rz);
+      let bulbHeight = 11.4;
       // Showcase high-poly scanned ph_street_lamp on hero pit-straight/start zone; use fast GLB double lamps around circuit
       if (isStreet && streetLampTpl && idx < 4) {
         const sc = fitModelScale(streetLampTpl, { uniformHeight: 9.8 });
-        pushBatch('ph_street_lamp', composeModelMatrix(px, fs.y, pz, faceRot, sc), false);
+        pushBatch('ph_street_lamp', composeModelMatrix(px, py, pz, faceRot, sc), false);
+        bulbHeight = 8.35;
       } else if (qLampTpl && (isStreet || idx % 2 === 1)) {
         const sc = fitModelScale(qLampTpl, { uniformHeight: 10.6 });
-        pushBatch('q_streetlight_double', composeModelMatrix(px, fs.y, pz, faceRot, sc), false);
+        pushBatch('q_streetlight_double', composeModelMatrix(px, py, pz, faceRot, sc), false);
+        bulbHeight = 9.25;
       } else if (stadiumLightTpl) {
         const sc = fitModelScale(stadiumLightTpl, { uniformHeight: 12.2 });
-        pushBatch('light_post_large', composeModelMatrix(px, fs.y, pz, faceRot, sc), false);
+        pushBatch('light_post_large', composeModelMatrix(px, py, pz, faceRot, sc), false);
+        bulbHeight = 11.4;
       }
 
+      floodlightPositions.push({ x: px, y: py + bulbHeight, z: pz });
+
       if (floodCones && floodHalos) {
-        dummy.position.set(px, fs.y + 11.4, pz);
+        dummy.position.set(px, py + bulbHeight, pz);
         dummy.lookAt(fs.x, fs.y + 0.5, fs.z);
         dummy.scale.setScalar(1);
         dummy.updateMatrix();
@@ -680,14 +727,16 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       const s = sampleAt(uw, track);
       ([-1, 1] as const).forEach((sd) => {
         if (sd > 0 && isInsidePitWindow(uw, pitEntryU, pitExitU)) return;
-        const bx = s.x + s.rx * (sd * (track.barrierOffset - 0.95));
-        const bz = s.z + s.rz * (sd * (track.barrierOffset - 0.95));
+        const bOff = sd * (track.barrierOffset - 0.95);
+        const bx = s.x + s.rx * bOff;
+        const bz = s.z + s.rz * bOff;
+        const by = bankedY(s, bOff, 0);
         if (!isClearOfOtherTrackLoops(bx, bz, uw, 15, 0.025)) return;
 
         for (let lvl = 0; lvl < 3; lvl++) {
           pushBatch(
             'ph_tyre_stack',
-            composeModelMatrix(bx, s.y + lvl * tyreStackStep, bz, lvl * 0.8, tyreScale),
+            composeModelMatrix(bx, by + lvl * tyreStackStep, bz, lvl * 0.8, tyreScale),
             false
           );
         }
@@ -697,14 +746,16 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
           const su = wrapU(c.u + (seg * 3.2) / trackLen);
           if (sd > 0 && isInsidePitWindow(su, pitEntryU, pitExitU)) continue;
           const ss = sampleAt(su, track);
-          const tbx = ss.x + ss.rx * (sd * (track.barrierOffset - 0.52));
-          const tbz = ss.z + ss.rz * (sd * (track.barrierOffset - 0.52));
+          const tbOff = sd * (track.barrierOffset - 0.52);
+          const tbx = ss.x + ss.rx * tbOff;
+          const tbz = ss.z + ss.rz * tbOff;
+          const tby = bankedY(ss, tbOff, 0);
           if (!isClearOfOtherTrackLoops(tbx, tbz, su, 15, 0.025)) continue;
           const fRot = Math.atan2(-sd * ss.rx, -sd * ss.rz);
           if (seg % 2 === 0 && cornerTecRedSc) {
-            pushBatch('barrier_red', composeModelMatrix(tbx, ss.y, tbz, fRot, cornerTecRedSc), false);
+            pushBatch('barrier_red', composeModelMatrix(tbx, tby, tbz, fRot, cornerTecRedSc), false);
           } else if (cornerTecWhiteSc) {
-            pushBatch('barrier_white', composeModelMatrix(tbx, ss.y, tbz, fRot, cornerTecWhiteSc), false);
+            pushBatch('barrier_white', composeModelMatrix(tbx, tby, tbz, fRot, cornerTecWhiteSc), false);
           }
         }
       });
@@ -801,12 +852,14 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       let x: number;
       let z: number;
       let heading = 0;
+      let localBldgY = groundY;
       if (rand() < 0.84) {
         const s = samples[Math.floor(rand() * nSeg)];
         const side = rand() > 0.5 ? 1 : -1;
         const offset = minClear + 10 + rand() * (isStreet ? 62 : 98);
         x = s.x + s.rx * side * offset;
         z = s.z + s.rz * side * offset;
+        localBldgY = Math.max(groundY, s.y - 0.38);
         heading = Math.atan2(s.tx, s.tz) + (Math.floor(rand() * 4) * Math.PI) / 2;
       } else {
         x = bounds.centerX + (rand() - 0.5) * searchSpan;
@@ -865,7 +918,7 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
         col.setRGB(l, l, l + 0.02);
       }
 
-      pushBatch(bKey, composeModelMatrix(x, groundY, z, heading, bScale), false, col);
+      pushBatch(bKey, composeModelMatrix(x, localBldgY, z, heading, bScale), false, col);
       bPlaced++;
     }
   }
@@ -894,8 +947,10 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       const ps = sampleAt(pu, track);
       const sd = i % 2 === 0 ? 1 : -1;
       const dist = pLat + (i % 3) * 4.6;
-      const px = ps.x + ps.rx * (sd * dist);
-      const pz = ps.z + ps.rz * (sd * dist);
+      const pOff = sd * dist;
+      const px = ps.x + ps.rx * pOff;
+      const pz = ps.z + ps.rz * pOff;
+      const py = bankedY(ps, pOff, -0.15);
       if (!isClearOfOtherTrackLoops(px, pz, pu, 20, 0.03)) continue;
 
       const useBend = i % 3 === 0 && Boolean(palmBend);
@@ -905,7 +960,7 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       const sc = fitModelScale(tpl, { uniformHeight: targetH });
       pushBatch(
         useBend ? 'k_palm_bend' : 'k_palm_tall',
-        composeModelMatrix(px, ps.y - 0.15, pz, rand() * Math.PI * 2, sc),
+        composeModelMatrix(px, py, pz, rand() * Math.PI * 2, sc),
         castSceneryShadows
       );
     }
@@ -1010,8 +1065,10 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
         const bs = sampleAt(bu, track);
         const sd = i % 2 === 0 ? 1 : -1;
         const dist = bushBaseLat + rand() * 14.5;
-        const bx = bs.x + bs.rx * (sd * dist);
-        const bz = bs.z + bs.rz * (sd * dist);
+        const bOff = sd * dist;
+        const bx = bs.x + bs.rx * bOff;
+        const bz = bs.z + bs.rz * bOff;
+        const by = bankedY(bs, bOff, -0.12);
         if (!isClearOfOtherTrackLoops(bx, bz, bu, 17, 0.03)) continue;
 
         const useHeroShrub = dist < bushBaseLat + 4.5 && phShrubPlaced < phShrubCap && i % 6 === 0;
@@ -1020,7 +1077,7 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
         const tpl = getTpl(bKey);
         if (!tpl) continue;
         const sc = fitModelScale(tpl, { uniformHeight: 1.15 + rand() * 1.15 });
-        pushBatch(bKey, composeModelMatrix(bx, bs.y - 0.12, bz, rand() * Math.PI * 2, sc), false);
+        pushBatch(bKey, composeModelMatrix(bx, by, bz, rand() * Math.PI * 2, sc), false);
       }
     }
   }
@@ -1041,6 +1098,21 @@ export function buildPreMadeGlbWorldProps(input: GlbWorldSceneryInput): GlbWorld
       tintHex: bucket.tintHex,
       disposables,
     });
+    // Replace Kenney's cartoonish "TankCo" banner texture on pit garages & billboards with official F1 sponsor banners
+    if (key === 'pit_garage' || key === 'pit_garage_closed' || key === 'billboard_double') {
+      created.forEach((im) => {
+        const m = im.material;
+        const lowerMat = m instanceof THREE.MeshStandardMaterial ? (m.name || '').toLowerCase() : '';
+        if (
+          m instanceof THREE.MeshStandardMaterial &&
+          (lowerMat.includes('banner') || lowerMat.includes('tankco'))
+        ) {
+          m.map = textures.paddockSponsorBanner;
+          m.color.setHex(0xffffff);
+          m.needsUpdate = true;
+        }
+      });
+    }
     if (key === 'ph_street_lamp' || key === 'q_streetlight_double' || key === 'light_post_large') {
       created.forEach((im) => {
         const m = im.material;

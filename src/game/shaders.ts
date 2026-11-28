@@ -18,6 +18,7 @@ export function createSkyDome(isMobile = false): {
   mesh: THREE.Mesh;
   update: (time: number, centerPos: THREE.Vector3) => void;
   setLightingPreset: (preset: LightingPreset) => void;
+  setWeatherWetness: (wetness: number) => void;
   getSunDir: () => THREE.Vector3;
   dispose: () => void;
 } {
@@ -32,6 +33,7 @@ export function createSkyDome(isMobile = false): {
     uCloudShadow: { value: new THREE.Color(0x95b2d4) },
     uNightFactor: { value: 0.0 },
     uGoldenFactor: { value: 0.0 },
+    uWetness: { value: 0.0 },
   };
 
   // Mobile GPUs use fast 3-octave FBM; desktop gets 5 octaves + domain warp + cirrus + god rays.
@@ -60,6 +62,7 @@ export function createSkyDome(isMobile = false): {
       uniform vec3 uCloudShadow;
       uniform float uNightFactor;
       uniform float uGoldenFactor;
+      uniform float uWetness;
       varying vec3 vWorldDir;
 
       float hash21(vec2 p) {
@@ -103,11 +106,18 @@ export function createSkyDome(isMobile = false): {
         vec3 sunD = normalize(uSunDir);
         float sunDot = max(dot(dir, sunD), 0.0);
         float dayWeight = 1.0 - uNightFactor;
+        float sunClear = 1.0 - smoothstep(0.12, 0.82, uWetness);
 
         // ---- Rayleigh-style gradient: luminous horizon -> cerulean mid -> deep zenith ----
         float hz = pow(h, 0.50);
         vec3 sky = mix(uHorizonColor, uMidSkyColor, smoothstep(0.0, 0.28, hz));
         sky = mix(sky, uZenithColor, smoothstep(0.20, 0.94, hz));
+
+        // Overcast storm sky blend for damp / heavy rain conditions
+        vec3 stormHorizon = mix(vec3(0.42, 0.47, 0.54), vec3(0.08, 0.11, 0.16), uNightFactor);
+        vec3 stormZenith = mix(vec3(0.22, 0.26, 0.32), vec3(0.04, 0.06, 0.10), uNightFactor);
+        vec3 stormGrad = mix(stormHorizon, stormZenith, smoothstep(0.0, 0.86, hz));
+        sky = mix(sky, stormGrad, uWetness * 0.88);
 
         // Anti-solar side is deeper sapphire, sun side whitens slightly toward horizon
         float sunSide = dot(normalize(vec2(dir.x, dir.z) + 1e-4), normalize(vec2(sunD.x, sunD.z) + 1e-4)) * 0.5 + 0.5;
@@ -116,22 +126,22 @@ export function createSkyDome(isMobile = false): {
         // Horizon aerial scattering + physical Henyey-Greenstein Mie glow
         float horizonBand = exp(-h * 7.2);
         float mieGlow = hgPhase(sunDot, 0.72) * 0.22 + hgPhase(sunDot, 0.35) * 0.14;
-        sky = mix(sky, uHorizonColor * 1.05, horizonBand * 0.36 * dayWeight);
-        sky += uSunColor * (horizonBand * (0.04 + pow(sunDot, 3.0) * 0.28) + mieGlow * 0.16) * dayWeight;
+        sky = mix(sky, mix(uHorizonColor * 1.05, stormHorizon, uWetness), horizonBand * 0.36 * dayWeight);
+        sky += uSunColor * (horizonBand * (0.04 + pow(sunDot, 3.0) * 0.28) + mieGlow * 0.16) * dayWeight * sunClear;
 
         // Golden hour: rich fiery amber belt hugging the sun horizon, twilight violet opposite
         if (uGoldenFactor > 0.01) {
           float sunAz = pow(sunDot, 1.55);
-          sky += vec3(0.98, 0.38, 0.10) * exp(-h * 8.5) * sunAz * 0.62 * uGoldenFactor;
-          sky += vec3(0.32, 0.11, 0.24) * exp(-h * 4.8) * (1.0 - sunSide) * 0.38 * uGoldenFactor;
-          sky = mix(sky, sky * vec3(1.07, 0.98, 0.89), smoothstep(0.18, 0.88, h) * sunAz * uGoldenFactor);
+          sky += vec3(0.98, 0.38, 0.10) * exp(-h * 8.5) * sunAz * 0.62 * uGoldenFactor * sunClear;
+          sky += vec3(0.32, 0.11, 0.24) * exp(-h * 4.8) * (1.0 - sunSide) * 0.38 * uGoldenFactor * sunClear;
+          sky = mix(sky, sky * vec3(1.07, 0.98, 0.89), smoothstep(0.18, 0.88, h) * sunAz * uGoldenFactor * sunClear);
         }
 
-        // ---- Sun: HDR solar disc + broad Mie corona ----
+        // ---- Sun: HDR solar disc + broad Mie corona (diffused behind overcast storm cloud deck) ----
         float halo = pow(sunDot, 8.0) * 0.24 + pow(sunDot, 2.0) * 0.05;
         float corona = pow(sunDot, 96.0) * 0.58 + pow(sunDot, 720.0) * 0.65;
         float disc = smoothstep(0.99935, 0.99978, sunDot) * 2.8;
-        sky += uSunColor * (halo + corona + disc) * dayWeight;
+        sky += uSunColor * (halo * mix(1.0, 0.25, uWetness) + (corona + disc) * sunClear) * dayWeight;
 
         // ---- Night: skyline haze, moon, milky way, two-tier twinkling stars ----
         if (uNightFactor > 0.02) {
@@ -141,16 +151,16 @@ export function createSkyDome(isMobile = false): {
 
           // Moon with soft corona and subtle maria craters
           float moonDot = sunDot;
-          float moonDisc = smoothstep(0.9993, 0.99966, moonDot);
+          float moonDisc = smoothstep(0.9993, 0.99966, moonDot) * sunClear;
           vec2 mUv = (dir.xz - sunD.xz) * 90.0;
           float maria = 0.80 + 0.20 * noise2D(mUv * 1.7);
           sky += vec3(0.90, 0.95, 1.0) * moonDisc * maria * 1.7 * uNightFactor;
-          sky += vec3(0.38, 0.52, 0.82) * (pow(moonDot, 42.0) * 0.24 + pow(moonDot, 6.0) * 0.08) * uNightFactor;
+          sky += vec3(0.38, 0.52, 0.82) * (pow(moonDot, 42.0) * 0.24 + pow(moonDot, 6.0) * 0.08) * uNightFactor * sunClear;
 
-          if (dir.y > 0.03) {
+          if (dir.y > 0.03 && sunClear > 0.1) {
             float mwPlane = exp(-pow(dot(dir, normalize(vec3(0.42, 0.25, -0.87))), 2.0) * 14.0);
             float mwNoise = fbmCloud(dir.xz * 3.2 + vec2(2.1, -1.4));
-            sky += vec3(0.08, 0.13, 0.24) * mwPlane * smoothstep(0.30, 0.72, mwNoise) * smoothstep(0.06, 0.4, dir.y) * uNightFactor;
+            sky += vec3(0.08, 0.13, 0.24) * mwPlane * smoothstep(0.30, 0.72, mwNoise) * smoothstep(0.06, 0.4, dir.y) * uNightFactor * sunClear;
 
             vec2 starGrid = dir.xz / (dir.y + 0.34) * 150.0;
             vec2 id = floor(starGrid);
@@ -161,7 +171,7 @@ export function createSkyDome(isMobile = false): {
               float twinkle = 0.62 + 0.38 * sin(uTime * (1.8 + rnd * 3.0) + rnd * 52.0);
               float star = smoothstep(0.26, 0.015, d) * twinkle * smoothstep(0.04, 0.28, dir.y);
               vec3 starTint = mix(vec3(0.76, 0.88, 1.0), vec3(1.0, 0.92, 0.76), fract(rnd * 37.3));
-              sky += starTint * star * uNightFactor * 1.45;
+              sky += starTint * star * uNightFactor * 1.45 * sunClear;
             }
             ${
               isMobile
@@ -173,13 +183,13 @@ export function createSkyDome(isMobile = false): {
             float frnd = hash21(fid + 71.4);
             if (frnd > 0.965) {
               float fstar = smoothstep(0.22, 0.02, length(fgv)) * smoothstep(0.08, 0.35, dir.y);
-              sky += vec3(0.75, 0.84, 0.98) * fstar * uNightFactor * 0.52;
+              sky += vec3(0.75, 0.84, 0.98) * fstar * uNightFactor * 0.52 * sunClear;
             }`
             }
           }
         }
 
-        // ---- Volumetric Cumulus: Beer-Lambert density, powder belly + silver rim + crepuscular rays ----
+        // ---- Volumetric Cumulus: Beer-Lambert density, powder belly + silver rim + storm overcast ----
         if (dir.y > 0.012) {
           vec2 cloudUv = dir.xz / (dir.y + 0.20) * 1.22 + vec2(uTime * 0.0068, uTime * 0.0024);
           ${
@@ -194,8 +204,8 @@ export function createSkyDome(isMobile = false): {
           float cSunFar = fbmCloud(warpedUv + sunD.xz * 0.34);
 
           float horizonFade = smoothstep(0.012, 0.20, dir.y);
-          float cover = smoothstep(0.46, 0.74, c) * horizonFade;
-          float thick = smoothstep(0.46, 0.92, c);
+          float cover = smoothstep(mix(0.46, 0.14, uWetness), mix(0.74, 0.52, uWetness), c) * horizonFade;
+          float thick = smoothstep(mix(0.46, 0.22, uWetness), 0.92, c);
 
           // Beer-Lambert optical attenuation + Schneider powder-sugar multiple-scattering term
           float opticalDepth = max(0.0, (cSun * 0.65 + cSunFar * 0.35 - 0.38) * 3.8);
@@ -204,23 +214,25 @@ export function createSkyDome(isMobile = false): {
           float lit = clamp(0.42 + beer * (0.48 + 0.38 * powder) + (c - cSun) * 2.1, 0.0, 1.0);
           lit = mix(lit, 1.0, 0.24 * (1.0 - thick));
 
-          vec3 cloudCol = mix(uCloudShadow, uCloudTint, lit);
+          vec3 stormBelly = mix(vec3(0.24, 0.28, 0.34), vec3(0.07, 0.09, 0.14), uNightFactor);
+          vec3 stormTop = mix(vec3(0.56, 0.61, 0.67), vec3(0.16, 0.20, 0.28), uNightFactor);
+          vec3 cloudCol = mix(mix(uCloudShadow, stormBelly, uWetness * 0.85), mix(uCloudTint, stormTop, uWetness * 0.82), lit);
           // Ambient sky bounce on undersides so clouds stay sculptural, never muddy
-          cloudCol = mix(cloudCol, uCloudTint * 0.94 + uHorizonColor * 0.06, 0.20);
+          cloudCol = mix(cloudCol, mix(uCloudTint * 0.94 + uHorizonColor * 0.06, stormTop, uWetness), 0.20);
           // Forward-scattering silver-lining rim around sun-facing thin edges
           float edge = (1.0 - smoothstep(0.49, 0.80, c)) * smoothstep(0.45, 0.56, c);
           float silverLining = hgPhase(sunDot, 0.68) * (0.14 + edge * 0.45) + pow(sunDot, 12.0) * (0.22 + edge * 0.55);
-          cloudCol += uSunColor * silverLining * 0.72 * dayWeight;
+          cloudCol += uSunColor * silverLining * 0.72 * dayWeight * sunClear;
           // Aerial perspective blend into horizon
-          cloudCol = mix(cloudCol, uHorizonColor, (1.0 - smoothstep(0.02, 0.32, dir.y)) * 0.55);
+          cloudCol = mix(cloudCol, mix(uHorizonColor, stormHorizon, uWetness), (1.0 - smoothstep(0.02, 0.32, dir.y)) * 0.55);
           // Golden hour warm underside illumination
           cloudCol = mix(
             cloudCol,
             cloudCol * vec3(1.14, 0.91, 0.72) + uSunColor * 0.16 * pow(sunDot, 2.0),
-            uGoldenFactor * 0.65
+            uGoldenFactor * 0.65 * sunClear
           );
 
-          sky = mix(sky, cloudCol, cover * mix(0.90, 0.32, uNightFactor));
+          sky = mix(sky, cloudCol, cover * mix(0.92, 0.55, uNightFactor));
           ${
             isMobile
               ? ''
@@ -229,9 +241,9 @@ export function createSkyDome(isMobile = false): {
           vec2 cirrusUv = dir.xz / (dir.y + 0.35) * vec2(2.6, 0.85) + vec2(uTime * 0.011, -uTime * 0.003);
           float cirrus = fbmCloud(cirrusUv);
           float cirrusMask = smoothstep(0.57, 0.82, cirrus) * smoothstep(0.06, 0.34, dir.y);
-          sky = mix(sky, mix(uCloudTint, uSunColor, 0.32 * dayWeight), cirrusMask * mix(0.30, 0.06, uNightFactor));
+          sky = mix(sky, mix(uCloudTint, uSunColor, 0.32 * dayWeight), cirrusMask * mix(0.30, 0.06, uNightFactor) * sunClear);
 
-          if (sunDot > 0.55 && dayWeight > 0.1) {
+          if (sunDot > 0.55 && dayWeight > 0.1 && sunClear > 0.1) {
             vec3 sunRight = normalize(cross(vec3(0.0, 1.0, 0.0), sunD));
             vec3 sunUp = cross(sunD, sunRight);
             vec2 rayPlane = vec2(dot(dir, sunRight), dot(dir, sunUp));
@@ -239,14 +251,14 @@ export function createSkyDome(isMobile = false): {
             float shaftPattern = noise2D(vec2(rayAng * 5.5 + uTime * 0.025, 1.7)) * 0.6
               + noise2D(vec2(rayAng * 12.0 - uTime * 0.018, 4.3)) * 0.4;
             float rayMask = pow(sunDot, 6.0) * (1.0 - cover * 0.75) * smoothstep(0.45, 0.88, shaftPattern);
-            sky += uSunColor * rayMask * mix(0.09, 0.18, uGoldenFactor) * dayWeight;
+            sky += uSunColor * rayMask * mix(0.09, 0.18, uGoldenFactor) * dayWeight * sunClear;
           }`
           }
         }
 
         // Subtle distant atmospheric horizon haze ridge so the sky meets ground seamlessly
         float lowMist = exp(-abs(dir.y) * 26.0);
-        sky = mix(sky, uHorizonColor * mix(0.96, 0.68, uNightFactor), lowMist * 0.24);
+        sky = mix(sky, mix(uHorizonColor, stormHorizon, uWetness) * mix(0.96, 0.68, uNightFactor), lowMist * mix(0.24, 0.48, uWetness));
 
         // Screen-space dither removes 8-bit gradient banding in the smooth sky
         sky += (hash21(gl_FragCoord.xy + fract(uTime)) - 0.5) / 255.0;
@@ -268,6 +280,9 @@ export function createSkyDome(isMobile = false): {
       mesh.position.set(centerPos.x, 0, centerPos.z);
     },
     getSunDir: () => uniforms.uSunDir.value,
+    setWeatherWetness: (wetness: number) => {
+      uniforms.uWetness.value = Math.max(0, Math.min(1, wetness));
+    },
     setLightingPreset: (preset: LightingPreset) => {
       if (preset === 'night') {
         uniforms.uSunDir.value.set(-0.45, 0.58, -0.45).normalize();
@@ -412,8 +427,11 @@ export function enhanceAsphaltMaterial(
         float apexLine = 0.0;
         float apexEdgeDust = 0.0;
         float apexPuddle = 0.0;
+        float apexRipple = 0.0;
         {
-          float trackLat = abs(vTrackUv.x - 0.5) * 2.0;
+          // Normalize lateral position across road even when texture repeat.x > 1
+          float roadCross = clamp(vTrackUv.x, 0.0, 1.0);
+          float trackLat = abs(roadCross - 0.5) * 2.0;
 
           // World-space macro asphalt weathering patches + subtle paving lane seams
           float macroA = apexAsphaltNoise(vAsphaltWorldPos.xz * 0.018);
@@ -423,19 +441,21 @@ export function enhanceAsphaltMaterial(
           diffuseColor.rgb *= (1.0 + macroPatch);
 
           // Subtle asphalt paver seam lines at 1/3 track width intervals
-          float seamA = exp(-pow(abs(vTrackUv.x - 0.333) * 85.0, 2.0));
-          float seamB = exp(-pow(abs(vTrackUv.x - 0.667) * 85.0, 2.0));
+          float seamA = exp(-pow(abs(roadCross - 0.333) * 85.0, 2.0));
+          float seamB = exp(-pow(abs(roadCross - 0.667) * 85.0, 2.0));
           diffuseColor.rgb *= (1.0 - (seamA + seamB) * 0.075);
 
-          // Twin wheel-track rubberized racing lines + braking-zone heavy scrub marks
-          float wheelGrooveL = exp(-pow((trackLat - 0.28) * 5.0, 2.0));
-          float wheelGrooveR = exp(-pow((trackLat - 0.11) * 4.2, 2.0)) * 0.48;
-          float lineCenter = exp(-pow(trackLat * 2.3, 2.0)) * 0.40;
-          float brakeMod = 0.58 + 0.42 * sin(vTrackUv.y * 0.38 + sin(vTrackUv.y * 0.11) * 2.4);
-          float skidStreak = sin(vTrackUv.x * 64.0 + sin(vTrackUv.y * 0.42) * 1.9) * 0.5 + 0.5;
+          // Dynamic sweeping rubberized racing line + twin wheel tracks swinging apex-to-exit
+          float lineSweep = 0.5 + 0.24 * sin(vTrackUv.y * 0.085 + sin(vTrackUv.y * 0.031) * 1.8);
+          float lineDist = abs(roadCross - lineSweep) * 2.0;
+          float wheelGrooveL = exp(-pow((lineDist - 0.15) * 7.2, 2.0));
+          float wheelGrooveR = exp(-pow((lineDist - 0.04) * 5.0, 2.0)) * 0.52;
+          float lineCenter = exp(-pow(lineDist * 2.8, 2.0)) * 0.42;
+          float brakeMod = 0.60 + 0.40 * sin(vTrackUv.y * 0.38 + sin(vTrackUv.y * 0.11) * 2.4);
+          float skidStreak = sin(roadCross * 64.0 + sin(vTrackUv.y * 0.42) * 1.9) * 0.5 + 0.5;
           apexLine = clamp(max(wheelGrooveL, max(wheelGrooveR, lineCenter)) * brakeMod, 0.0, 1.0);
 
-          diffuseColor.rgb *= mix(1.0, 0.72, apexLine * (0.65 + 0.35 * skidStreak));
+          diffuseColor.rgb *= mix(1.0, 0.70, apexLine * (0.65 + 0.35 * skidStreak));
 
           // Subtle rubber marbles & light aggregate dust near outer track limits
           apexEdgeDust = smoothstep(0.70, 0.96, trackLat);
@@ -447,11 +467,20 @@ export function enhanceAsphaltMaterial(
           float edgeSeam = smoothstep(0.935, 1.0, trackLat);
           diffuseColor.rgb *= (1.0 - edgeSeam * 0.19);
 
-          // Dynamic wetness darkening & localized damp puddle patches when uWetness > 0
+          // Dynamic wetness darkening, localized puddles & animated raindrop splash rings when uWetness > 0
           if (uWetness > 0.005) {
             float puddleNoise = macroA * 0.65 + macroB * 0.35;
             apexPuddle = smoothstep(0.56 - uWetness * 0.22, 0.74 - uWetness * 0.12, puddleNoise) * uWetness;
-            diffuseColor.rgb *= mix(1.0, 0.58, clamp(uWetness * 0.55 + apexPuddle * 0.45, 0.0, 0.72));
+            diffuseColor.rgb *= mix(1.0, 0.56, clamp(uWetness * 0.55 + apexPuddle * 0.45, 0.0, 0.74));
+            if (uWetness > 0.25) {
+              vec2 rUv = vAsphaltWorldPos.xz * 2.4;
+              vec2 rCell = floor(rUv);
+              vec2 rLocal = fract(rUv) - 0.5;
+              float rSeed = apexAsphaltHash(rCell);
+              float rPhase = fract(uTime * 1.65 + rSeed);
+              float rRing = exp(-pow((length(rLocal) - rPhase * 0.44) * 26.0, 2.0)) * (1.0 - rPhase);
+              apexRipple = rRing * step(0.35, rSeed) * uWetness;
+            }
           }
         }
         `
@@ -462,7 +491,7 @@ export function enhanceAsphaltMaterial(
         #include <roughnessmap_fragment>
         // Strictly matte dry asphalt when uWetness == 0 (0.78..0.96), smoothly transitioning to reflective damp puddles when wet
         float dryRough = clamp(roughnessFactor - apexLine * 0.072 + apexEdgeDust * 0.055, 0.78, 0.96);
-        roughnessFactor = mix(dryRough, mix(0.32, 0.09, apexPuddle), clamp(uWetness, 0.0, 1.0));
+        roughnessFactor = mix(dryRough, mix(0.30, 0.07, apexPuddle) + apexRipple * 0.12, clamp(uWetness, 0.0, 1.0));
         `
       )
       .replace(
@@ -482,29 +511,37 @@ export function enhanceAsphaltMaterial(
             vec3 viewDirW = normalize(cameraPosition - vAsphaltWorldPos);
             float facetAlign = sin(h1 * 6.2831 + viewDirW.x * 9.5 + viewDirW.z * 9.5) * 0.5 + 0.5;
             float glint = pow(facetAlign, 20.0) * step(0.76, h2) * nearFade * (1.0 - apexLine * 0.45);
-            reflectedLight.directSpecular += reflectedLight.directDiffuse * glint * 0.46;
+            reflectedLight.directSpecular += reflectedLight.directDiffuse * (glint * 0.46 + apexRipple * 0.35);
           }
           // Subtle rubbered racing-line sheen & wet puddle sky mirror boost at shallow camera angles
-          reflectedLight.indirectSpecular *= (1.0 + grazing * (0.14 * apexLine + uWetness * 0.85 + apexPuddle * 1.1));
+          reflectedLight.indirectSpecular *= (1.0 + grazing * (0.14 * apexLine + uWetness * 0.92 + apexPuddle * 1.25));
         }
         `
       );
   };
-  mat.customProgramCacheKey = () => 'apex_asphalt_remaster_pbr_v8';
+  mat.customProgramCacheKey = () => 'apex_asphalt_remaster_pbr_v9';
   return customUniforms;
 }
 
 /**
  * Photorealistic automotive multi-coat metallic clearcoat paint shader via onBeforeCompile:
- * - Object-space PPG micro-metallic pearlescent flake sparkle embedded beneath glossy clearcoat.
- * - Physical dual-lobe Schlick Fresnel paint flop (richer saturated pigment head-on, cool/luminous
- *   grazing clearcoat rim reflection along sculpted nosecones, sidepods & halo).
- * - Sculpted Venturi sidepod/undercut cavity ambient occlusion near the lower floor plank.
+ * - Finish-aware PPG micro-metallic pearlescent flake sparkle (1.0 metallic, 0.45 gloss, 0.25 satin, 0.06 matte).
+ * - Physical dual-lobe Schlick Fresnel paint flop.
+ * - Ground-effect Venturi undercut AO computed in world-relative height above floor so elevated wings stay bright.
  */
 export function enhanceAutomotivePaintMaterial(
-  mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial
+  mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
+  finish: 'gloss' | 'metallic' | 'matte' | 'satin' = 'gloss'
 ): void {
+  const flakeMult =
+    finish === 'metallic' ? 1.15 : finish === 'gloss' ? 0.52 : finish === 'satin' ? 0.28 : 0.06;
+  const rimMult =
+    finish === 'metallic' ? 0.44 : finish === 'gloss' ? 0.38 : finish === 'satin' ? 0.22 : 0.10;
+
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uFlakeStrength = { value: flakeMult };
+    shader.uniforms.uRimStrength = { value: rimMult };
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -528,6 +565,8 @@ export function enhanceAutomotivePaintMaterial(
         '#include <common>',
         /* glsl */ `
         #include <common>
+        uniform float uFlakeStrength;
+        uniform float uRimStrength;
         varying vec3 vPaintLocalPos;
         varying vec3 vPaintLocalNormal;
         float apexFlakeHash(vec3 p) {
@@ -541,9 +580,10 @@ export function enhanceAutomotivePaintMaterial(
         '#include <color_fragment>',
         /* glsl */ `
         #include <color_fragment>
-        // Ground-effect Venturi undercut & floor-lip cavity AO + downward-facing surface darkening
-        float heightAo = mix(0.72, 1.0, smoothstep(-0.08, 0.36, vPaintLocalPos.y));
-        float upwardBias = mix(0.88, 1.03, clamp(vPaintLocalNormal.y * 0.5 + 0.5, 0.0, 1.0));
+        // Ground-effect Venturi undercut AO: only applies when local Y > 0.04..0.28 (skips RearFlap centered at local Y=0)
+        float underBodyMask = step(0.03, vPaintLocalPos.y) * (1.0 - step(0.34, vPaintLocalPos.y));
+        float heightAo = mix(1.0, mix(0.76, 1.0, smoothstep(0.04, 0.32, vPaintLocalPos.y)), underBodyMask);
+        float upwardBias = mix(0.90, 1.04, clamp(vPaintLocalNormal.y * 0.5 + 0.5, 0.0, 1.0));
         diffuseColor.rgb *= heightAo * upwardBias;
         `
       )
@@ -558,7 +598,7 @@ export function enhanceAutomotivePaintMaterial(
 
           // Two-scale metallic flake sparkle under sunlit clearcoat (distance-faded to prevent shimmer)
           float camDist = length(vViewPosition);
-          float flakeFade = 1.0 - smoothstep(9.0, 44.0, camDist);
+          float flakeFade = (1.0 - smoothstep(9.0, 44.0, camDist)) * uFlakeStrength;
           float flake = 0.0;
           if (flakeFade > 0.01) {
             vec3 flakeCellA = floor(vPaintLocalPos * 155.0);
@@ -577,18 +617,18 @@ export function enhanceAutomotivePaintMaterial(
           // Multi-coat pigment flop (rich deep core head-on -> brighter metallic sheen on curves)
           reflectedLight.directDiffuse *= mix(1.07, 0.88, flopCurve * 0.45);
           reflectedLight.directSpecular += (diffuseColor.rgb * 0.62 + vec3(0.38)) * flake * 0.38;
-          reflectedLight.indirectSpecular *= (1.0 + fresnelRim * 0.36);
+          reflectedLight.indirectSpecular *= (1.0 + fresnelRim * uRimStrength);
         }
         `
       );
   };
-  mat.customProgramCacheKey = () => 'apex_auto_paint_flake_v2';
+  mat.customProgramCacheKey = () => `apex_auto_paint_flake_v3_${finish}`;
 }
 
 /**
- * Aerospace 2x2 twill carbon-fiber anisotropic weave shader via onBeforeCompile:
- * Adds authentic directional alternating warp/weft specular sheen across exposed wings,
- * floor edges, halo, wishbones, and bargeboards.
+ * Aerospace 2x2 twill carbon-fiber triplanar anisotropic weave shader via onBeforeCompile:
+ * Projects seamless 3K carbon weave along all 3 axes (horizontal floor/wings + vertical endplates/halo/cockpit)
+ * with zero diagonal smearing.
  */
 export function enhanceCarbonWeaveMaterial(
   mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial
@@ -600,6 +640,7 @@ export function enhanceCarbonWeaveMaterial(
         /* glsl */ `
         #include <common>
         varying vec3 vCarbonLocalPos;
+        varying vec3 vCarbonLocalNormal;
         `
       )
       .replace(
@@ -607,6 +648,7 @@ export function enhanceCarbonWeaveMaterial(
         /* glsl */ `
         #include <begin_vertex>
         vCarbonLocalPos = transformed;
+        vCarbonLocalNormal = normalize(objectNormal);
         `
       );
 
@@ -616,6 +658,7 @@ export function enhanceCarbonWeaveMaterial(
         /* glsl */ `
         #include <common>
         varying vec3 vCarbonLocalPos;
+        varying vec3 vCarbonLocalNormal;
         `
       )
       .replace(
@@ -624,23 +667,27 @@ export function enhanceCarbonWeaveMaterial(
         #include <lights_fragment_end>
         {
           float camDist = length(vViewPosition);
-          float weaveFade = 1.0 - smoothstep(7.0, 34.0, camDist);
+          float weaveFade = 1.0 - smoothstep(8.0, 36.0, camDist);
           float ndv = saturate(dot(normal, geometryViewDir));
           float fresnel = pow(1.0 - ndv, 2.8);
-          float uCoord = (vCarbonLocalPos.x + vCarbonLocalPos.z) * 195.0 + vCarbonLocalPos.y * 95.0;
-          float vCoord = (vCarbonLocalPos.x - vCarbonLocalPos.z) * 195.0;
+          vec3 nAbs = abs(vCarbonLocalNormal);
+          vec2 uvPlane = (nAbs.x > nAbs.y && nAbs.x > nAbs.z)
+            ? vCarbonLocalPos.yz
+            : (nAbs.z > nAbs.y ? vCarbonLocalPos.xy : vCarbonLocalPos.xz);
+          float uCoord = (uvPlane.x + uvPlane.y) * 210.0;
+          float vCoord = (uvPlane.x - uvPlane.y) * 210.0;
           float twillDiag = sin(uCoord + floor(vCoord * 0.5) * 1.5707);
           float fiberCross = sin(uCoord) * sin(vCoord);
           float weaveMask = clamp((twillDiag * 0.55 + fiberCross * 0.45) * 0.5 + 0.5, 0.0, 1.0);
           float anisoShift = 0.65 + 0.35 * sin(geometryViewDir.x * 5.0 + weaveMask * 3.14159);
-          float sheen = (0.045 + weaveMask * 0.18 * weaveFade) * anisoShift * (0.35 + fresnel * 0.65);
-          reflectedLight.directSpecular += vec3(0.76, 0.82, 0.90) * sheen * 0.38;
-          reflectedLight.indirectSpecular *= (1.0 + fresnel * 0.28 + weaveMask * weaveFade * 0.08);
+          float sheen = (0.048 + weaveMask * 0.20 * weaveFade) * anisoShift * (0.35 + fresnel * 0.65);
+          reflectedLight.directSpecular += vec3(0.76, 0.82, 0.90) * sheen * 0.40;
+          reflectedLight.indirectSpecular *= (1.0 + fresnel * 0.30 + weaveMask * weaveFade * 0.10);
         }
         `
       );
   };
-  mat.customProgramCacheKey = () => 'apex_carbon_twill_v2';
+  mat.customProgramCacheKey = () => 'apex_carbon_twill_v3';
 }
 
 /**
@@ -967,7 +1014,7 @@ export function createVolumetricFloodConeMaterial(isNight: boolean): {
  */
 export function createHarborWaterMaterial(isNight: boolean): {
   material: THREE.ShaderMaterial;
-  update: (time: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => void;
+  update: (time: number, sunDir: THREE.Vector3, fogColor: THREE.Color, fogNear?: number, fogFar?: number) => void;
 } {
   const uniforms = {
     uTime: { value: 0 },
@@ -977,8 +1024,8 @@ export function createHarborWaterMaterial(isNight: boolean): {
     uSkyReflect: { value: new THREE.Color(isNight ? 0x2a4476 : 0xc4e8ff) },
     uSunColor: { value: new THREE.Color(isNight ? 0xb8d4ff : 0xfff3d6) },
     uFogColor: { value: new THREE.Color(isNight ? 0x0b1424 : 0xb8d8f8) },
-    uFogNear: { value: 70.0 },
-    uFogFar: { value: 280.0 },
+    uFogNear: { value: 380.0 },
+    uFogFar: { value: 2600.0 },
     uNightFactor: { value: isNight ? 1.0 : 0.0 },
   };
 
@@ -1092,10 +1139,18 @@ export function createHarborWaterMaterial(isNight: boolean): {
 
   return {
     material,
-    update: (time: number, sunDir: THREE.Vector3, fogColor: THREE.Color) => {
+    update: (time: number, sunDir: THREE.Vector3, fogColor: THREE.Color, fogNear = 380.0, fogFar = 2600.0) => {
       uniforms.uTime.value = time;
       uniforms.uSunDir.value.copy(sunDir);
       uniforms.uFogColor.value.copy(fogColor);
+      uniforms.uFogNear.value = fogNear;
+      uniforms.uFogFar.value = fogFar;
+      const nightMode = fogColor.r + fogColor.g + fogColor.b < 0.35;
+      uniforms.uNightFactor.value = nightMode ? 1.0 : 0.0;
+      uniforms.uDeepColor.value.setHex(nightMode ? 0x07162c : 0x086bb0);
+      uniforms.uShallowColor.value.setHex(nightMode ? 0x123a63 : 0x1ec8d2);
+      uniforms.uSkyReflect.value.setHex(nightMode ? 0x2a4476 : 0xc4e8ff);
+      uniforms.uSunColor.value.setHex(nightMode ? 0xb8d4ff : 0xfff3d6);
     },
   };
 }

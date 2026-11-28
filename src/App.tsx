@@ -74,8 +74,11 @@ import {
 import { DEFAULT_LIVERY, SHOWCASE_LIVERIES } from './game/liveries';
 import {
   TIRE_COMPOUND_LIST,
+  WEATHER_LIST,
+  type AssistPresetId,
   type ControlInputs,
   type TireCompound,
+  type WeatherCondition,
 } from './game/physics';
 import {
   GRAPHICS_PRESETS,
@@ -128,18 +131,29 @@ const INITIAL_SNAPSHOT: RaceHudSnapshot = {
   worldModelsLoaded: false,
   loadingTrack: false,
   aiDifficulty: 'easy',
+  weather: 'dry',
+  assistPreset: 'sport',
   speedKmh: 0,
   gear: 1,
   rpmNorm: 0.22,
   ersBattery: 100,
   ersActive: false,
+  ersHarvesting: false,
   inDrsZone: false,
   drsActive: false,
+  drsDetectionArmed: false,
   slipstreamActive: false,
   tireTemp: 62,
   tireCompound: 'soft',
   tireHealth: 100,
   tireStatus: 'OPTIMAL',
+  flatSpot: 0,
+  brakeBias: 0.56,
+  inPitLane: false,
+  pitLimiterActive: false,
+  pitStopTimer: 0,
+  pitRequested: false,
+  nextPitCompound: 'medium',
   damage: 0,
   frontWingDamage: 0,
   retired: false,
@@ -153,6 +167,13 @@ const INITIAL_SNAPSHOT: RaceHudSnapshot = {
   currentLapTimeSec: 0,
   bestLapTimeSec: null,
   lastLapTimeSec: null,
+  sectorColors: ['none', 'none', 'none'],
+  lastSectorTimes: [null, null, null],
+  flagStatus: 'green',
+  trackLimitsWarnings: 0,
+  timePenaltySec: 0,
+  gapAheadSec: null,
+  radioMessage: '',
   redLights: 0,
   lightsOut: false,
   lightsBannerTimer: 0,
@@ -174,6 +195,12 @@ const AI_DIFFICULTIES: { id: AiDifficulty; label: string }[] = [
   { id: 'easy', label: 'Easy' },
   { id: 'medium', label: 'Medium' },
   { id: 'pro', label: 'Pro' },
+];
+
+const ASSIST_PRESETS: { id: AssistPresetId; label: string }[] = [
+  { id: 'off', label: 'Pro' },
+  { id: 'sport', label: 'Sport' },
+  { id: 'full', label: 'Full' },
 ];
 
 export default function App() {
@@ -363,10 +390,19 @@ export default function App() {
         (lost) => setContextLost(lost)
       );
       engineRef.current = engine;
+      (window as unknown as { __apexEngine?: ApexRaceEngine }).__apexEngine = engine;
       setEngineReady(true);
       setBootError(null);
 
       const params = new URLSearchParams(window.location.search);
+      const qWeather = params.get('weather');
+      if (qWeather === 'dry' || qWeather === 'damp' || qWeather === 'rain') {
+        engine.setWeather(qWeather);
+      }
+      const qAssists = params.get('assists');
+      if (qAssists === 'off' || qAssists === 'sport' || qAssists === 'full') {
+        engine.setAssistPreset(qAssists);
+      }
       if (params.get('autostart') === '1') {
         engine.startRace(params.get('skipLights') === '1');
       }
@@ -1018,13 +1054,72 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Row 3: Tire Compound Strategy Selector (Soft / Medium / Hard) */}
+                  {/* Row 3: Weather Conditions (Dry / Damp / Rain) + Driving Assists (Pro / Sport / Full) */}
                   <div className="mt-2 flex items-center justify-between gap-2">
+                    <div
+                      className="flex items-center rounded-md border border-white/14 bg-[#141a24] p-0.5"
+                      role="group"
+                      aria-label="Track weather"
+                    >
+                      {WEATHER_LIST.map((w) => {
+                        const active = snapshot.weather === w.id;
+                        return (
+                          <button
+                            key={w.id}
+                            type="button"
+                            data-testid={`weather-${w.id}`}
+                            onClick={() => engineRef.current?.setWeather(w.id)}
+                            aria-pressed={active}
+                            className={`min-h-[26px] cursor-pointer rounded px-2 text-[11px] font-bold transition-colors ${
+                              active
+                                ? w.id === 'rain'
+                                  ? 'bg-sky-400 text-slate-950'
+                                  : w.id === 'damp'
+                                  ? 'bg-emerald-400 text-slate-950'
+                                  : 'bg-amber-300 text-slate-950'
+                                : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                            }`}
+                          >
+                            {w.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div
+                      className="flex items-center rounded-md border border-white/14 bg-[#141a24] p-0.5"
+                      role="group"
+                      aria-label="Driving assists"
+                    >
+                      {ASSIST_PRESETS.map((a) => {
+                        const active = snapshot.assistPreset === a.id;
+                        return (
+                          <button
+                            key={a.id}
+                            type="button"
+                            data-testid={`assist-${a.id}`}
+                            onClick={() => engineRef.current?.setAssistPreset(a.id)}
+                            aria-pressed={active}
+                            className={`min-h-[26px] cursor-pointer rounded px-2 text-[11px] font-bold transition-colors ${
+                              active
+                                ? 'bg-cyan-400 text-slate-950'
+                                : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                            }`}
+                          >
+                            TC/ABS: {a.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Row 4: All 5 Pirelli Tire Compounds (Soft / Medium / Hard / Inter / Wet) */}
+                  <div className="mt-2 flex items-center justify-between gap-1.5">
                     <span className="text-[11px] font-semibold text-slate-300">
-                      Tire Strategy:
+                      Tyres:
                     </span>
                     <div
-                      className="flex items-center gap-1 rounded-md border border-white/14 bg-[#141a24] p-0.5"
+                      className="flex items-center gap-0.5 rounded-md border border-white/14 bg-[#141a24] p-0.5"
                       role="group"
                       aria-label="Starting tire compound"
                     >
@@ -1037,14 +1132,14 @@ export default function App() {
                             data-testid={`compound-${c.id}`}
                             onClick={() => handleSelectCompound(c.id)}
                             aria-pressed={active}
-                            className={`flex min-h-[28px] cursor-pointer items-center gap-1 rounded px-2 text-[11px] font-bold transition-colors ${
+                            className={`flex min-h-[26px] cursor-pointer items-center gap-1 rounded px-1.5 text-[10px] font-bold transition-colors sm:px-2 sm:text-[11px] ${
                               active
                                 ? 'bg-white/15 text-white ring-1 ring-white/50'
                                 : 'text-slate-400 hover:text-white'
                             }`}
                           >
                             <span
-                              className="inline-block h-2 w-2 rounded-full"
+                              className="inline-block h-2 w-2 shrink-0 rounded-full"
                               style={{ backgroundColor: c.colorHex }}
                             />
                             <span>{c.label}</span>
@@ -1244,7 +1339,7 @@ export default function App() {
             <div className="flex shrink-0 flex-col gap-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="hidden text-xs font-medium tracking-wide text-slate-200 [text-shadow:0_1px_4px_rgba(0,0,0,0.95)] lg:block">
-                  A/D Steer · W/S Gas/Brake · Space ERS · C Camera (5 FOV Views) · [ ] FOV · H Cockpit OLED HUD · P Pause
+                  A/D Steer · W/S Gas/Brake · Space ERS · B Box Pit · T Next Tyre · V/N Brake Bias · C Camera · [ ] FOV · H OLED HUD
                 </div>
                 <div
                   data-testid="showroom-camera-bar"
@@ -1366,6 +1461,9 @@ export default function App() {
               onChangeBaseFov={(deg) => engineRef.current?.setBaseFov(deg)}
               onToggleTransparentHalo={() => engineRef.current?.toggleTransparentHalo()}
               onToggleMinimalHud={() => engineRef.current?.toggleMinimalHud()}
+              onTogglePitRequest={() => engineRef.current?.togglePitRequest()}
+              onCycleNextPitCompound={() => engineRef.current?.cycleNextPitCompound()}
+              onAdjustBrakeBias={(delta) => engineRef.current?.adjustBrakeBias(delta)}
             />
             <MobileController
               visible={showTouchControls}
@@ -1516,6 +1614,48 @@ export default function App() {
                         }`}
                       >
                         {g.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-300">Weather</span>
+                  <div className="flex rounded border border-white/15 bg-[#151c27] p-0.5">
+                    {WEATHER_LIST.map((w: { id: WeatherCondition; shortLabel: string }) => (
+                      <button
+                        key={w.id}
+                        type="button"
+                        data-testid={`pause-weather-${w.id}`}
+                        onClick={() => engineRef.current?.setWeather(w.id)}
+                        className={`cursor-pointer rounded px-2 py-1 text-xs font-bold ${
+                          snapshot.weather === w.id
+                            ? 'bg-sky-400 text-slate-950'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {w.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-300">Driving Assists</span>
+                  <div className="flex rounded border border-white/15 bg-[#151c27] p-0.5">
+                    {ASSIST_PRESETS.map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        data-testid={`pause-assist-${a.id}`}
+                        onClick={() => engineRef.current?.setAssistPreset(a.id)}
+                        className={`cursor-pointer rounded px-2 py-1 text-xs font-bold ${
+                          snapshot.assistPreset === a.id
+                            ? 'bg-cyan-400 text-slate-950'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {a.label}
                       </button>
                     ))}
                   </div>
@@ -1725,9 +1865,13 @@ export default function App() {
 
               <div className="mt-3 grid grid-cols-3 gap-2">
                 <div className="rounded border border-white/12 bg-[#141b26] p-2.5">
-                  <div className="text-[10px] font-bold tracking-wider text-slate-400">TOTAL TIME</div>
+                  <div className="text-[10px] font-bold tracking-wider text-slate-400">
+                    TOTAL TIME{snapshot.timePenaltySec > 0 ? ` (+${snapshot.timePenaltySec.toFixed(0)}s PEN)` : ''}
+                  </div>
                   <div className="mt-0.5 font-telemetry text-base font-bold text-white">
-                    {snapshot.retired ? 'DNF' : formatRaceTime(snapshot.raceTimeSec)}
+                    {snapshot.retired
+                      ? 'DNF'
+                      : formatRaceTime(snapshot.raceTimeSec + snapshot.timePenaltySec)}
                   </div>
                 </div>
                 <div className="rounded border border-white/12 bg-[#141b26] p-2.5">

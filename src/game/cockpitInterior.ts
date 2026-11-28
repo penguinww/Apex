@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import type { CarLivery } from './liveries';
 import type { TireCompound } from './physics';
 import type { CarSeriesSpec } from './carFactory';
+import type { ProceduralTextureSet } from './textures';
 
 const _bakePos = new THREE.Vector3();
 const _bakeEuler = new THREE.Euler();
@@ -98,6 +99,12 @@ export interface CockpitOledTelemetry {
   brakeGlow?: number;
   surface?: string;
   damage?: number;
+  brakeBias?: number;
+  inPitLane?: boolean;
+  pitLimiterActive?: boolean;
+  pitStopTimer?: number;
+  flagStatus?: 'green' | 'yellow' | 'blue' | 'black_white';
+  drsDetectionArmed?: boolean;
 }
 
 export interface RealisticCockpitRig {
@@ -167,8 +174,8 @@ function createWheelFaceplateTexture(): THREE.CanvasTexture | null {
 
   ctx.clearRect(0, 0, 512, 256);
 
-  // Subtle metallic rotary dial tick rings around the 3 central dials (STRAT, DIFF, ENG)
-  const dialXs = [176, 256, 336];
+  // Subtle metallic rotary dial tick rings around the 3 central dials (STRAT, DIFF, ENG at X = +0.044, 0, -0.044)
+  const dialXs = [164, 256, 348];
   const dialLabels = ['STRAT', 'DIFF', 'ENG'];
   dialXs.forEach((dx, idx) => {
     const dy = 204;
@@ -187,22 +194,22 @@ function createWheelFaceplateTexture(): THREE.CanvasTexture | null {
     ctx.fillText(dialLabels[idx], dx, dy - 28);
   });
 
-  // Crisp button legends flanking the OLED screen
+  // Crisp button legends positioned directly above each 3D CNC button outside the OLED bezel
   const labels: Array<[number, number, string, string]> = [
-    [68, 74, 'DRS', '#4ade80'],
-    [104, 74, 'OVT', '#38bdf8'],
-    [68, 126, 'PIT', '#facc15'],
-    [104, 126, 'RAD', '#f8fafc'],
-    [68, 176, 'BB-', '#fb923c'],
-    [104, 176, '-1', '#cbd5e1'],
-    [408, 74, 'N', '#f8fafc'],
-    [444, 74, 'BOX', '#f87171'],
-    [408, 126, 'STR', '#a78bfa'],
-    [444, 126, 'DRK', '#38bdf8'],
-    [408, 176, '+10', '#cbd5e1'],
-    [444, 176, 'BB+', '#fb923c'],
+    [39, 13, 'DRS', '#4ade80'],
+    [76, 13, 'OVT', '#38bdf8'],
+    [39, 67, 'PIT', '#facc15'],
+    [76, 67, 'RAD', '#f8fafc'],
+    [39, 123, 'BB-', '#fb923c'],
+    [76, 123, '-1', '#cbd5e1'],
+    [436, 13, 'N', '#f8fafc'],
+    [473, 13, 'BOX', '#f87171'],
+    [436, 67, 'STR', '#a78bfa'],
+    [473, 67, 'DRK', '#38bdf8'],
+    [436, 123, '+10', '#cbd5e1'],
+    [473, 123, 'BB+', '#fb923c'],
   ];
-  ctx.font = '900 13px ui-monospace, SFMono-Regular, monospace';
+  ctx.font = '900 12px ui-monospace, SFMono-Regular, monospace';
   ctx.textAlign = 'center';
   for (const [lx, ly, txt, col] of labels) {
     ctx.fillStyle = col;
@@ -258,7 +265,10 @@ function createPcu8dOledDisplay(
     const tempC = Math.round(t.tireTempC ?? 94);
     const lapTenth = Math.floor(Math.max(0, t.lapTimeSec) * 10);
     const drsState = t.drsActive ? 2 : t.inDrsZone ? 1 : 0;
-    const sig = `${spd}|${gearStr}|${rpmBucket}|${ersPct}|${t.ersActive ? 1 : 0}|${drsState}|${t.tireCompound}|${tirePct}|${tempC}|${lapTenth}|${t.currentLap ?? 1}`;
+    const bbalStr = ((t.brakeBias ?? 0.56) * 100).toFixed(1);
+    const pitStopTenth = Math.round(Math.max(0, t.pitStopTimer ?? 0) * 10);
+    const flagStr = t.flagStatus ?? 'green';
+    const sig = `${spd}|${gearStr}|${rpmBucket}|${ersPct}|${t.ersActive ? 1 : 0}|${drsState}|${t.tireCompound}|${tirePct}|${tempC}|${lapTenth}|${t.currentLap ?? 1}|${bbalStr}|${t.pitLimiterActive ? 1 : 0}|${pitStopTenth}|${flagStr}`;
     if (sig === lastSig) return;
     lastSig = sig;
 
@@ -283,7 +293,7 @@ function createPcu8dOledDisplay(
     const modeCells: Array<[number, string, string, string]> = [
       [14, 'STRAT', t.ersActive ? 'OVT' : 'M3', t.ersActive ? '#38bdf8' : '#facc15'],
       [130, 'DIFF', '7', '#e2e8f0'],
-      [226, 'BBAL', '56.5', '#fb923c'],
+      [224, 'BBAL', bbalStr, '#fb923c'],
       [348, 'RPM', rpmVal.toLocaleString('en-US'), t.rpmNorm > 0.92 ? '#38bdf8' : '#f8fafc'],
     ];
     ctx.textBaseline = 'middle';
@@ -326,8 +336,26 @@ function createPcu8dOledDisplay(
     }
 
     // Compound circle + Tyre health & Temp
-    const compChar = t.tireCompound === 'soft' ? 'S' : t.tireCompound === 'medium' ? 'M' : 'H';
-    const compHex = t.tireCompound === 'soft' ? '#ef4444' : t.tireCompound === 'medium' ? '#facc15' : '#f8fafc';
+    const compChar =
+      t.tireCompound === 'soft'
+        ? 'S'
+        : t.tireCompound === 'medium'
+        ? 'M'
+        : t.tireCompound === 'inter'
+        ? 'I'
+        : t.tireCompound === 'wet'
+        ? 'W'
+        : 'H';
+    const compHex =
+      t.tireCompound === 'soft'
+        ? '#ef4444'
+        : t.tireCompound === 'medium'
+        ? '#facc15'
+        : t.tireCompound === 'inter'
+        ? '#22c55e'
+        : t.tireCompound === 'wet'
+        ? '#0ea5e9'
+        : '#f8fafc';
     ctx.strokeStyle = compHex;
     ctx.lineWidth = 3;
     ctx.beginPath();
@@ -349,25 +377,53 @@ function createPcu8dOledDisplay(
     // ---- CENTER HERO: GIANT PCU-8D GEAR BOX ----
     ctx.fillStyle = '#0a1220';
     ctx.fillRect(190, 50, 132, 148);
-    ctx.strokeStyle = t.rpmNorm > 0.93 ? '#38bdf8' : '#334155';
+    ctx.strokeStyle = t.pitLimiterActive ? '#f59e0b' : t.rpmNorm > 0.93 ? '#38bdf8' : '#334155';
     ctx.lineWidth = 3;
     ctx.strokeRect(190, 50, 132, 148);
 
-    ctx.fillStyle = t.rpmNorm > 0.93 ? '#38bdf8' : '#ffffff';
+    ctx.fillStyle = t.pitLimiterActive ? '#facc15' : t.rpmNorm > 0.93 ? '#38bdf8' : '#ffffff';
     ctx.font = '900 124px ui-monospace, SFMono-Regular, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(gearStr, 256, 128);
 
-    // ---- RIGHT COLUMN: DRS STATUS + LAP + LIVE TIMER ----
-    if (t.drsActive) {
+    // ---- RIGHT COLUMN: PIT / FIA FLAG / DRS STATUS + LAP + LIVE TIMER ----
+    if ((t.pitStopTimer ?? 0) > 0) {
+      ctx.fillStyle = '#ef4444';
+      ctx.fillRect(340, 52, 154, 42);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '900 22px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`STOP ${(t.pitStopTimer ?? 0).toFixed(1)}s`, 417, 74);
+    } else if (t.pitLimiterActive) {
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(340, 52, 154, 42);
+      ctx.fillStyle = '#080c14';
+      ctx.font = '900 23px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('PIT LIM 80', 417, 74);
+    } else if (flagStr === 'yellow') {
+      ctx.fillStyle = '#facc15';
+      ctx.fillRect(340, 52, 154, 42);
+      ctx.fillStyle = '#080c14';
+      ctx.font = '900 22px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('YLW FLAG', 417, 74);
+    } else if (flagStr === 'blue') {
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(340, 52, 154, 42);
+      ctx.fillStyle = '#020617';
+      ctx.font = '900 22px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('BLUE FLAG', 417, 74);
+    } else if (t.drsActive) {
       ctx.fillStyle = '#22c55e';
       ctx.fillRect(340, 52, 154, 42);
       ctx.fillStyle = '#031308';
       ctx.font = '900 28px sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('DRS OPEN', 417, 74);
-    } else if (t.inDrsZone) {
+    } else if (t.inDrsZone || t.drsDetectionArmed) {
       ctx.fillStyle = '#1d1906';
       ctx.fillRect(340, 52, 154, 42);
       ctx.strokeStyle = '#facc15';
@@ -635,7 +691,8 @@ export function buildRealisticCockpitInterior(
   livery: CarLivery,
   spec: CarSeriesSpec,
   carbonMat: THREE.Material,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  textures?: ProceduralTextureSet
 ): RealisticCockpitRig {
   const disposables: Array<{ dispose: () => void }> = [];
   const cockpitGroup = new THREE.Group();
@@ -645,17 +702,21 @@ export function buildRealisticCockpitInterior(
   const sy = spec.bodyScale[1];
   const sz = spec.bodyScale[2];
 
-  // Shared high-realism cockpit materials
+  // Shared high-realism cockpit materials with tactile Alcantara suede & Nomex weave normal maps
   const alcantaraMat = new THREE.MeshStandardMaterial({
     color: 0x14171d,
     roughness: 0.94,
     metalness: 0.02,
+    normalMap: !isSoftwareGl && textures?.alcantaraNormal ? textures.alcantaraNormal : null,
+    normalScale: new THREE.Vector2(0.75, 0.75),
     envMapIntensity: 0.35,
   });
   const conforFoamMat = new THREE.MeshStandardMaterial({
     color: 0x1a1e26,
     roughness: 0.9,
     metalness: 0.04,
+    normalMap: !isSoftwareGl && textures?.alcantaraNormal ? textures.alcantaraNormal : null,
+    normalScale: new THREE.Vector2(0.45, 0.45),
     envMapIntensity: 0.4,
   });
   const cncAluminumMat = new THREE.MeshStandardMaterial({
@@ -688,7 +749,8 @@ export function buildRealisticCockpitInterior(
         roughness: 0.08,
         metalness: 0.2,
         transparent: true,
-        opacity: 0.26,
+        opacity: 0.14,
+        depthWrite: false,
       })
     : new THREE.MeshPhysicalMaterial({
         color: 0xe2f0ff,
@@ -697,7 +759,7 @@ export function buildRealisticCockpitInterior(
         clearcoat: 1.0,
         clearcoatRoughness: 0.03,
         transparent: true,
-        opacity: 0.24,
+        opacity: 0.16,
         depthWrite: false,
         envMapIntensity: 2.1,
       });
@@ -706,17 +768,23 @@ export function buildRealisticCockpitInterior(
     color: livery.helmetPrimary ?? livery.bodyColor,
     roughness: 0.78,
     metalness: 0.04,
+    normalMap: !isSoftwareGl && textures?.nomexNormal ? textures.nomexNormal : null,
+    normalScale: new THREE.Vector2(0.85, 0.85),
     envMapIntensity: 0.6,
   });
   const palmGripMat = new THREE.MeshStandardMaterial({
     color: 0x101318,
     roughness: 0.92,
     metalness: 0.02,
+    normalMap: !isSoftwareGl && textures?.alcantaraNormal ? textures.alcantaraNormal : null,
+    normalScale: new THREE.Vector2(0.65, 0.65),
   });
   const suitMat = new THREE.MeshStandardMaterial({
     color: livery.bodyColor,
     roughness: 0.74,
     metalness: 0.06,
+    normalMap: !isSoftwareGl && textures?.nomexNormal ? textures.nomexNormal : null,
+    normalScale: new THREE.Vector2(0.75, 0.75),
     envMapIntensity: 0.65,
   });
   const gloveAccentMat = new THREE.MeshStandardMaterial({
@@ -773,11 +841,11 @@ export function buildRealisticCockpitInterior(
   freezeStatic(tubCarbonMesh);
   tubGroup.add(tubCarbonMesh);
 
-  // Curved anti-glare matte carbon instrument cowl arching above the steering column
-  const dashCowlGeo = new THREE.CylinderGeometry(0.245, 0.265, 0.34, 16, 1, true, -Math.PI * 0.42, Math.PI * 0.84);
+  // Curved anti-glare matte carbon instrument cowl arching above the steering column forward of the wheel
+  const dashCowlGeo = new THREE.CylinderGeometry(0.165, 0.175, 0.22, 16, 1, true, -Math.PI * 0.42, Math.PI * 0.84);
   dashCowlGeo.rotateX(-Math.PI / 2);
   const dashCowl = new THREE.Mesh(dashCowlGeo, alcantaraMat);
-  dashCowl.position.set(0, 0.42 * sy, 0.44 * sz);
+  dashCowl.position.set(0, 0.405 * sy, 0.50 * sz);
   dashCowl.scale.set(sx, sy * 0.78, sz);
   freezeStatic(dashCowl);
   tubGroup.add(dashCowl);
@@ -816,7 +884,7 @@ export function buildRealisticCockpitInterior(
   const screenGeo = new THREE.CylinderGeometry(
     0.22 * sx,
     0.235 * sx,
-    0.056 * sy,
+    0.042 * sy,
     18,
     1,
     true,
@@ -824,8 +892,8 @@ export function buildRealisticCockpitInterior(
     1.76
   );
   const microWindscreen = new THREE.Mesh(screenGeo, visorGlassMat);
-  microWindscreen.position.set(0, 0.632 * sy, 0.38 * sz);
-  microWindscreen.rotation.x = -0.22;
+  microWindscreen.position.set(0, 0.592 * sy, 0.44 * sz);
+  microWindscreen.rotation.x = -0.18;
   freezeStatic(microWindscreen);
   tubGroup.add(microWindscreen);
   disposables.push(screenGeo);
@@ -839,8 +907,8 @@ export function buildRealisticCockpitInterior(
       bakeGeometry(
         boltGeo,
         Math.sin(ang) * 0.228 * sx,
-        0.612 * sy,
-        (0.38 + Math.cos(ang) * 0.228) * sz,
+        0.576 * sy,
+        (0.44 + Math.cos(ang) * 0.228) * sz,
         0,
         ang,
         0
@@ -990,12 +1058,17 @@ export function buildRealisticCockpitInterior(
   freezeStatic(gripsMesh);
   steeringWheel.add(gripsMesh);
 
-  // Faceplate stencil decal with rotary tick marks & button legends
+  // Faceplate stencil decal with rotary tick marks & button legends (lit + subtle night backlight)
   const faceplateTex = createWheelFaceplateTexture();
   if (faceplateTex) {
     const fpGeo = new THREE.PlaneGeometry(0.245, 0.135);
-    const fpMat = new THREE.MeshBasicMaterial({
+    const fpMat = new THREE.MeshStandardMaterial({
       map: faceplateTex,
+      emissive: 0xffffff,
+      emissiveMap: faceplateTex,
+      emissiveIntensity: 0.32,
+      roughness: 0.55,
+      metalness: 0.1,
       transparent: true,
       depthWrite: false,
     });
@@ -1280,12 +1353,23 @@ export function buildRealisticCockpitInterior(
     leftShiftPivot.rotation.y = paddleAnimLeft * 0.34;
     rightShiftPivot.rotation.y = -paddleAnimRight * 0.34;
 
-    // Drive Left 3 vertical FIA LEDs: DRS (green) / Off-track warning (amber) / Damage (red)
+    // Drive Left & Right 3 vertical FIA LEDs: Yellow/Blue Marshal Flags, Pit Limiter, DRS, ERS, Off-track & Damage
     const offTrack = Boolean(t.surface && t.surface !== 'asphalt');
     const blink = Math.sin(elapsed * 20) > 0;
+    const isYellowFlag = t.flagStatus === 'yellow';
+    const isBlueFlag = t.flagStatus === 'blue';
     for (let i = 0; i < 3; i++) {
       const lm = leftFlagMats[i];
-      if ((t.damage ?? 0) > 55 && blink) {
+      if (isYellowFlag) {
+        lm.emissive.setHex(0xfacc15);
+        lm.emissiveIntensity = blink ? 3.8 : 0.4;
+      } else if (isBlueFlag) {
+        lm.emissive.setHex(0x38bdf8);
+        lm.emissiveIntensity = blink ? 3.6 : 0.4;
+      } else if (t.pitLimiterActive) {
+        lm.emissive.setHex(0xf59e0b);
+        lm.emissiveIntensity = (i % 2 === 0 ? blink : !blink) ? 3.4 : 0.2;
+      } else if ((t.damage ?? 0) > 55 && blink) {
         lm.emissive.setHex(0xef4444);
         lm.emissiveIntensity = 3.2;
       } else if (offTrack) {
@@ -1301,9 +1385,18 @@ export function buildRealisticCockpitInterior(
         lm.emissiveIntensity = 0;
       }
 
-      // Right 3 vertical LEDs: ERS Overtake Boost (electric cyan) / High-heat Brake warning (red)
+      // Right 3 vertical LEDs: Yellow/Blue Marshal Flags, Pit Limiter, ERS Overtake Boost, Brake warning
       const rm = rightFlagMats[i];
-      if (t.ersActive) {
+      if (isYellowFlag) {
+        rm.emissive.setHex(0xfacc15);
+        rm.emissiveIntensity = blink ? 3.8 : 0.4;
+      } else if (isBlueFlag) {
+        rm.emissive.setHex(0x38bdf8);
+        rm.emissiveIntensity = blink ? 3.6 : 0.4;
+      } else if (t.pitLimiterActive) {
+        rm.emissive.setHex(0xf59e0b);
+        rm.emissiveIntensity = (i % 2 === 1 ? blink : !blink) ? 3.4 : 0.2;
+      } else if (t.ersActive) {
         rm.emissive.setHex(0x38bdf8);
         rm.emissiveIntensity = 3.4;
       } else if ((t.brakeGlow ?? 0) > 0.65 && i === 2) {

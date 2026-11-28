@@ -93,6 +93,8 @@ const TIRE_COMPOUND_RING_HEX: Record<TireCompound, number> = {
   soft: 0xef4444,
   medium: 0xfacc15,
   hard: 0xf8fafc,
+  inter: 0x22c55e,
+  wet: 0x0ea5e9,
 };
 
 export interface WheelRig {
@@ -276,15 +278,16 @@ function getTireSidewallTexture(compound: TireCompound): THREE.CanvasTexture | n
     ctx.arc(0, 0, 68, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Crisp sidewall lettering "P ZERO" top & bottom
+    // Crisp sidewall lettering ("CINTURATO" for Inter/Wet, "P ZERO" for dry slicks)
+    const isWet = compound === 'inter' || compound === 'wet';
     ctx.fillStyle = col;
     ctx.font = 'bold 20px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('P ZERO', 0, -86);
+    ctx.fillText(isWet ? 'CINTURATO' : 'P ZERO', 0, -86);
     ctx.save();
     ctx.rotate(Math.PI);
-    ctx.fillText('APEX F1', 0, -86);
+    ctx.fillText(compound === 'inter' ? 'INTER' : compound === 'wet' ? 'FULL WET' : 'APEX F1', 0, -86);
     ctx.restore();
   }
   const tex = new THREE.CanvasTexture(c);
@@ -424,23 +427,27 @@ function getSharedCarResources(
   const carbonMat = isSoftwareGl
     ? new THREE.MeshStandardMaterial({
         name: 'carbon',
-        color: 0x121316,
+        color: 0xb8c0cc,
+        map: textures.carbonAlbedo,
         bumpMap: textures.carbonBump,
         bumpScale: 0.008,
-        roughness: 0.52,
+        roughnessMap: textures.carbonRoughness,
+        roughness: 0.56,
         metalness: 0.22,
-        envMapIntensity: 0.65,
+        envMapIntensity: 0.72,
       })
     : new THREE.MeshPhysicalMaterial({
         name: 'carbon',
-        color: 0x121418,
+        color: 0xc8d2e0,
+        map: textures.carbonAlbedo,
         normalMap: textures.carbonNormal,
-        normalScale: new THREE.Vector2(0.95, 0.95),
-        roughness: 0.42,
-        metalness: 0.26,
-        clearcoat: 0.38,
-        clearcoatRoughness: 0.26,
-        envMapIntensity: 0.92,
+        normalScale: new THREE.Vector2(1.05, 1.05),
+        roughnessMap: textures.carbonRoughness,
+        roughness: 0.48,
+        metalness: 0.28,
+        clearcoat: 0.44,
+        clearcoatRoughness: 0.22,
+        envMapIntensity: 1.05,
       });
   if (!isSoftwareGl) {
     enhanceCarbonWeaveMaterial(carbonMat);
@@ -448,14 +455,15 @@ function getSharedCarResources(
 
   const tireMat = new THREE.MeshStandardMaterial({
     name: 'tire',
-    color: 0x151618,
-    roughness: 0.92,
-    metalness: 0.02,
+    color: 0x16181c,
+    roughnessMap: textures.tireRoughness,
+    roughness: 0.88,
+    metalness: 0.03,
     normalMap: isSoftwareGl ? null : textures.tireNormal,
-    normalScale: new THREE.Vector2(0.72, 0.72),
+    normalScale: new THREE.Vector2(0.85, 0.85),
     bumpMap: isSoftwareGl ? textures.tireBump : null,
     bumpScale: 0.015,
-    envMapIntensity: 0.32,
+    envMapIntensity: 0.36,
   });
 
   const rimMat = new THREE.MeshStandardMaterial({
@@ -955,7 +963,8 @@ function resolveCarMaterial(
 ): { mat: THREE.Material; owned: boolean } {
   const name = (origMat.name || '').toLowerCase();
   const useStandardPaint = isSoftwareGl || useFastMobileMaterial;
-  const fin = resolveFinishParams(livery.finish ?? 'gloss');
+  const paintFinish = livery.finish ?? 'gloss';
+  const fin = resolveFinishParams(paintFinish);
 
   // Per-car livery materials calibrated to team finish (gloss, metallic, satin, or matte)
   if (name === 'body') {
@@ -977,7 +986,7 @@ function resolveCarMaterial(
           ior: 1.5,
           envMapIntensity: 1.28,
         });
-    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat);
+    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat, paintFinish);
     return { mat, owned: true };
   }
 
@@ -1000,7 +1009,7 @@ function resolveCarMaterial(
           ior: 1.5,
           envMapIntensity: 1.15,
         });
-    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat);
+    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat, paintFinish);
     return { mat, owned: true };
   }
 
@@ -1023,7 +1032,7 @@ function resolveCarMaterial(
           ior: 1.5,
           envMapIntensity: 1.30,
         });
-    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat);
+    if (!useStandardPaint) enhanceAutomotivePaintMaterial(mat, 'gloss');
     return { mat, owned: true };
   }
 
@@ -1031,9 +1040,9 @@ function resolveCarMaterial(
     const mat = new THREE.MeshStandardMaterial({
       name: 'marking',
       color: livery.accentColor,
-      roughness: 0.24,
-      metalness: 0.20,
-      envMapIntensity: 1.28,
+      roughness: 0.28,
+      metalness: 0.16,
+      envMapIntensity: 1.18,
     });
     return { mat, owned: true };
   }
@@ -1063,7 +1072,6 @@ export function applyLiveryToCarRig(rig: CarRig, livery: CarLivery): void {
   }
   if (rig.secondaryMat) rig.secondaryMat.color.setHex(livery.secondaryColor);
   if (rig.accentMat) rig.accentMat.color.setHex(livery.accentColor);
-  if (rig.markingMat) rig.markingMat.color.setHex(livery.accentColor);
   if (rig.caliperMat) rig.caliperMat.color.setHex(livery.caliperColor ?? livery.accentColor);
 
   const decals = getLiveryDecalTextures(livery);
@@ -1085,6 +1093,9 @@ export function applyTireCompoundToCarRig(rig: CarRig, compound: TireCompound): 
     rig.tireStripeMat.color.setHex(hex);
     rig.tireStripeMat.emissive.setHex(hex);
   }
+  if (rig.markingMat) {
+    rig.markingMat.color.setHex(hex);
+  }
   if (rig.tireSidewallMat) {
     const tex = getTireSidewallTexture(compound);
     if (tex) {
@@ -1097,12 +1108,22 @@ export function applyTireCompoundToCarRig(rig: CarRig, compound: TireCompound): 
 /**
  * Tailors the GLB open-wheeler chassis into authentic F4 / F3 / F2 / F1 visual silhouettes
  * and attaches series-specific shared-geometry aero kits:
- * - F4 (Tatuus): compact narrow chassis, open tubular roll hoop + struts, single-plane wings, minimal diffuser
- * - F3 (Dallara F3): triangular overhead airbox scoop, sleek shark fin, DRS swan-neck pod, front diveplanes, Halo
- * - F2 (Dallara F2): signature curved gull-wing/crescent rear wing arches, bold shark fin, sidepod downwash strakes
- * - F1 (2026): front wheel aero brow deflectors, ground-effect floor edge fences, rear beam wing,
- *   swan-neck DRS actuator, twin wing mirrors, Venturi diffuser strakes, T-Cam, cooling louvers, front diveplanes
+ * - Scales child groups around their true geometric centers (compensating for origin-baked GLB nodes)
+ *   so wings, nosecones, and diffusers stay locked to their chassis mounts across all 4 series.
  */
+function scaleGroupAroundCenter(
+  node: THREE.Object3D | undefined,
+  sx: number,
+  sy: number,
+  sz: number,
+  cy: number,
+  cz: number
+): void {
+  if (!node) return;
+  node.scale.set(sx, sy, sz);
+  node.position.set(0, cy * (1 - sy), cz * (1 - sz));
+}
+
 function applySeriesSculpting(model: THREE.Group, series: CarSeries): void {
   const spec = CAR_SERIES_SPECS[series];
   model.scale.set(spec.bodyScale[0], spec.bodyScale[1], spec.bodyScale[2]);
@@ -1123,67 +1144,26 @@ function applySeriesSculpting(model: THREE.Group, series: CarSeries): void {
   }
 
   const diffuser = model.getObjectByName('Diffuser');
-  if (diffuser) {
-    if (series === 'f4') {
-      diffuser.scale.set(0.72, 0.52, 0.65);
-    } else if (series === 'f3') {
-      diffuser.scale.set(0.84, 0.78, 0.85);
-    } else if (series === 'f2') {
-      diffuser.scale.set(0.92, 0.90, 0.94);
-    }
-  }
-
-  const nose = model.getObjectByName('Nose');
-  if (nose) {
-    if (series === 'f4') {
-      nose.scale.set(0.94, 1.04, 0.88);
-    } else if (series === 'f3') {
-      nose.scale.set(0.96, 1.02, 0.94);
-    }
-  }
-
-  const frontWing = model.getObjectByName('FrontWing');
-  if (frontWing) {
-    if (series === 'f4') {
-      frontWing.scale.set(0.78, 0.74, 0.68);
-    } else if (series === 'f3') {
-      frontWing.scale.set(0.88, 0.86, 0.82);
-    } else if (series === 'f2') {
-      frontWing.scale.set(0.94, 0.94, 0.91);
-    }
-  }
-
-  const rearWing = model.getObjectByName('RearWing');
-  if (rearWing) {
-    if (series === 'f4') {
-      rearWing.scale.set(0.74, 0.84, 0.68);
-    } else if (series === 'f3') {
-      rearWing.scale.set(0.85, 0.92, 0.82);
-    } else if (series === 'f2') {
-      rearWing.scale.set(0.91, 0.96, 0.90);
-    }
-  }
-
-  const sidepods = model.getObjectByName('Sidepods');
-  if (sidepods) {
-    if (series === 'f4') {
-      sidepods.scale.set(0.70, 0.82, 0.84);
-    } else if (series === 'f3') {
-      sidepods.scale.set(0.82, 0.88, 0.91);
-    } else if (series === 'f2') {
-      sidepods.scale.set(0.92, 0.94, 0.95);
-    }
-  }
-
-  const floor = model.getObjectByName('Floor');
-  if (floor) {
-    if (series === 'f4') {
-      floor.scale.set(0.72, 1.0, 0.88);
-    } else if (series === 'f3') {
-      floor.scale.set(0.84, 1.0, 0.94);
-    } else if (series === 'f2') {
-      floor.scale.set(0.92, 1.0, 0.97);
-    }
+  if (series === 'f4') {
+    scaleGroupAroundCenter(diffuser, 0.72, 0.52, 0.65, 0.18, -1.98);
+    scaleGroupAroundCenter(model.getObjectByName('Nose'), 0.94, 1.04, 0.88, 0.42, 1.71);
+    scaleGroupAroundCenter(model.getObjectByName('FrontWing'), 0.78, 0.74, 0.68, 0.16, 2.40);
+    scaleGroupAroundCenter(model.getObjectByName('RearWing'), 0.74, 0.84, 0.68, 0.86, -2.09);
+    scaleGroupAroundCenter(model.getObjectByName('Sidepods'), 0.70, 0.82, 0.84, 0.40, -0.42);
+    scaleGroupAroundCenter(model.getObjectByName('Floor'), 0.72, 1.0, 0.88, 0.12, -0.45);
+  } else if (series === 'f3') {
+    scaleGroupAroundCenter(diffuser, 0.84, 0.78, 0.85, 0.18, -1.98);
+    scaleGroupAroundCenter(model.getObjectByName('Nose'), 0.96, 1.02, 0.94, 0.42, 1.71);
+    scaleGroupAroundCenter(model.getObjectByName('FrontWing'), 0.88, 0.86, 0.82, 0.16, 2.40);
+    scaleGroupAroundCenter(model.getObjectByName('RearWing'), 0.85, 0.92, 0.82, 0.86, -2.09);
+    scaleGroupAroundCenter(model.getObjectByName('Sidepods'), 0.82, 0.88, 0.91, 0.40, -0.42);
+    scaleGroupAroundCenter(model.getObjectByName('Floor'), 0.84, 1.0, 0.94, 0.12, -0.45);
+  } else if (series === 'f2') {
+    scaleGroupAroundCenter(diffuser, 0.92, 0.90, 0.94, 0.18, -1.98);
+    scaleGroupAroundCenter(model.getObjectByName('FrontWing'), 0.94, 0.94, 0.91, 0.16, 2.40);
+    scaleGroupAroundCenter(model.getObjectByName('RearWing'), 0.91, 0.96, 0.90, 0.86, -2.09);
+    scaleGroupAroundCenter(model.getObjectByName('Sidepods'), 0.92, 0.94, 0.95, 0.40, -0.42);
+    scaleGroupAroundCenter(model.getObjectByName('Floor'), 0.92, 1.0, 0.97, 0.12, -0.45);
   }
 }
 
@@ -1268,19 +1248,42 @@ function attachSeriesAeroKit(
     addPart(shared.diffuserStrakeGeo, shared.carbonMat, sx, 0.17, -2.18, 0.22, 0, 0, heroDetailGroup, false);
   }
 
-  // Procedural Sponsor & Racing Number Decals (sidepods, rear wing billboard, engine-cover shark fin)
+  // Procedural Sponsor & Racing Number Decals flush-mounted onto sidepods, rear wing, shark fin, and nosecone
+  const spScaleX = series === 'f4' ? 0.70 : series === 'f3' ? 0.82 : series === 'f2' ? 0.92 : 1.0;
   if (sponsorDecalMat) {
-    // Left & right sidepod sponsor decal plates
-    addPart(shared.sponsorPlateGeo, sponsorDecalMat, -0.68, 0.46, -0.22, 0, -Math.PI / 2, 0, heroDetailGroup, false);
-    addPart(shared.sponsorPlateGeo, sponsorDecalMat, 0.68, 0.46, -0.22, 0, Math.PI / 2, 0, heroDetailGroup, false);
-    // Rear wing mainplane back sponsor billboard (always visible in Chase Cam!)
-    addPart(shared.rearWingBannerGeo, sponsorDecalMat, 0, 0.90, -2.26, 0.12, Math.PI, 0, kitGroup, false);
+    // Left & right sidepod sponsor decal plates flush outside Sidepods_body (X=±0.764 * spScaleX, Y=0.38)
+    addPart(
+      shared.sponsorPlateGeo,
+      sponsorDecalMat,
+      -0.764 * spScaleX,
+      0.38,
+      -0.20,
+      0,
+      -Math.PI / 2,
+      0,
+      heroDetailGroup,
+      false
+    );
+    addPart(
+      shared.sponsorPlateGeo,
+      sponsorDecalMat,
+      0.764 * spScaleX,
+      0.38,
+      -0.20,
+      0,
+      Math.PI / 2,
+      0,
+      heroDetailGroup,
+      false
+    );
+    // Rear wing mainplane back sponsor billboard (clear of DRS RearFlap at Y=0.81, Z=-2.355)
+    addPart(shared.rearWingBannerGeo, sponsorDecalMat, 0, 0.81, -2.355, 0.08, Math.PI, 0, kitGroup, false);
   }
   if (numberPlateMat) {
-    // Dorsal shark-fin racing number plates (left & right) + nosecone number badge
-    addPart(shared.numberPlateGeo, numberPlateMat, -0.024, 0.88, -1.16, 0, -Math.PI / 2, 0, heroDetailGroup, false);
-    addPart(shared.numberPlateGeo, numberPlateMat, 0.024, 0.88, -1.16, 0, Math.PI / 2, 0, heroDetailGroup, false);
-    addPart(shared.numberPlateGeo, numberPlateMat, 0, 0.455, 1.38, -Math.PI / 2 + 0.12, 0, 0, heroDetailGroup, false);
+    // Engine-cover / dorsal racing number plates (left & right at Y=0.73, Z=-0.95) + flush nosecone top badge (Y=0.555, Z=1.42)
+    addPart(shared.numberPlateGeo, numberPlateMat, -0.155, 0.64, -0.92, 0, -Math.PI / 2 + 0.08, -0.18, heroDetailGroup, false);
+    addPart(shared.numberPlateGeo, numberPlateMat, 0.155, 0.64, -0.92, 0, Math.PI / 2 - 0.08, 0.18, heroDetailGroup, false);
+    addPart(shared.numberPlateGeo, numberPlateMat, 0, 0.558, 1.42, -Math.PI / 2 + 0.19, 0, 0, heroDetailGroup, false);
   }
 
   if (series === 'f4') {
@@ -1404,8 +1407,26 @@ function createSteeringWheelOled(
     ctx.font = '900 32px ui-monospace, SFMono-Regular, monospace';
     ctx.fillText(String(spd).padStart(3, ' '), 10, 24);
 
-    const compChar = t.tireCompound === 'soft' ? 'S' : t.tireCompound === 'medium' ? 'M' : 'H';
-    const compColor = t.tireCompound === 'soft' ? '#ef4444' : t.tireCompound === 'medium' ? '#facc15' : '#f8fafc';
+    const compChar =
+      t.tireCompound === 'soft'
+        ? 'S'
+        : t.tireCompound === 'medium'
+        ? 'M'
+        : t.tireCompound === 'inter'
+        ? 'I'
+        : t.tireCompound === 'wet'
+        ? 'W'
+        : 'H';
+    const compColor =
+      t.tireCompound === 'soft'
+        ? '#ef4444'
+        : t.tireCompound === 'medium'
+        ? '#facc15'
+        : t.tireCompound === 'inter'
+        ? '#22c55e'
+        : t.tireCompound === 'wet'
+        ? '#0ea5e9'
+        : '#f8fafc';
     ctx.fillStyle = compColor;
     ctx.beginPath();
     ctx.arc(22, 82, 10, 0, Math.PI * 2);
@@ -1985,26 +2006,27 @@ export function buildRealCarRig(
     }
 
     const sideSign = steerPivot.position.x >= 0 ? 1 : -1;
-    const sideOutward = sideSign * 0.165;
+    // Front tires are 0.146m half-width; rear tires are 0.196m half-width in f1_car.glb
+    const tireHalfW = wSpec.isFront ? 0.148 : 0.198;
     const stripeMesh = new THREE.Mesh(shared.stripeGeo, tireStripeMat);
-    stripeMesh.position.set(sideOutward, 0, 0);
+    stripeMesh.position.set(sideSign * (tireHalfW + 0.003), 0, 0);
     stripeMesh.updateMatrix();
     stripeMesh.matrixAutoUpdate = false;
     wheelNode.add(stripeMesh);
 
     if (tireSidewallMat) {
       const sidewall = new THREE.Mesh(shared.sidewallDiscGeo, tireSidewallMat);
-      sidewall.position.set(sideSign * 0.172, 0, 0);
+      sidewall.position.set(sideSign * (tireHalfW + 0.006), 0, 0);
       sidewall.updateMatrix();
       sidewall.matrixAutoUpdate = false;
       wheelNode.add(sidewall);
       wheelHeroNodes.push(sidewall);
     }
 
-    // 2022+ 18-inch F1 aerodynamic wheel cover disc
+    // 2022+ 18-inch F1 aerodynamic wheel cover disc flush with outer rim
     if (series === 'f1' && !useFastMobileMaterial) {
       const cover = new THREE.Mesh(shared.wheelCoverGeo, shared.wheelCoverMat);
-      cover.position.set(sideSign * 0.135, 0, 0);
+      cover.position.set(sideSign * (tireHalfW - 0.012), 0, 0);
       cover.updateMatrix();
       cover.matrixAutoUpdate = false;
       wheelNode.add(cover);
@@ -2046,13 +2068,16 @@ export function buildRealCarRig(
     playerMirrorMat
   );
 
-  // Heat-reactive cherry-red HDR brake rotors + team calipers + carbon brake ducts inside wheel hubs
+  // Heat-reactive cherry-red HDR drilled carbon-ceramic brake rotors + team calipers + carbon brake ducts inside wheel hubs
   const brakeGlowMat = new THREE.MeshStandardMaterial({
-    color: 0x26100c,
+    color: 0x62666e,
+    map: textures.brakeRotorAlbedo,
+    normalMap: isSoftwareGl ? null : textures.brakeRotorNormal,
+    normalScale: new THREE.Vector2(0.85, 0.85),
     emissive: 0xff1e08,
     emissiveIntensity: 0,
-    roughness: 0.40,
-    metalness: 0.52,
+    roughness: 0.42,
+    metalness: 0.56,
   });
   ownedDisposables.push(brakeGlowMat);
   for (let i = 0; i < wheels.length; i++) {
@@ -2081,6 +2106,9 @@ export function buildRealCarRig(
   }
 
   // FIA rear rain/ERS light on rear crash structure (-Z) tuned for HDR bloom
+  if (markingMat) {
+    (markingMat as THREE.MeshStandardMaterial).color.setHex(stripeHex);
+  }
   const rainLightMat = new THREE.MeshStandardMaterial({
     color: 0x330000,
     emissive: 0xff1a1a,
@@ -2088,13 +2116,13 @@ export function buildRealCarRig(
     roughness: 0.25,
   });
   const rainLight = new THREE.Mesh(shared.rainLightGeo, rainLightMat);
-  rainLight.position.set(0, 0.34 * spec.bodyScale[1], -2.35 * spec.bodyScale[2]);
+  rainLight.position.set(0, 0.315 * spec.bodyScale[1], -2.33 * spec.bodyScale[2]);
   rainLight.updateMatrix();
   rainLight.matrixAutoUpdate = false;
   bodyGroup.add(rainLight);
   ownedDisposables.push(rainLightMat);
 
-  // Rear central exhaust pipe with dynamic afterburner/overrun glow + additive flame cone
+  // Rear central exhaust pipe aligned with GLB Exhaust_metal (Y=0.40, Z=-2.04) + dynamic afterburner/overrun flame cone
   const exhaustGlowMat = new THREE.MeshStandardMaterial({
     color: 0x1e2229,
     emissive: 0xff6a1a,
@@ -2102,8 +2130,12 @@ export function buildRealCarRig(
     roughness: 0.32,
     metalness: 0.82,
   });
+  const glbExhaustNode = model.getObjectByName('Exhaust_metal') as THREE.Mesh | undefined;
+  if (glbExhaustNode && glbExhaustNode.isMesh) {
+    glbExhaustNode.material = exhaustGlowMat;
+  }
   const exhaustMesh = new THREE.Mesh(shared.exhaustGeo, exhaustGlowMat);
-  exhaustMesh.position.set(0, 0.52 * spec.bodyScale[1], -2.26 * spec.bodyScale[2]);
+  exhaustMesh.position.set(0, 0.405 * spec.bodyScale[1], -2.05 * spec.bodyScale[2]);
   exhaustMesh.updateMatrix();
   exhaustMesh.matrixAutoUpdate = false;
   bodyGroup.add(exhaustMesh);
@@ -2120,7 +2152,7 @@ export function buildRealCarRig(
       })
     : createExhaustFlameMaterial();
   const exhaustFlameMesh = new THREE.Mesh(shared.flameGeo, exhaustFlameMat);
-  exhaustFlameMesh.position.set(0, 0.52 * spec.bodyScale[1], -2.31 * spec.bodyScale[2]);
+  exhaustFlameMesh.position.set(0, 0.405 * spec.bodyScale[1], -2.14 * spec.bodyScale[2]);
   exhaustFlameMesh.visible = false;
   bodyGroup.add(exhaustFlameMesh);
   ownedDisposables.push(exhaustFlameMat);
@@ -2151,7 +2183,13 @@ export function buildRealCarRig(
     ownedDisposables.push(vortexMat);
   }
 
-  // Hyper-Realistic F1 Cockpit Interior (Player Car) or Lightweight Steering Wheel (AI Rivals)
+  // Hide legacy static dash glass/markings & flat mirror glass inside f1_car.glb on all cars
+  for (const legacyName of ['Cockpit_glass', 'Cockpit_marking', 'Sidepods_glass']) {
+    const legacyNode = model.getObjectByName(legacyName);
+    if (legacyNode) legacyNode.visible = false;
+  }
+
+  // Hyper-Realistic F1 Cockpit Interior (Player Car)
   let rpmLedMats: THREE.MeshStandardMaterial[] = [];
   let updateSteeringWheelOledFn: (
     telemetry: SteeringWheelTelemetry,
@@ -2160,16 +2198,12 @@ export function buildRealCarRig(
   ) => void = () => {};
 
   if (enableLiveCockpit) {
-    // Hide legacy static dash glass/markings & flat mirror glass inside f1_car.glb so our live cockpit has zero z-fighting
-    for (const legacyName of ['Cockpit_glass', 'Cockpit_marking', 'Sidepods_glass']) {
-      const legacyNode = model.getObjectByName(legacyName);
-      if (legacyNode) legacyNode.visible = false;
-    }
     const realisticCockpit = buildRealisticCockpitInterior(
       livery,
       spec,
       shared.carbonMat,
-      isSoftwareGl
+      isSoftwareGl,
+      textures
     );
     bodyGroup.add(realisticCockpit.cockpitGroup);
     steeringWheel = realisticCockpit.steeringWheel;
@@ -2723,7 +2757,10 @@ export function updateCarRigAnimation(
   physRoll?: number,
   groundClearance = 0,
   rpmNorm = 0.25,
-  wheelCompressions?: [number, number, number, number]
+  wheelCompressions?: [number, number, number, number],
+  ersHarvesting = false,
+  pitLimiterActive = false,
+  trackWetness = 0
 ): void {
   const absSpeed = Math.abs(speedMs);
   const flDetached = detachedWheels?.[0] ?? false;
@@ -2819,28 +2856,37 @@ export function updateCarRigAnimation(
   if (rig.frontWing) {
     rig.frontWing.visible = !frontWingDetached;
     if (!frontWingDetached) {
-      const aeroFlex = Math.min(0.035, (absSpeed / 92) * (absSpeed / 92) * 0.035);
-      const dmgDroop = frontWingDamage * 0.085;
+      const aeroFlex = Math.min(0.018, (absSpeed / 92) * (absSpeed / 92) * 0.018);
+      const dmgDroop = frontWingDamage * 0.032;
       const dmgTiltZ =
         frontWingDamage > 0.1
-          ? frontWingDamage * 0.095 +
-            Math.sin(elapsed * 44) * frontWingDamage * 0.018 * Math.min(1, absSpeed / 35)
+          ? frontWingDamage * 0.085 +
+            Math.sin(elapsed * 44) * frontWingDamage * 0.016 * Math.min(1, absSpeed / 35)
           : 0;
-      rig.frontWing.rotation.x += (aeroFlex + dmgDroop - rig.frontWing.rotation.x) * damp;
+      const nextRx = rig.frontWing.rotation.x + (aeroFlex + dmgDroop - rig.frontWing.rotation.x) * damp;
+      rig.frontWing.rotation.x = nextRx;
       rig.frontWing.rotation.z += (dmgTiltZ - rig.frontWing.rotation.z) * damp;
+      // Compensate for origin-baked FrontWing pivot (Z ~ 2.4m) so wing flexes about its own chord instead of diving underground
+      rig.frontWing.position.y = Math.sin(nextRx) * 2.15;
     }
   }
 
   if (rig.rearFlap) {
-    const targetFlap = drsActive ? -0.52 : 0;
+    // +0.52 rad flattens the 33-deg sloped RearFlap_secondary airfoil horizontally when DRS opens
+    const targetFlap = drsActive ? 0.52 : 0;
     rig.rearFlap.rotation.x += (targetFlap - rig.rearFlap.rotation.x) * Math.min(1, dt * 16);
   }
 
   if (rig.rainLightMat) {
-    if (braking) {
+    if (pitLimiterActive) {
+      rig.rainLightMat.emissiveIntensity = Math.sin(elapsed * 50.26) > 0 ? 4.8 : 0.15;
+    } else if (braking) {
       rig.rainLightMat.emissiveIntensity = 4.4;
+    } else if (trackWetness > 0.25 || ersHarvesting) {
+      // Authentic FIA 4 Hz rear rain / MGU-K energy harvesting warning strobe
+      rig.rainLightMat.emissiveIntensity = Math.sin(elapsed * 25.13) > 0 ? 4.2 : 0.12;
     } else {
-      rig.rainLightMat.emissiveIntensity = Math.sin(elapsed * 16) > 0 ? 2.4 : 0.3;
+      rig.rainLightMat.emissiveIntensity = Math.sin(elapsed * 16) > 0 ? 1.5 : 0.2;
     }
   }
 

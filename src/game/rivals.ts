@@ -7,11 +7,13 @@ import {
 import type { CarLivery } from './liveries';
 import {
   SERIES_PHYSICS,
+  computeWetTireGripMultiplier,
   createInitialCarState,
   isInsideDrsZone,
   stepCarPhysics,
   type CarPhysicsState,
   type ControlInputs,
+  type TireCompound,
 } from './physics';
 import {
   curvatureAt,
@@ -117,7 +119,8 @@ export function createRivalGrid(
   track: TrackData,
   _playerLiveryId: string,
   rivalCount = 22,
-  rivalryHeatMap: Record<string, number> = {}
+  rivalryHeatMap: Record<string, number> = {},
+  trackWetness = 0
 ): RivalState[] {
   const startU = track.startLineU ?? 0;
   const trackLen = track.trackLength;
@@ -149,6 +152,17 @@ export function createRivalGrid(
     const reactionSpread = ((driver.number * 13 + i * 7) % 11) * 0.008;
     const launchReactionSec = Math.round((tierReactBase + reactionSpread) * 1000) / 1000;
 
+    const startCompound: TireCompound =
+      trackWetness >= 0.72
+        ? 'wet'
+        : trackWetness >= 0.25
+        ? 'inter'
+        : i < 8
+        ? 'soft'
+        : i < 16
+        ? 'medium'
+        : 'hard';
+
     const phys = createInitialCarState(
       x,
       s.y,
@@ -157,7 +171,7 @@ export function createRivalGrid(
       trackIdx,
       u,
       slot.lateralOffset,
-      i < 8 ? 'soft' : i < 16 ? 'medium' : 'hard'
+      startCompound
     );
 
     rivals.push({
@@ -315,7 +329,8 @@ export function stepRivals(
   series: CarSeries,
   dt: number,
   canMove: boolean,
-  difficulty: AiDifficulty = 'easy'
+  difficulty: AiDifficulty = 'easy',
+  trackWetness = 0
 ): void {
   if (!canMove) {
     for (let i = 0; i < rivals.length; i++) {
@@ -359,6 +374,7 @@ export function stepRivals(
     const heatNorm = r.rivalryHeat * 0.01;
     const tireGripFactor = 0.86 + 0.14 * Math.max(0, Math.min(1, p.tireHealth / 100));
     const effectivePace = r.paceSkill * diffMult * tireGripFactor;
+    const aiWetGripMult = computeWetTireGripMultiplier(p.tireCompound, trackWetness, 'asphalt', 0.25);
 
     // 1. Physics-based multi-horizon corner speed & late-braking planner
     const archCornerBonus =
@@ -367,7 +383,8 @@ export function stepRivals(
         : r.archetype === 'late_braker'
         ? 1.01
         : 0.99;
-    const aiLatGripBase = (spec.baseLateralGrip + seriesGripOffset) * archCornerBonus * effectivePace;
+    const aiLatGripBase =
+      (spec.baseLateralGrip + seriesGripOffset) * archCornerBonus * effectivePace * aiWetGripMult;
 
     // Late brakers & aggressive high-heat rivals brake deeper into heavy braking zones
     const lateBrakeFactor =
@@ -376,7 +393,8 @@ export function stepRivals(
         : r.archetype === 'aggressive_overtaker'
         ? 0.82
         : 0.78;
-    const effectiveDecel = spec.brakeDecel * lateBrakeFactor * r.brakingSkill * (1 + heatNorm * 0.04);
+    const effectiveDecel =
+      spec.brakeDecel * lateBrakeFactor * r.brakingSkill * (1 + heatNorm * 0.04) * aiWetGripMult;
 
     let speedLimit = spec.maxSpeedMs * (0.935 * effectivePace + 0.045);
     let immediateCurv = curvatureAt(r.u + 18 * invTrackLen, track);
@@ -392,7 +410,10 @@ export function stepRivals(
       if (k === 0) immediateCurv = curv;
       if (curv > maxUpcomingCurv) maxUpcomingCurv = curv;
       if (curv > 0.0013) {
-        const vCorner = Math.max(14.5, Math.sqrt((aiLatGripBase + aeroCornerBoost) / curv));
+        const vCorner = Math.max(
+          13.5,
+          Math.sqrt((aiLatGripBase + aeroCornerBoost * aiWetGripMult) / curv)
+        );
         const brakeMargin = r.archetype === 'late_braker' ? 9.5 : 12.5;
         const vAllow = Math.sqrt(
           vCorner * vCorner + 2 * effectiveDecel * Math.max(0, dist - brakeMargin)
@@ -751,7 +772,23 @@ export function stepRivals(
       r.targetLateral = idealLat;
     }
 
-    if (r.mistakeTimer > 0) {
+    // Strategic AI Pit-Stop Decision (critical wear, broken wing, or dry/wet compound mismatch)
+    const isWetCompound = p.tireCompound === 'inter' || p.tireCompound === 'wet';
+    const weatherMismatch =
+      (trackWetness >= 0.72 && p.tireCompound !== 'wet') ||
+      (trackWetness >= 0.28 && trackWetness < 0.72 && !isWetCompound) ||
+      (trackWetness < 0.14 && isWetCompound);
+    const aiWantsPit =
+      !p.retired &&
+      !p.inPitLane &&
+      r.lapProgress > 0.75 &&
+      (p.tireHealth < 24 || p.frontWingDetached || weatherMismatch);
+    const aiNextCompound: TireCompound =
+      trackWetness >= 0.72 ? 'wet' : trackWetness >= 0.25 ? 'inter' : 'medium';
+
+    if (aiWantsPit && r.u >= 0.90 && r.u <= 0.984) {
+      r.targetLateral = latBound;
+    } else if (r.mistakeTimer > 0) {
       r.targetLateral = Math.max(-latBound, Math.min(latBound, r.targetLateral + r.mistakeDrift));
     }
 
@@ -761,10 +798,12 @@ export function stepRivals(
     r.lateralVel += (latDiff * latResponsiveness - r.lateralVel * 2.9) * Math.min(1, dt * 6.5);
 
     const desiredLat =
-      r.tactic === 'pull_out' ||
-      r.tactic === 'dive_bomb' ||
-      r.tactic === 'switchback' ||
-      r.tactic === 'alongside'
+      aiWantsPit && r.u >= 0.90 && r.u <= 0.984
+        ? latBound
+        : r.tactic === 'pull_out' ||
+          r.tactic === 'dive_bomb' ||
+          r.tactic === 'switchback' ||
+          r.tactic === 'alongside'
         ? r.targetLateral
         : Math.max(-latBound, Math.min(latBound, pLat + latDiff * 0.76));
 
@@ -828,16 +867,20 @@ export function stepRivals(
     scratchAiInputs.throttle = throttleCmd;
     scratchAiInputs.brake = brakeCmd;
     scratchAiInputs.steer = steerCmd;
-    scratchAiInputs.ers = wantsErs && r.impactStunTimer <= 0 && !p.retired;
-    scratchAiInputs.drsRequested = drsRequested && r.impactStunTimer <= 0 && !p.retired;
+    scratchAiInputs.ers = wantsErs && r.impactStunTimer <= 0 && !p.retired && !p.inPitLane;
+    scratchAiInputs.drsRequested =
+      drsRequested && trackWetness < 0.35 && r.impactStunTimer <= 0 && !p.retired && !p.inPitLane;
     scratchAiInputs.slipstreamFactor = slipstreamFactor;
     scratchAiInputs.currentLap = Math.max(1, Math.floor(Math.max(0, r.lapProgress)) + 1);
+    scratchAiInputs.trackWetness = trackWetness;
+    scratchAiInputs.pitRequested = aiWantsPit;
+    scratchAiInputs.nextPitCompound = aiNextCompound;
 
     // 8. Step the AI rival through the EXACT SAME physics engine as the player!
     const prevU = p.u;
     stepCarPhysics(p, scratchAiInputs, track, series, dt, true, { maxSubsteps: 1, isAi: true });
 
-    if (p.speedMs < 2.0 && throttleCmd > 0.3 && !p.retired) {
+    if (p.speedMs < 2.0 && throttleCmd > 0.3 && !p.retired && !p.inPitLane) {
       const recoveryS = sampleAtInto(p.u, track, scratchRivalRecovery);
       const trackH = Math.atan2(recoveryS.tx, recoveryS.tz);
       let hDiff = trackH - p.heading;
@@ -876,11 +919,11 @@ export function stepRivals(
   for (let i = 0; i < rivals.length; i++) {
     const a = rivals[i];
     const ap = a.phys;
-    if (ap.retired) continue;
+    if (ap.retired || ap.inPitLane) continue;
     for (let j = i + 1; j < rivals.length; j++) {
       const b = rivals[j];
       const bp = b.phys;
-      if (bp.retired) continue;
+      if (bp.retired || bp.inPitLane) continue;
 
       const dx = ap.x - bp.x;
       const dz = ap.z - bp.z;
@@ -1085,6 +1128,7 @@ export function resolveCarCollisions(
   for (let i = 0; i < rivals.length; i++) {
     const r = rivals[i];
     const rp = r.phys;
+    if (player.inPitLane || rp.inPitLane) continue;
     const dx = player.x - rp.x;
     const dz = player.z - rp.z;
     if (dx * dx + dz * dz > 36) continue;

@@ -535,12 +535,16 @@ function createForzaFilmicShader(isMobile: boolean) {
 
       void main() {
         // 0. Delicate rising atmospheric tarmac heat-haze shimmer along the distant horizon band
+        //    (gated by high sky/horizon luminance so it never warps the dark solid Halo or steering wheel)
         vec2 sampleUv = vUv;
         if (uHeatHaze > 0.001) {
-          float horizonBand = exp(-pow((vUv.y - 0.50) * 8.5, 2.0)) * (1.0 - smoothstep(0.32, 0.72, abs(vUv.x - 0.5) * 2.0));
+          vec3 probeCol = texture2D(tDiffuse, vUv).rgb;
+          float probeLuma = dot(probeCol, vec3(0.2126, 0.7152, 0.0722));
+          float skyRoadMask = smoothstep(0.18, 0.55, probeLuma);
+          float horizonBand = exp(-pow((vUv.y - 0.54) * 9.5, 2.0)) * (1.0 - smoothstep(0.32, 0.72, abs(vUv.x - 0.5) * 2.0));
           float waveA = sin(vUv.x * 46.0 + uTime * 8.5) * cos(vUv.y * 62.0 - uTime * 11.2);
           float waveB = sin(vUv.x * 84.0 - uTime * 13.4 + vUv.y * 28.0);
-          vec2 hazeOff = vec2((waveA * 0.65 + waveB * 0.35), waveA * 0.45) * uHeatHaze * horizonBand * 0.0014;
+          vec2 hazeOff = vec2((waveA * 0.65 + waveB * 0.35), waveA * 0.45) * uHeatHaze * horizonBand * skyRoadMask * 0.0012;
           sampleUv = clamp(vUv + hazeOff, vec2(0.001), vec2(0.999));
         }
 
@@ -601,15 +605,19 @@ function createForzaFilmicShader(isMobile: boolean) {
           rawCol += vec3(0.48, 0.76, 1.0) * (streakBlue + ghostRing) * uSunGlare;
         }
 
-        // 3. 150-nit Paper White HDR Exposure & AgX-ACES Filmic Tone Mapping
+        // 3. 150-nit Paper White HDR Exposure & AgX-ACES Filmic Tone Mapping (1 matrix pass per pixel)
         vec3 col = acesFilmic(max(rawCol, vec3(0.0)) * uExposure);
 
-        // 4. Zero-Halo Contrast-Adaptive Sharpening (0.35 CAS) + Multi-Ring GTAO Micro-Cavity Grounding
+        // 4. Zero-Halo Contrast-Adaptive Sharpening (0.35 CAS) + Fast Reinhart Neighbor Cavity Grounding
         if (uSharpness > 0.001 || uLocalAoStrength > 0.001) {
-          vec3 n = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure);
-          vec3 s = acesFilmic(max(texture2D(tDiffuse, sampleUv - vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure);
-          vec3 e = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0)) * uExposure);
-          vec3 w = acesFilmic(max(texture2D(tDiffuse, sampleUv - vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0)) * uExposure);
+          vec3 rn = max(texture2D(tDiffuse, sampleUv + vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure;
+          vec3 rs = max(texture2D(tDiffuse, sampleUv - vec2(0.0, uTexelSize.y)).rgb, vec3(0.0)) * uExposure;
+          vec3 re = max(texture2D(tDiffuse, sampleUv + vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0)) * uExposure;
+          vec3 rw = max(texture2D(tDiffuse, sampleUv - vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0)) * uExposure;
+          vec3 n = rn / (1.0 + rn);
+          vec3 s = rs / (1.0 + rs);
+          vec3 e = re / (1.0 + re);
+          vec3 w = rw / (1.0 + rw);
 
           if (uSharpness > 0.001) {
             vec3 minRGB = min(col, min(min(n, s), min(e, w)));
@@ -625,23 +633,10 @@ function createForzaFilmicShader(isMobile: boolean) {
 
           if (uLocalAoStrength > 0.001) {
             float cLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-            float fineAvg = dot((n + s + e + w) * 0.25, vec3(0.2126, 0.7152, 0.0722));
-            ${
-              isMobile
-                ? 'float avgLuma = fineAvg;'
-                : `
-            // Second wider 2.6px diagonal ring + 4.8px horizon ring for GTAO-style tire & floor grounding
-            vec2 diag = uTexelSize * 2.6;
-            vec3 ne = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(diag.x, diag.y)).rgb, vec3(0.0)) * uExposure);
-            vec3 nw = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(-diag.x, diag.y)).rgb, vec3(0.0)) * uExposure);
-            vec3 se = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(diag.x, -diag.y)).rgb, vec3(0.0)) * uExposure);
-            vec3 sw = acesFilmic(max(texture2D(tDiffuse, sampleUv + vec2(-diag.x, -diag.y)).rgb, vec3(0.0)) * uExposure);
-            float wideAvg = dot((ne + nw + se + sw) * 0.25, vec3(0.2126, 0.7152, 0.0722));
-            float avgLuma = fineAvg * 0.52 + wideAvg * 0.48;`
-            }
-            float cavity = clamp((avgLuma - cLuma) * 2.45, 0.0, 0.42);
+            float avgLuma = dot((n + s + e + w) * 0.25, vec3(0.2126, 0.7152, 0.0722));
+            float cavity = clamp((avgLuma - cLuma) * 2.1, 0.0, 0.36);
             // Weight AO stronger in lower half of screen (road, wheels, kerbs) and gentler on bright sky
-            float groundWeight = mix(1.12, 0.45, smoothstep(0.45, 0.85, vUv.y));
+            float groundWeight = mix(1.10, 0.40, smoothstep(0.45, 0.85, vUv.y));
             col *= 1.0 - cavity * uLocalAoStrength * groundWeight * (1.0 - smoothstep(0.42, 0.84, cLuma));
           }
         }
@@ -888,13 +883,14 @@ export function createPostProcessingPipeline(
 
     composer.addPass(renderPass);
     composer.addPass(bloomPass);
-    composer.addPass(filmicPass);
 
-    // Add crisp SMAA subpixel antialiasing when WebGL2 MSAA render targets are unavailable (e.g. samples == 0)
+    // Add crisp SMAA subpixel antialiasing in linear space before final sRGB output pass when MSAA samples == 0
     if (samples === 0) {
       smaaPass = new SMAAPass();
       composer.addPass(smaaPass);
     }
+
+    composer.addPass(filmicPass);
 
     updateTexelSize();
     applyPresetParams();

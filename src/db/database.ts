@@ -19,7 +19,7 @@ import type {
 
 const FIA_POINTS_TABLE = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
 const ALLOWED_SERIES = new Set<CarSeries>(['f4', 'f3', 'f2', 'f1']);
-const ALLOWED_COMPOUNDS = new Set<TireCompound>(['soft', 'medium', 'hard']);
+const ALLOWED_COMPOUNDS = new Set<TireCompound>(['soft', 'medium', 'hard', 'inter', 'wet']);
 const ALLOWED_MODES = new Set<RaceModeType>(['quick', 'career', 'multiplayer']);
 const ALLOWED_DIFFICULTIES = new Set<AiDifficulty>(['easy', 'medium', 'pro']);
 

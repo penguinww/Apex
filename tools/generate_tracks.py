@@ -73,14 +73,17 @@ def shanghai_ctrl() -> List[Tuple[float, float]]:
 
 
 def suzuka_ctrl() -> List[Tuple[float, float]]:
-    # Suzuka figure-8: Main straight -> T1 -> S-curves -> Dunlop -> Degner 1 & 2 -> (under crossover) -> Hairpin -> Spoon -> 130R (over crossover) -> Casio -> Main
+    # Suzuka authentic figure-8: Main straight -> T1-T2 -> S-curves -> Dunlop -> Degner 1 & 2 ->
+    # UNDER crossover at (165, -80) going SW -> Hairpin -> Spoon Curve (clockwise south loop) ->
+    # Back Straight going NW OVER crossover at (165, -80) -> 130R -> Casio -> Main
     return [
-        (0, 0), (0, 135), (0, 260), (45, 305), (95, 285), (110, 235),
-        (85, 195), (115, 160), (150, 125), (135, 80), (185, 50),
-        (250, 45), (275, 15), (240, -15), (200, -15), (170, -55),
-        (205, -95), (270, -120), (350, -145), (400, -185), (385, -240),
-        (320, -250), (260, -210), (190, -140), (130, -80), (65, -30),
-        (35, -70), (15, -115), (-25, -105), (-15, -55), (0, -20),
+        (0, 0), (0, 130), (0, 255), (42, 300), (96, 282), (112, 232),
+        (82, 192), (116, 152), (148, 114), (132, 68), (186, 48),
+        (218, 14), (196, -34), (165, -80), (132, -128), (112, -184),
+        (136, -242), (192, -284), (264, -304), (328, -282), (348, -228),
+        (312, -176), (254, -142), (206, -110), (165, -80), (124, -46),
+        (86, -12), (52, -38), (28, -82), (12, -118), (-24, -106),
+        (-14, -54), (0, -22),
     ]
 
 
@@ -814,11 +817,11 @@ def compute_elevation(u: float, mode: str, slug: str = "") -> float:
     flat_blend = flat_blend * flat_blend * (3 - 2 * flat_blend)
 
     if mode == "suzuka_bridge":
-        # Suzuka crossover: crisp underpass dip at u ~ 0.44, overpass deck at u ~ 0.84, climbing Esses
-        under = -3.8 * math.exp(-((u - 0.44) / 0.044) ** 2)
-        over = 5.8 * math.exp(-((u - 0.84) / 0.054) ** 2)
+        # Suzuka authentic figure-8 crossover: crisp underpass dip at u ~ 0.440, overpass bridge deck at u ~ 0.800
+        under = -5.0 * math.exp(-((u - 0.440) / 0.048) ** 2)
+        over = 6.6 * math.exp(-((u - 0.800) / 0.056) ** 2)
         esses = 3.2 * math.exp(-((u - 0.24) / 0.085) ** 2)
-        gentle = 1.6 * math.sin(u * 2 * math.pi * 2.0 + 0.3)
+        gentle = 1.4 * math.sin(u * 2 * math.pi * 2.0 + 0.3)
         return ((gentle + esses) * flat_blend) + under + over
 
     if mode == "spa_ardennes":
@@ -1165,13 +1168,41 @@ def main():
         pit_exit_u = 0.055
         pit_lane = build_pit_lane(samples, pit_entry_u, pit_exit_u, barrier_off)
 
-        # Braking boards placed before major corner entries
+        # Authentic metric braking boards (150m / 100m / 50m) placed on the outside of every major braking zone
         braking_zones = []
         corner_list = spec["corners"]
-        for cu, _cname in corner_list[1::2]:
-            for dist_u, label in [(0.020, "150"), (0.013, "100"), (0.007, "50")]:
-                bu = (cu - dist_u) % 1.0
-                braking_zones.append({"u": round(bu, 5), "side": -1.0, "label": label})
+        n_samp = len(samples)
+        last_board_u = -1.0
+        for cu, cname in corner_list:
+            # Skip straight labels
+            if "straight" in cname.lower():
+                continue
+            # Inspect peak curvature near corner to filter out flat-out kinks & determine turn direction
+            c_idx = int(cu * n_samp) % n_samp
+            peak_curv = 0.0
+            signed_curv = 0.0
+            for off in range(-6, 10):
+                cv = samples[(c_idx + off) % n_samp]["curv"]
+                if abs(cv) > abs(peak_curv):
+                    peak_curv = cv
+                signed_curv += cv
+            if abs(peak_curv) < 0.0085:
+                continue
+            # Avoid overlapping board sets when two corners are < 220m apart
+            if last_board_u >= 0:
+                gap_m = ((cu - last_board_u) % 1.0) * total_len
+                if gap_m < 220.0:
+                    continue
+            last_board_u = cu
+            # Place on the outside of the corner (-1 left for right-hander, +1 right for left-hander),
+            # keeping clear of pit lane on the right side near start/finish
+            out_side = -1.0 if signed_curv >= 0.0 else 1.0
+            for dist_m, label in [(150.0, "150"), (100.0, "100"), (50.0, "50")]:
+                bu = (cu - (dist_m / max(1000.0, total_len))) % 1.0
+                side = out_side
+                if side > 0 and (bu >= pit_entry_u - 0.01 or bu <= pit_exit_u + 0.01):
+                    side = -1.0
+                braking_zones.append({"u": round(bu, 5), "side": side, "label": label})
 
         drs_zones = [
             {

@@ -7,6 +7,7 @@ interface ParticleSlot {
   px: number;
   py: number;
   pz: number;
+  groundY: number;
   vx: number;
   vy: number;
   vz: number;
@@ -25,6 +26,7 @@ function createSlots(count: number): ParticleSlot[] {
       px: 0,
       py: -999,
       pz: 0,
+      groundY: 0,
       vx: 0,
       vy: 0,
       vz: 0,
@@ -120,6 +122,21 @@ export interface RaceParticleSystem {
     width?: number,
     intensity?: number
   ) => void;
+  emitWaterSpray: (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    intensity?: number
+  ) => void;
+  setRainIntensity: (
+    intensity: number,
+    camPos: THREE.Vector3,
+    carVx?: number,
+    carVz?: number
+  ) => void;
   getActiveSparkCount: () => number;
   getTotalCollisionSparksEmitted: () => number;
   update: (dt: number, cameraPos?: THREE.Vector3) => void;
@@ -131,7 +148,7 @@ export interface RaceParticleSystem {
  * Zero-GC pooled InstancedMesh particle emitters for:
  * - High-velocity HDR velocity-aligned collision & titanium floor sparks (thermal white->gold->ember cooling & asphalt bounce)
  * - Additive HDR collision impact flash bursts
- * - Dedicated buoyant billowing volumetric tire smoke plumes (lockups, drifts, burnouts)
+ * - Dedicated buoyant billowing volumetric tire smoke & wet rooster-tail spray plumes
  * - Soft camera-billboarded gravel/grass dust & engine-fire smoke plumes
  * - Persistent 3D rubber tire skid mark decals laid on the asphalt during lockups & power oversteer
  * - Tumbling carbon-fiber crash debris shards
@@ -146,10 +163,11 @@ export function createRaceParticleSystem(
   const scaleClamped = Math.max(0.5, Math.min(1.8, particleScale));
   const sparkCapacity = isSoftwareGl ? 110 : Math.round(340 * scaleClamped);
   const flashCapacity = isSoftwareGl ? 12 : Math.round(32 * scaleClamped);
-  const smokeCapacity = isSoftwareGl ? 24 : Math.round(96 * scaleClamped);
+  const smokeCapacity = isSoftwareGl ? 42 : Math.round(168 * scaleClamped);
   const dustCapacity = isSoftwareGl ? 28 : Math.round(76 * scaleClamped);
   const debrisCapacity = isSoftwareGl ? 20 : Math.round(54 * scaleClamped);
   const skidCapacity = isSoftwareGl ? 0 : Math.round(560 * scaleClamped);
+  const rainCapacity = isSoftwareGl ? 90 : Math.round(240 * scaleClamped);
   const wheelCapacity = 8;
 
   // Elongated 3D spark streak aligned along +Z (oriented dynamically along velocity vector)
@@ -271,6 +289,37 @@ export function createRaceParticleSystem(
   rimMesh.frustumCulled = false;
   scene.add(rimMesh);
 
+  // Camera-locked 3D falling rain streaks (zero-GC typed-array frustum wrap)
+  const rainGeo = new THREE.BoxGeometry(0.016, 0.96, 0.016);
+  const rainMat = new THREE.MeshBasicMaterial({
+    color: 0xdbeafe,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+  const rainMesh = new THREE.InstancedMesh(rainGeo, rainMat, rainCapacity);
+  rainMesh.frustumCulled = false;
+  rainMesh.visible = false;
+  rainMesh.renderOrder = 6;
+  scene.add(rainMesh);
+
+  const rainOffX = new Float32Array(rainCapacity);
+  const rainOffY = new Float32Array(rainCapacity);
+  const rainOffZ = new Float32Array(rainCapacity);
+  const rainFallSpd = new Float32Array(rainCapacity);
+  for (let i = 0; i < rainCapacity; i++) {
+    rainOffX[i] = (Math.random() - 0.5) * 44;
+    rainOffY[i] = Math.random() * 20;
+    rainOffZ[i] = (Math.random() - 0.5) * 44;
+    rainFallSpd[i] = 22 + Math.random() * 11;
+  }
+  let currentRainIntensity = 0;
+  let rainCamX = 0;
+  let rainCamY = 0;
+  let rainCamZ = 0;
+  let rainCarVx = 0;
+  let rainCarVz = 0;
+
   const sparkSlots = createSlots(sparkCapacity);
   const flashSlots = createSlots(flashCapacity);
   const smokeSlots = createSlots(smokeCapacity);
@@ -346,10 +395,13 @@ export function createRaceParticleSystem(
       rimMesh.setMatrixAt(i, dummy.matrix);
     }
     if (skidMesh) {
+      tempColor.setRGB(0.06, 0.06, 0.06);
       for (let i = 0; i < skidCapacity; i++) {
         skidMesh.setMatrixAt(i, dummy.matrix);
+        skidMesh.setColorAt(i, tempColor);
       }
       skidMesh.instanceMatrix.needsUpdate = true;
+      if (skidMesh.instanceColor) skidMesh.instanceColor.needsUpdate = true;
       skidCursor = 0;
     }
     sparkMesh.instanceMatrix.needsUpdate = true;
@@ -377,7 +429,8 @@ export function createRaceParticleSystem(
     yaw: number,
     scale = 1,
     heat = 1.0,
-    maxLifeOverride?: number
+    maxLifeOverride?: number,
+    groundY = y - 0.08
   ) => {
     const idx = sparkCursor;
     sparkCursor = (sparkCursor + 1) % sparkCapacity;
@@ -387,7 +440,8 @@ export function createRaceParticleSystem(
     slot.life = 0;
     slot.maxLife = maxLifeOverride ?? (0.28 + Math.random() * 0.26);
     slot.px = x;
-    slot.py = Math.max(0.05, y);
+    slot.groundY = groundY;
+    slot.py = Math.max(groundY + 0.04, y);
     slot.pz = z;
     slot.vx = vx;
     slot.vy = vy;
@@ -418,7 +472,8 @@ export function createRaceParticleSystem(
     slot.life = 0;
     slot.maxLife = 0.14;
     slot.px = x;
-    slot.py = Math.max(0.18, y);
+    slot.groundY = y;
+    slot.py = y;
     slot.pz = z;
     slot.vx = vx * 0.25;
     slot.vy = 0.4;
@@ -432,7 +487,7 @@ export function createRaceParticleSystem(
 
   return {
     emitSpark: (x, y, z, vx, vy, vz, yaw, scale = 1, heat = 0.78) => {
-      spawnSingleSpark(x, y, z, vx, vy, vz, yaw, scale, heat);
+      spawnSingleSpark(x, y, z, vx, vy, vz, yaw, scale, heat, undefined, y - 0.06);
     },
 
     emitFloorSparks: (x, y, z, fx, fz, rx, rz, heading, speedMs, intensity) => {
@@ -459,7 +514,8 @@ export function createRaceParticleSystem(
           heading,
           0.75 + Math.random() * 0.75,
           i === 0 ? 0.96 : 0.78,
-          0.22 + Math.random() * 0.24
+          0.22 + Math.random() * 0.24,
+          y
         );
       }
     },
@@ -474,7 +530,8 @@ export function createRaceParticleSystem(
       slot.life = 0;
       slot.maxLife = 0.72 + Math.random() * 0.48;
       slot.px = x + (Math.random() - 0.5) * 0.22;
-      slot.py = Math.max(0.16, y);
+      slot.groundY = y;
+      slot.py = y + 0.14;
       slot.pz = z + (Math.random() - 0.5) * 0.22;
       slot.vx = vx + (Math.random() - 0.5) * 1.4;
       slot.vy = Math.max(0.45, vy) + Math.random() * 0.65;
@@ -551,7 +608,8 @@ export function createRaceParticleSystem(
           baseHeading,
           sparkScale,
           sparkHeat,
-          sparkLife
+          sparkLife,
+          opts.y - 0.38
         );
       }
 
@@ -568,6 +626,7 @@ export function createRaceParticleSystem(
       slot.life = 0;
       slot.maxLife = 0.52 + Math.random() * 0.32;
       slot.px = x;
+      slot.groundY = y;
       slot.py = y;
       slot.pz = z;
       slot.vx = vx;
@@ -589,6 +648,7 @@ export function createRaceParticleSystem(
       slot.life = 0;
       slot.maxLife = 0.65 + Math.random() * 0.35;
       slot.px = x;
+      slot.groundY = y - 0.35;
       slot.py = y;
       slot.pz = z;
       slot.vx = vx;
@@ -610,7 +670,8 @@ export function createRaceParticleSystem(
       slot.life = 0;
       slot.maxLife = 5.5;
       slot.px = x;
-      slot.py = Math.max(0.36, y);
+      slot.groundY = y - 0.355;
+      slot.py = y;
       slot.pz = z;
       slot.vx = vx;
       slot.vy = vy;
@@ -635,11 +696,78 @@ export function createRaceParticleSystem(
       if (skidMesh.instanceColor) skidMesh.instanceColor.needsUpdate = true;
     },
 
+    emitWaterSpray: (x, y, z, vx, vy, vz, intensity = 0.85) => {
+      const idx = smokeCursor;
+      smokeCursor = (smokeCursor + 1) % smokeCapacity;
+      const slot = smokeSlots[idx];
+      if (!slot.active) activeSmoke++;
+      const clamped = Math.max(0.25, Math.min(1.6, intensity));
+      slot.active = true;
+      slot.life = 0;
+      slot.maxLife = 0.82 + Math.random() * 0.45;
+      slot.px = x + (Math.random() - 0.5) * 0.48;
+      slot.groundY = y;
+      slot.py = y + 0.22 + Math.random() * 0.24;
+      slot.pz = z + (Math.random() - 0.5) * 0.48;
+      slot.vx = vx + (Math.random() - 0.5) * 2.2;
+      slot.vy = Math.max(1.1, vy) + Math.random() * 1.4;
+      slot.vz = vz + (Math.random() - 0.5) * 2.2;
+      slot.yaw = Math.random() * Math.PI * 2;
+      slot.scale = 1.05 + clamped * 1.15;
+      slot.heat = clamped;
+      tempColor.setHex(0xdbeafe);
+      smokeMesh.setColorAt(idx, tempColor);
+      if (smokeMesh.instanceColor) smokeMesh.instanceColor.needsUpdate = true;
+    },
+
+    setRainIntensity: (intensity, camPos, carVx = 0, carVz = 0) => {
+      currentRainIntensity = Math.max(0, Math.min(1, intensity));
+      rainCamX = camPos.x;
+      rainCamY = camPos.y;
+      rainCamZ = camPos.z;
+      rainCarVx = carVx;
+      rainCarVz = carVz;
+      if (currentRainIntensity <= 0.04) {
+        rainMesh.visible = false;
+      } else {
+        rainMesh.visible = true;
+        rainMat.opacity = 0.18 + currentRainIntensity * 0.38;
+      }
+    },
+
     getActiveSparkCount: () => activeSparks,
 
     getTotalCollisionSparksEmitted: () => totalCollisionSparksEmitted,
 
     update: (dt: number, cameraPos?: THREE.Vector3) => {
+      if (currentRainIntensity > 0.04 && rainMesh.visible) {
+        const cx = cameraPos ? cameraPos.x : rainCamX;
+        const cy = cameraPos ? cameraPos.y : rainCamY;
+        const cz = cameraPos ? cameraPos.z : rainCamZ;
+        const activeDrops = Math.max(18, Math.round(rainCapacity * currentRainIntensity));
+        rainMesh.count = activeDrops;
+        const tiltX = Math.max(-0.55, Math.min(0.55, -rainCarVz * 0.012));
+        const tiltZ = Math.max(-0.55, Math.min(0.55, rainCarVx * 0.012));
+        const streakLen = 0.75 + currentRainIntensity * 0.65 + Math.hypot(rainCarVx, rainCarVz) * 0.014;
+        for (let i = 0; i < activeDrops; i++) {
+          rainOffY[i] -= rainFallSpd[i] * dt;
+          rainOffX[i] -= (rainCarVx * 0.28 - 2.4) * dt;
+          rainOffZ[i] -= (rainCarVz * 0.28 + 1.5) * dt;
+          if (rainOffY[i] < -3) rainOffY[i] += 20;
+          if (rainOffX[i] < -22) rainOffX[i] += 44;
+          else if (rainOffX[i] > 22) rainOffX[i] -= 44;
+          if (rainOffZ[i] < -22) rainOffZ[i] += 44;
+          else if (rainOffZ[i] > 22) rainOffZ[i] -= 44;
+
+          dummy.position.set(cx + rainOffX[i], cy + rainOffY[i], cz + rainOffZ[i]);
+          dummy.rotation.set(tiltX, 0, tiltZ);
+          dummy.scale.set(1, streakLen, 1);
+          dummy.updateMatrix();
+          rainMesh.setMatrixAt(i, dummy.matrix);
+        }
+        rainMesh.instanceMatrix.needsUpdate = true;
+      }
+
       if (activeSparks > 0) {
         let sparkDirty = false;
         let sparkColorDirty = false;
@@ -665,8 +793,9 @@ export function createRaceParticleSystem(
           s.py += s.vy * dt;
           s.pz += s.vz * dt;
 
-          if (s.py < 0.04 && s.vy < 0) {
-            s.py = 0.04;
+          const floorY = s.groundY + 0.04;
+          if (s.py < floorY && s.vy < 0) {
+            s.py = floorY;
             s.vy = -s.vy * (0.42 + Math.random() * 0.24);
             s.vx = s.vx * 0.82 + (Math.random() - 0.5) * 2.4;
             s.vz = s.vz * 0.82 + (Math.random() - 0.5) * 2.4;
@@ -845,8 +974,9 @@ export function createRaceParticleSystem(
           b.px += b.vx * dt;
           b.py += b.vy * dt;
           b.pz += b.vz * dt;
-          if (b.py < 0.05 && b.vy < 0) {
-            b.py = 0.05;
+          const floorY = b.groundY + 0.05;
+          if (b.py < floorY && b.vy < 0) {
+            b.py = floorY;
             b.vy = -b.vy * 0.42;
             b.vx *= 0.72;
             b.vz *= 0.72;
@@ -884,8 +1014,9 @@ export function createRaceParticleSystem(
           w.px += w.vx * dt;
           w.py += w.vy * dt;
           w.pz += w.vz * dt;
-          if (w.py < 0.355 && w.vy < 0) {
-            w.py = 0.355;
+          const floorY = w.groundY + 0.355;
+          if (w.py < floorY && w.vy < 0) {
+            w.py = floorY;
             w.vy = -w.vy * 0.64;
             w.vx *= 0.86;
             w.vz *= 0.86;
@@ -907,7 +1038,7 @@ export function createRaceParticleSystem(
     clear: hideAll,
 
     dispose: () => {
-      scene.remove(sparkMesh, flashMesh, smokeMesh, dustMesh, debrisMesh, wheelMesh, rimMesh);
+      scene.remove(sparkMesh, flashMesh, smokeMesh, dustMesh, debrisMesh, wheelMesh, rimMesh, rainMesh);
       if (skidMesh) scene.remove(skidMesh);
       sparkGeo.dispose();
       sparkMat.dispose();
@@ -923,6 +1054,8 @@ export function createRaceParticleSystem(
       wheelMat.dispose();
       rimGeo.dispose();
       rimMat.dispose();
+      rainGeo.dispose();
+      rainMat.dispose();
       skidGeo?.dispose();
       skidMat?.dispose();
     },

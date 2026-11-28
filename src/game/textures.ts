@@ -83,8 +83,14 @@ export interface ProceduralTextureSet {
   carbonAlbedo: THREE.CanvasTexture;
   carbonBump: THREE.CanvasTexture;
   carbonNormal: THREE.CanvasTexture;
+  carbonRoughness: THREE.CanvasTexture;
   tireBump: THREE.CanvasTexture;
   tireNormal: THREE.CanvasTexture;
+  tireRoughness: THREE.CanvasTexture;
+  brakeRotorAlbedo: THREE.CanvasTexture;
+  brakeRotorNormal: THREE.CanvasTexture;
+  alcantaraNormal: THREE.CanvasTexture;
+  nomexNormal: THREE.CanvasTexture;
   wallAlbedo: THREE.CanvasTexture;
   streetWallAlbedo: THREE.CanvasTexture;
   buildingDayAlbedo: THREE.CanvasTexture;
@@ -97,6 +103,7 @@ export interface ProceduralTextureSet {
   barkAlbedo: THREE.CanvasTexture;
   crowdAlbedo: THREE.CanvasTexture;
   sponsorAlbedo: THREE.CanvasTexture;
+  paddockSponsorBanner: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   smokeSprite: THREE.CanvasTexture;
   lightHalo: THREE.CanvasTexture;
@@ -565,6 +572,7 @@ export function createProceduralTextures(
     const lum = 1 + mow * 0.075 + (blade - 0.5) * 0.42 + (grain - 0.5) * 0.14;
     o[0] = r * lum;
     o[1] = g * lum;
+    o[2] = b * lum;
   });
   // Individual blades (wrapped so the 512 tile stays seamless at repeat 180)
   const bladeTones = ['#9be05a', '#7fcf4a', '#5fb83b', '#b8e86a', '#46a534', '#cdf27a', '#3b9a35'];
@@ -847,7 +855,7 @@ export function createProceduralTextures(
   const checkerAlbedo = configureTex(new THREE.CanvasTexture(chc), aniso, { srgb: true });
 
   // ======================================================================
-  // 6. CARBON FIBRE: 2x2 twill tows with strand striation + Height + Normal
+  // 6. CARBON FIBRE: 256x256 3K 2x2 twill tows with micro-filament striation + Albedo/Height/Normal/Roughness
   // ======================================================================
   const carbonTow = (x: number, y: number): { warp: boolean; h: number; strand: number } => {
     const gxi = Math.floor(x / 8);
@@ -858,19 +866,30 @@ export function createProceduralTextures(
     const cross = warp ? ly : lx;
     const along = warp ? lx : ly;
     const across = Math.sin((Math.PI * (cross + 0.5)) / 8);
-    const dip = 0.68 + 0.32 * Math.sin((Math.PI * (along + 0.5)) / 8);
+    const dip = 0.70 + 0.30 * Math.sin((Math.PI * (along + 0.5)) / 8);
     const strand = warp ? hash2(y, gxi, 81) : hash2(x, gyi, 83);
     return { warp, h: across * dip, strand };
   };
-  const [cac] = paintCanvas(128, 128, (_u, _v, x, y, o) => {
+  const [cac] = paintCanvas(256, 256, (_u, _v, x, y, o) => {
     const t = carbonTow(x, y);
-    let lum = 26 + 86 * t.h * (t.warp ? 1 : 0.8) + t.strand * 12;
-    if (t.h < 0.28) lum *= 0.62;
-    o[0] = lum * 0.9;
+    let lum = 22 + 94 * t.h * (t.warp ? 1.05 : 0.76) + t.strand * 15;
+    if (t.h < 0.28) lum *= 0.58;
+    o[0] = lum * 0.92;
     o[1] = lum * 0.99;
-    o[2] = lum * 1.14;
+    o[2] = lum * 1.12;
   });
-  const [cbc] = paintHeight(128, 128, (_u, _v, x, y) => 0.1 + carbonTow(x, y).h * 0.8);
+  const [cbc] = paintHeight(256, 256, (_u, _v, x, y) => {
+    const t = carbonTow(x, y);
+    return clamp01(0.08 + t.h * 0.82 + t.strand * 0.08);
+  });
+  const [crgh] = paintCanvas(256, 256, (_u, _v, x, y, o) => {
+    const t = carbonTow(x, y);
+    // Tows are smooth clearcoated resin (~0.24), interstices are slightly rougher (~0.48)
+    const r = Math.round(clamp01(0.50 - t.h * 0.28 + (t.warp ? 0.0 : 0.04) + t.strand * 0.04) * 255);
+    o[0] = r;
+    o[1] = r;
+    o[2] = r;
+  });
   const carbonAlbedo = configureTex(new THREE.CanvasTexture(cac), aniso, {
     srgb: true,
     wrap: true,
@@ -879,23 +898,98 @@ export function createProceduralTextures(
   const carbonBump = new THREE.CanvasTexture(cbc);
   carbonBump.wrapS = carbonBump.wrapT = THREE.RepeatWrapping;
   carbonBump.repeat.set(14, 14);
-  const carbonNormal = heightCanvasToNormalTexture(cbc, 2.4, aniso, 14, 14);
+  const carbonNormal = heightCanvasToNormalTexture(cbc, 2.6, aniso, 14, 14);
+  const carbonRoughness = configureTex(new THREE.CanvasTexture(crgh), aniso, {
+    wrap: true,
+    repeat: [14, 14],
+  });
 
   // ======================================================================
-  // 7. TYRE RUBBER: circumferential micro-ribs, sipes, moulding grain
+  // 7. F1 DRY SLICK TYRE RUBBER: 256x256 center mould parting line, heat-cycled graining & contact-patch wear
   // ======================================================================
-  const rubberField = makeField(32, 32, (u, v) => fbm(u, v, 4, 4, 3, 701));
-  const [trc] = paintHeight(128, 128, (u, v, x, y) => {
-    const rib = 0.5 + 0.5 * Math.sin((TAU * y) / 8);
-    const sipe = x % 32 < 1.5 && y % 64 < 38 ? 0.28 : 0;
+  const rubberField = makeField(64, 64, (u, v) => fbm(u, v, 6, 6, 4, 701));
+  const [trc] = paintHeight(256, 256, (u, v, x, y) => {
+    // Subtle centre mould seam + lateral graining shear wave (true F1 slick — no road sipes)
+    const centerSeam = Math.exp(-Math.pow((u - 0.5) * 48, 2)) * 0.26;
+    const shoulderWear = Math.sin(u * Math.PI);
+    const microShear = 0.5 + 0.5 * Math.sin(TAU * (v * 32 + Math.sin(u * Math.PI) * 1.4));
     const rubber = sampleField(rubberField, u, v);
     const grain = hash2(x, y, 91);
-    return clamp01(0.36 + rib * 0.22 + rubber * 0.18 + grain * 0.14 - sipe);
+    return clamp01(0.38 + centerSeam + microShear * 0.14 * shoulderWear + rubber * 0.24 + grain * 0.16);
+  });
+  const [trrc] = paintCanvas(256, 256, (u, v, x, y, o) => {
+    const rubber = sampleField(rubberField, u, v);
+    const grain = hash2(x, y, 93);
+    // Centre contact band has subtle heat-cycled satin sheen (~0.70), edges are matte scuffed rubber (~0.92)
+    const contactBand = Math.sin(u * Math.PI);
+    const r = Math.round(clamp01(0.92 - contactBand * 0.20 + (rubber - 0.5) * 0.14 + (grain - 0.5) * 0.08) * 255);
+    o[0] = r;
+    o[1] = r;
+    o[2] = r;
   });
   const tireBump = new THREE.CanvasTexture(trc);
   tireBump.wrapS = tireBump.wrapT = THREE.RepeatWrapping;
-  tireBump.repeat.set(4, 12);
-  const tireNormal = heightCanvasToNormalTexture(trc, 1.8, aniso, 4, 12);
+  tireBump.repeat.set(2, 8);
+  const tireNormal = heightCanvasToNormalTexture(trc, 2.1, aniso, 2, 8);
+  const tireRoughness = configureTex(new THREE.CanvasTexture(trrc), aniso, {
+    wrap: true,
+    repeat: [2, 8],
+  });
+
+  // ======================================================================
+  // 7B. DRILLED CARBON-CERAMIC BRAKE ROTOR + ALCANTARA SUEDE + NOMEX WEAVE
+  // ======================================================================
+  const [brc] = paintCanvas(256, 256, (u, v, x, y, o) => {
+    const dx = (u - 0.5) * 2;
+    const dy = (v - 0.5) * 2;
+    const r = Math.hypot(dx, dy);
+    const ang = Math.atan2(dy, dx);
+    // Concentric machined carbon-carbon friction tracks
+    const groove = 0.5 + 0.5 * Math.sin(r * 190);
+    // Spiral cooling drill holes across friction ring (r in 0.42..0.90)
+    let hole = 0;
+    if (r > 0.44 && r < 0.88) {
+      const ringIdx = Math.floor((r - 0.44) / 0.088);
+      const ringR = 0.484 + ringIdx * 0.088;
+      const spokeCount = 24;
+      const spokeAng = ((ang + TAU) % (TAU / spokeCount)) - TAU / (spokeCount * 2);
+      const holeSpin = ringIdx * 0.042;
+      const da = spokeAng - holeSpin * 0.25;
+      const hd = Math.hypot((r - ringR) * 18, da * ringR * 18);
+      if (hd < 0.45) hole = 1;
+    }
+    const grain = hash2(x, y, 712);
+    const base = hole ? 14 : 52 + groove * 26 + grain * 10;
+    o[0] = base;
+    o[1] = base * 0.98;
+    o[2] = base * 0.96;
+  });
+  const [brhc] = paintHeight(256, 256, (u, v, x, y) => {
+    const dx = (u - 0.5) * 2;
+    const dy = (v - 0.5) * 2;
+    const r = Math.hypot(dx, dy);
+    const groove = 0.5 + 0.5 * Math.sin(r * 190);
+    return clamp01(0.45 + groove * 0.35 + hash2(x, y, 715) * 0.15);
+  });
+  const brakeRotorAlbedo = configureTex(new THREE.CanvasTexture(brc), aniso, { srgb: true });
+  const brakeRotorNormal = heightCanvasToNormalTexture(brhc, 2.2, aniso, 1, 1);
+
+  const alcantaraField = makeField(64, 64, (u, v) => fbm(u, v, 8, 8, 3, 731));
+  const [alhc] = paintHeight(128, 128, (u, v, x, y) => {
+    const nap = sampleField(alcantaraField, u, v);
+    const micro = hash2(x, y, 733);
+    return clamp01(0.3 + nap * 0.42 + micro * 0.28);
+  });
+  const alcantaraNormal = heightCanvasToNormalTexture(alhc, 1.65, aniso, 6, 6);
+
+  const [nmhc] = paintHeight(128, 128, (_u, _v, x, y) => {
+    // Diagonal Nomex fireproof twill rib + micro seam texture
+    const rib = 0.5 + 0.5 * Math.sin(((x + y) * TAU) / 6);
+    const cross = 0.5 + 0.5 * Math.cos(((x - y) * TAU) / 6);
+    const grain = hash2(x, y, 739);
+    return clamp01(0.32 + rib * 0.36 + cross * 0.18 + grain * 0.14);
+  });
+  const nomexNormal = heightCanvasToNormalTexture(nmhc, 1.85, aniso, 10, 10);
 
   // ======================================================================
   // 8. TECPRO BARRIER: gloss white / racing red barrels with seams & bolts
@@ -1475,26 +1569,49 @@ export function createProceduralTextures(
   sx.shadowOffsetY = 0;
   const sponsorAlbedo = configureTex(new THREE.CanvasTexture(sc), aniso, { srgb: true });
 
+  // Official FIA F1 World Championship Paddock & Billboard Banner (replaces Kenney "TankCo" placeholders)
+  const [pbc, pbx] = makeCanvas(512, 256);
+  const pbGrad = pbx.createLinearGradient(0, 0, 512, 256);
+  pbGrad.addColorStop(0, '#0a0f1d');
+  pbGrad.addColorStop(0.5, '#111a2e');
+  pbGrad.addColorStop(1, '#070b14');
+  pbx.fillStyle = pbGrad;
+  pbx.fillRect(0, 0, 512, 256);
+  pbx.fillStyle = '#e10600';
+  pbx.fillRect(0, 0, 512, 22);
+  pbx.fillRect(0, 234, 512, 22);
+  pbx.fillStyle = '#facc15';
+  pbx.fillRect(0, 22, 512, 5);
+  pbx.fillStyle = '#f8fafc';
+  pbx.font = 'italic 900 48px "Chakra Petch", sans-serif';
+  pbx.textAlign = 'center';
+  pbx.textBaseline = 'middle';
+  pbx.fillText('APEX GP · FIA 2026', 256, 98);
+  pbx.fillStyle = '#38bdf8';
+  pbx.font = '700 26px "JetBrains Mono", monospace';
+  pbx.fillText('PIRELLI · ARAMCO · DHL · ROLEX', 256, 168);
+  const paddockSponsorBanner = configureTex(new THREE.CanvasTexture(pbc), aniso, { srgb: true });
+
   // ======================================================================
-  // 12. CONTACT SHADOW: High-SSAO full-chassis floor + 4-wheel occlusion map
+  // 12. CONTACT SHADOW: High-SSAO full-chassis floor + 4-wheel occlusion map (256x512)
   // ======================================================================
-  const [shc] = paintCanvas(128, 256, (_u, _v, x, y, o) => {
+  const [shc] = paintCanvas(256, 512, (_u, _v, x, y, o) => {
     // Normalized [-1, 1] across the 2.45m x 5.45m car footprint
-    const nx = (x + 0.5 - 64) / 60;
-    const ny = (y + 0.5 - 128) / 122;
+    const nx = (x + 0.5 - 128) / 120;
+    const ny = (y + 0.5 - 256) / 244;
 
     // Main underbody + sidepod + wing silhouette ellipse
     const bodyDist = Math.hypot(nx / 0.72, ny / 0.92);
-    const bodyCore = bodyDist >= 1 ? 0 : 0.78 * Math.pow(1 - smooth01((bodyDist - 0.22) / 0.78), 1.3);
+    const bodyCore = bodyDist >= 1 ? 0 : 0.82 * Math.pow(1 - smooth01((bodyDist - 0.20) / 0.80), 1.35);
 
     // Broad soft ambient penumbra around the car
     const outerDist = Math.hypot(nx / 0.98, ny / 1.0);
-    const outerSoft = outerDist >= 1 ? 0 : 0.34 * Math.pow(1 - smooth01(outerDist), 1.6);
+    const outerSoft = outerDist >= 1 ? 0 : 0.36 * Math.pow(1 - smooth01(outerDist), 1.6);
 
     // 4 deep wheel-well / tire contact patches (front & rear axles)
     const wheelPatch = (wx: number, wy: number) => {
-      const wd = Math.hypot((nx - wx) / 0.28, (ny - wy) / 0.20);
-      return wd >= 1 ? 0 : 0.72 * Math.pow(1 - smooth01(wd), 1.4);
+      const wd = Math.hypot((nx - wx) / 0.27, (ny - wy) / 0.19);
+      return wd >= 1 ? 0 : 0.76 * Math.pow(1 - smooth01(wd), 1.4);
     };
     const wheels = Math.max(
       wheelPatch(-0.62, -0.52),
@@ -1570,8 +1687,14 @@ export function createProceduralTextures(
     carbonAlbedo,
     carbonBump,
     carbonNormal,
+    carbonRoughness,
     tireBump,
     tireNormal,
+    tireRoughness,
+    brakeRotorAlbedo,
+    brakeRotorNormal,
+    alcantaraNormal,
+    nomexNormal,
     wallAlbedo,
     streetWallAlbedo,
     buildingDayAlbedo,
@@ -1584,6 +1707,7 @@ export function createProceduralTextures(
     barkAlbedo,
     crowdAlbedo,
     sponsorAlbedo,
+    paddockSponsorBanner,
     contactShadow,
     smokeSprite,
     lightHalo,
@@ -1604,8 +1728,14 @@ export function createProceduralTextures(
       carbonAlbedo.dispose();
       carbonBump.dispose();
       carbonNormal.dispose();
+      carbonRoughness.dispose();
       tireBump.dispose();
       tireNormal.dispose();
+      tireRoughness.dispose();
+      brakeRotorAlbedo.dispose();
+      brakeRotorNormal.dispose();
+      alcantaraNormal.dispose();
+      nomexNormal.dispose();
       wallAlbedo.dispose();
       streetWallAlbedo.dispose();
       buildingDayAlbedo.dispose();
@@ -1618,6 +1748,7 @@ export function createProceduralTextures(
       barkAlbedo.dispose();
       crowdAlbedo.dispose();
       sponsorAlbedo.dispose();
+      paddockSponsorBanner.dispose();
       contactShadow.dispose();
       smokeSprite.dispose();
       lightHalo.dispose();
@@ -1716,7 +1847,16 @@ export function loadExternalAsphaltPbrAsync(
   isMobile = false
 ): void {
   if (typeof window === 'undefined' || isMobile) return;
+  let cancelled = false;
+  disposables.push({
+    dispose: () => {
+      cancelled = true;
+    },
+  });
   const loader = new THREE.TextureLoader();
+  // Preserve existing lateral & longitudinal repeat if set on mat.map, otherwise use [2, uRepeat]
+  const repX = mat.map ? mat.map.repeat.x : 2;
+  const repY = mat.map && mat.map.repeat.y > 1 ? mat.map.repeat.y : uRepeat;
 
   const applyTex = (
     url: string,
@@ -1726,8 +1866,12 @@ export function loadExternalAsphaltPbrAsync(
     loader.load(
       url,
       (tex) => {
+        if (cancelled) {
+          tex.dispose();
+          return;
+        }
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-        tex.repeat.set(uRepeat, 1);
+        tex.repeat.set(repX, repY);
         tex.anisotropy = aniso;
         if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
         tex.needsUpdate = true;

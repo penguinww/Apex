@@ -40,9 +40,27 @@ interface RaceHudProps {
   onChangeBaseFov: (deg: number) => void;
   onToggleTransparentHalo: () => void;
   onToggleMinimalHud: () => void;
+  onTogglePitRequest: () => void;
+  onCycleNextPitCompound: () => void;
+  onAdjustBrakeBias: (delta: number) => void;
 }
 
 const RPM_SEGMENTS = 12;
+
+const VISOR_RAINDROPS: ReadonlyArray<{ left: string; top: string; size: number; opacity: number }> = [
+  { left: '8%', top: '14%', size: 6, opacity: 0.48 },
+  { left: '19%', top: '9%', size: 4, opacity: 0.38 },
+  { left: '31%', top: '16%', size: 5, opacity: 0.42 },
+  { left: '68%', top: '12%', size: 6, opacity: 0.46 },
+  { left: '81%', top: '17%', size: 5, opacity: 0.44 },
+  { left: '91%', top: '24%', size: 7, opacity: 0.5 },
+  { left: '6%', top: '34%', size: 5, opacity: 0.4 },
+  { left: '93%', top: '42%', size: 5, opacity: 0.42 },
+  { left: '12%', top: '68%', size: 6, opacity: 0.36 },
+  { left: '87%', top: '71%', size: 6, opacity: 0.38 },
+  { left: '24%', top: '22%', size: 3, opacity: 0.32 },
+  { left: '75%', top: '26%', size: 4, opacity: 0.34 },
+];
 
 function getTireHealthColorHex(health: number): string {
   if (health >= 75) return '#22c55e'; // Optimal green
@@ -82,6 +100,9 @@ export const RaceHud = memo(function RaceHud({
   onChangeBaseFov,
   onToggleTransparentHalo,
   onToggleMinimalHud,
+  onTogglePitRequest,
+  onCycleNextPitCompound,
+  onAdjustBrakeBias,
 }: RaceHudProps) {
   const [fovDrawerOpen, setFovDrawerOpen] = useState(false);
 
@@ -95,12 +116,14 @@ export const RaceHud = memo(function RaceHud({
   const launchInSweetSpot = snapshot.rpmNorm >= 0.65 && snapshot.rpmNorm <= 0.91;
 
   const compoundSpec = TIRE_COMPOUNDS[snapshot.tireCompound];
+  const nextCompoundSpec = TIRE_COMPOUNDS[snapshot.nextPitCompound];
   const tireHex = getTireHealthColorHex(snapshot.tireHealth);
   const surfaceHighWear = snapshot.surface !== 'asphalt';
   const utilBtnSize = compactLandscape ? 'h-8 w-8' : 'h-9 w-9';
   const isHelmetCam = snapshot.cameraMode === 'helmet';
   const isFpv = isFirstPersonCamera(snapshot.cameraMode);
   const camLabel = CAMERA_MODE_LABELS[snapshot.cameraMode];
+  const isWetWeather = snapshot.weather !== 'dry';
 
   return (
     <div
@@ -113,6 +136,29 @@ export const RaceHud = memo(function RaceHud({
           : 'p-2 sm:p-3.5'
       }`}
     >
+      {/* Polycarbonate Visor Raindrops in First-Person Cockpit / Helmet POV during Damp / Rain */}
+      {isFpv && isWetWeather && (
+        <div
+          data-testid="visor-raindrops"
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+        >
+          {VISOR_RAINDROPS.map((drop, i) => (
+            <span
+              key={i}
+              className="absolute rounded-full border border-sky-100/45 bg-gradient-to-b from-white/40 to-sky-300/15 shadow-[0_2px_6px_rgba(186,230,253,0.3)]"
+              style={{
+                left: drop.left,
+                top: drop.top,
+                width: `${drop.size}px`,
+                height: `${Math.round(drop.size * (snapshot.weather === 'rain' ? 2.1 : 1.4))}px`,
+                opacity: snapshot.weather === 'rain' ? drop.opacity : drop.opacity * 0.6,
+              }}
+            />
+          ))}
+        </div>
+      )}
+
       {/* Real-Life FIA 8860 Carbon F1 Helmet Visor Aperture (active strictly in HELMET POV) */}
       {isHelmetCam && (
         <div
@@ -248,6 +294,28 @@ export const RaceHud = memo(function RaceHud({
             {snapshot.slipstreamActive && (
               <span className="rounded bg-amber-400 px-1.5 py-0.5 font-telemetry text-[9px] font-bold tracking-wider text-slate-950">
                 TOW
+              </span>
+            )}
+
+            {snapshot.weather !== 'dry' && (
+              <span
+                data-testid="hud-weather-badge"
+                className={`rounded px-1.5 py-0.5 font-telemetry text-[9px] font-bold tracking-wider ${
+                  snapshot.weather === 'rain'
+                    ? 'bg-sky-500/30 text-sky-200 border border-sky-400/50'
+                    : 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50'
+                }`}
+              >
+                {snapshot.weather === 'rain' ? 'WET' : 'DAMP'}
+              </span>
+            )}
+
+            {snapshot.timePenaltySec > 0 && (
+              <span
+                data-testid="hud-penalty-badge"
+                className="rounded bg-red-600 px-1.5 py-0.5 font-telemetry text-[9px] font-bold tracking-wider text-white"
+              >
+                +{snapshot.timePenaltySec.toFixed(0)}s PEN
               </span>
             )}
           </div>
@@ -444,25 +512,67 @@ export const RaceHud = memo(function RaceHud({
           </div>
         )}
 
-        {/* Top-Right: Live Lap Timer + Camera / FOV / Utility Controls */}
+        {/* Top-Right: Live Lap Timer + S1/S2/S3 Broadcast Sector Splits + Camera / FOV / Utility Controls */}
         <div className="relative flex shrink-0 items-center gap-1.5 sm:gap-2">
           {!compactLandscape && !snapshot.minimalHud && (
-            <div className="hidden items-center gap-3 whitespace-nowrap rounded-md border border-white/15 bg-[#0b0f16]/86 px-3 py-1.5 shadow-lg lg:flex">
-              <div className="text-right">
-                <div className="text-[9px] font-bold tracking-widest text-slate-400">LAP TIME</div>
-                <div
-                  data-testid="hud-lap-time"
-                  className="font-telemetry text-sm font-bold tabular-nums text-white"
-                >
-                  {formatRaceTime(snapshot.currentLapTimeSec)}
+            <div className="hidden flex-col gap-1 whitespace-nowrap rounded-md border border-white/15 bg-[#0b0f16]/88 px-3 py-1.5 shadow-lg lg:flex">
+              <div className="flex items-center gap-3">
+                <div className="text-right">
+                  <div className="text-[9px] font-bold tracking-widest text-slate-400">LAP TIME</div>
+                  <div
+                    data-testid="hud-lap-time"
+                    className="font-telemetry text-sm font-bold tabular-nums text-white"
+                  >
+                    {formatRaceTime(snapshot.currentLapTimeSec)}
+                  </div>
                 </div>
+                <div className="h-6 w-px bg-white/12" />
+                <div className="text-right">
+                  <div className="text-[9px] font-bold tracking-widest text-slate-400">BEST</div>
+                  <div className="font-telemetry text-sm font-bold tabular-nums text-emerald-300">
+                    {formatRaceTime(snapshot.bestLapTimeSec)}
+                  </div>
+                </div>
+                {snapshot.gapAheadSec !== null && (
+                  <>
+                    <div className="h-6 w-px bg-white/12" />
+                    <div className="text-right">
+                      <div className="text-[9px] font-bold tracking-widest text-slate-400">INT</div>
+                      <div
+                        className={`font-telemetry text-xs font-bold tabular-nums ${
+                          snapshot.gapAheadSec <= 1.0 ? 'text-emerald-400' : 'text-slate-200'
+                        }`}
+                      >
+                        -{snapshot.gapAheadSec.toFixed(2)}s
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
-              <div className="h-6 w-px bg-white/12" />
-              <div className="text-right">
-                <div className="text-[9px] font-bold tracking-widest text-slate-400">BEST</div>
-                <div className="font-telemetry text-sm font-bold tabular-nums text-emerald-300">
-                  {formatRaceTime(snapshot.bestLapTimeSec)}
-                </div>
+
+              {/* Official FIA S1 / S2 / S3 Sector Timing Color Bars */}
+              <div data-testid="hud-sector-bars" className="grid grid-cols-3 gap-1">
+                {(['S1', 'S2', 'S3'] as const).map((lbl, idx) => {
+                  const col = snapshot.sectorColors[idx];
+                  const secTime = snapshot.lastSectorTimes[idx];
+                  const barClass =
+                    col === 'purple'
+                      ? 'bg-purple-500 text-white'
+                      : col === 'green'
+                      ? 'bg-emerald-400 text-slate-950'
+                      : col === 'yellow'
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-white/10 text-slate-400';
+                  return (
+                    <div
+                      key={lbl}
+                      className={`flex items-center justify-between rounded-xs px-1.5 py-0.5 font-telemetry text-[9px] font-bold ${barClass}`}
+                    >
+                      <span>{lbl}</span>
+                      {secTime !== null && <span>{secTime.toFixed(1)}</span>}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -695,17 +805,75 @@ export const RaceHud = memo(function RaceHud({
         </div>
       </div>
 
-      {/* Transient Event Callouts (Launch Rating / Lap Banner) */}
-      {(snapshot.launchNotice || snapshot.lapNotice) && (
-        <div
-          data-testid="hud-event-banner"
-          className={`relative z-10 mx-auto mt-1 rounded border border-white/20 bg-[#0b0f16]/90 px-3 py-0.5 text-center font-display font-bold tracking-widest text-amber-300 shadow-lg ${
-            compactLandscape ? 'text-[11px]' : 'px-4 py-1 text-xs sm:text-sm'
-          }`}
-        >
-          {snapshot.launchNotice || snapshot.lapNotice}
-        </div>
-      )}
+      {/* FIA Marshal Flags, Pit Speed Limiter, Pit Stop Service & Race Engineer Team Radio */}
+      <div className="relative z-10 mx-auto mt-1 flex flex-col items-center gap-1">
+        {snapshot.pitStopTimer > 0 ? (
+          <div
+            data-testid="hud-pit-stop-banner"
+            className="rounded border border-red-400/70 bg-red-600/92 px-4 py-1 text-center font-display text-xs font-bold tracking-widest text-white shadow-xl sm:text-sm"
+          >
+            PIT CREW SERVICE · {snapshot.pitStopTimer.toFixed(1)}s · FITTING {nextCompoundSpec.label.toUpperCase()}
+          </div>
+        ) : snapshot.pitLimiterActive ? (
+          <div
+            data-testid="hud-pit-limiter-banner"
+            className="rounded border border-amber-300/80 bg-amber-400/95 px-3.5 py-0.5 text-center font-display text-xs font-bold tracking-widest text-slate-950 shadow-xl"
+          >
+            PIT LIMITER ACTIVE · 80 KM/H
+          </div>
+        ) : snapshot.flagStatus === 'yellow' ? (
+          <div
+            data-testid="hud-flag-banner"
+            className="animate-pulse rounded border border-yellow-300 bg-yellow-400/95 px-3.5 py-0.5 text-center font-display text-xs font-bold tracking-widest text-slate-950 shadow-xl"
+          >
+            YELLOW FLAG — INCIDENT AHEAD · NO DRS
+          </div>
+        ) : snapshot.flagStatus === 'blue' ? (
+          <div
+            data-testid="hud-flag-banner"
+            className="rounded border border-sky-300 bg-sky-500/90 px-3.5 py-0.5 text-center font-display text-xs font-bold tracking-widest text-slate-950 shadow-xl"
+          >
+            BLUE FLAG — FASTER CAR APPROACHING
+          </div>
+        ) : snapshot.flagStatus === 'black_white' && snapshot.trackLimitsWarnings === 3 ? (
+          <div
+            data-testid="hud-flag-banner"
+            className="rounded border border-white/60 bg-slate-950/92 px-3.5 py-0.5 text-center font-display text-xs font-bold tracking-widest text-white shadow-xl"
+          >
+            BLACK &amp; WHITE FLAG — TRACK LIMITS WARNING (3/3)
+          </div>
+        ) : null}
+
+        {(snapshot.launchNotice || snapshot.lapNotice) && (
+          <div
+            data-testid="hud-event-banner"
+            className={`rounded border border-white/20 bg-[#0b0f16]/90 px-3 py-0.5 text-center font-display font-bold tracking-widest text-amber-300 shadow-lg ${
+              compactLandscape ? 'text-[11px]' : 'px-4 py-1 text-xs sm:text-sm'
+            }`}
+          >
+            {snapshot.launchNotice || snapshot.lapNotice}
+          </div>
+        )}
+
+        {snapshot.radioMessage && !compactLandscape && (
+          <div
+            data-testid="hud-team-radio"
+            className="flex max-w-md items-center gap-2.5 rounded-md border border-cyan-400/45 bg-[#08101c]/92 px-3 py-1.5 shadow-2xl backdrop-blur-sm"
+          >
+            <div className="flex items-center gap-1 border-r border-white/15 pr-2">
+              <span className="h-2.5 w-0.5 animate-pulse bg-cyan-400" />
+              <span className="h-3.5 w-0.5 animate-pulse bg-cyan-300" />
+              <span className="h-2 w-0.5 animate-pulse bg-cyan-400" />
+              <span className="ml-1 font-telemetry text-[9px] font-bold tracking-widest text-cyan-300">
+                RADIO
+              </span>
+            </div>
+            <span className="text-[11px] font-medium italic text-slate-100 sm:text-xs">
+              &ldquo;{snapshot.radioMessage}&rdquo;
+            </span>
+          </div>
+        )}
+      </div>
 
       {/* Bottom Telemetry & Tire Strategy Pod (hidden in Minimal/Diegetic OLED mode so player drives off the 3D Steering Wheel!) */}
       {!snapshot.minimalHud ? (
@@ -741,7 +909,7 @@ export const RaceHud = memo(function RaceHud({
           })}
         </div>
 
-        {/* Speed · Gear · ERS · Tire Wear Strategy Pod */}
+        {/* Speed · Gear · ERS · Tire Wear · Pit & Brake Bias Strategy Pod */}
         <div className={`flex items-center ${compactLandscape ? 'gap-1.5' : 'gap-2 sm:gap-3'}`}>
           {/* Speed Readout */}
           <div className="flex items-baseline gap-0.5 sm:gap-1">
@@ -779,16 +947,30 @@ export const RaceHud = memo(function RaceHud({
             <>
               <div className="hidden h-6 w-px bg-white/14 sm:block" />
 
-              {/* ERS Battery */}
+              {/* ERS Battery + MGU-K Harvesting Status */}
               <div className="hidden w-16 sm:block sm:w-20">
                 <div className="flex items-center justify-between text-[9px] font-bold tracking-wider">
-                  <span className={snapshot.ersActive ? 'text-cyan-300' : 'text-slate-400'}>ERS</span>
+                  <span
+                    className={
+                      snapshot.ersActive
+                        ? 'text-cyan-300'
+                        : snapshot.ersHarvesting
+                        ? 'text-emerald-400'
+                        : 'text-slate-400'
+                    }
+                  >
+                    {snapshot.ersActive ? 'OVT' : snapshot.ersHarvesting ? 'REGEN' : 'ERS'}
+                  </span>
                   <span className="font-telemetry text-slate-200">{snapshot.ersBattery}%</span>
                 </div>
                 <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/12">
                   <div
                     className={`h-full transition-all duration-100 ${
-                      snapshot.ersActive ? 'bg-cyan-300' : 'bg-cyan-500'
+                      snapshot.ersActive
+                        ? 'bg-cyan-300'
+                        : snapshot.ersHarvesting
+                        ? 'bg-emerald-400'
+                        : 'bg-cyan-500'
                     }`}
                     style={{ width: `${snapshot.ersBattery}%` }}
                   />
@@ -835,7 +1017,11 @@ export const RaceHud = memo(function RaceHud({
                   data-testid="hud-tire-status"
                   className={getTireStatusClass(snapshot.tireStatus)}
                 >
-                  {compactLandscape ? snapshot.tireStatus.slice(0, 3) : snapshot.tireStatus}
+                  {snapshot.flatSpot >= 25
+                    ? 'FLAT'
+                    : compactLandscape
+                    ? snapshot.tireStatus.slice(0, 3)
+                    : snapshot.tireStatus}
                 </span>
                 <span
                   data-testid="hud-tire-health"
@@ -868,6 +1054,67 @@ export const RaceHud = memo(function RaceHud({
               )}
             </div>
           </div>
+
+          {!compactLandscape && (
+            <>
+              <div className="hidden h-6 w-px bg-white/14 md:block" />
+
+              {/* Live Pit-Wall Box Request [B], Next Tire Compound [T] & Brake Bias [V/N] */}
+              <div className="pointer-events-auto hidden items-center gap-1 md:flex">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-box-btn"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onTogglePitRequest();
+                  }}
+                  title="Request Pit Stop This Lap [B]"
+                  className={`cursor-pointer rounded border px-1.5 py-0.5 font-telemetry text-[9px] font-bold tracking-wider transition-colors ${
+                    snapshot.inPitLane
+                      ? 'border-amber-400 bg-amber-400 text-slate-950'
+                      : snapshot.pitRequested
+                      ? 'border-red-400 bg-red-600/35 text-red-100 animate-pulse'
+                      : 'border-white/15 bg-white/5 text-slate-300 hover:bg-white/12'
+                  }`}
+                >
+                  {snapshot.inPitLane ? 'IN PIT' : snapshot.pitRequested ? 'BOXING' : 'BOX [B]'}
+                </button>
+
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-next-tire-btn"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onCycleNextPitCompound();
+                  }}
+                  title={`Next Pit Compound: ${nextCompoundSpec.label} [T]`}
+                  className="flex cursor-pointer items-center gap-1 rounded border border-white/15 bg-white/5 px-1.5 py-0.5 font-telemetry text-[9px] font-bold text-slate-200 hover:bg-white/12"
+                >
+                  <span
+                    className="inline-block h-2 w-2 rounded-full"
+                    style={{ backgroundColor: nextCompoundSpec.colorHex }}
+                  />
+                  <span>{nextCompoundSpec.badge}</span>
+                </button>
+
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-bbal-btn"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onAdjustBrakeBias(snapshot.brakeBias >= 0.62 ? -0.08 : 0.01);
+                  }}
+                  title="Front Brake Bias [V / N]"
+                  className="cursor-pointer rounded border border-white/15 bg-white/5 px-1.5 py-0.5 font-telemetry text-[9px] font-bold text-orange-300 tabular-nums hover:bg-white/12"
+                >
+                  BB {Math.round(snapshot.brakeBias * 100)}%
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
       ) : (

@@ -142,8 +142,17 @@ export interface EngineAudioTelemetry {
   brakeGlow?: number;
   brakeLockup?: number;
   revLimiterActive?: boolean;
+  pitLimiterActive?: boolean;
+  inPitLane?: boolean;
+  trackWetness?: number;
   engineLoad?: number;
   downshiftBlip?: boolean;
+  shiftCutTimer?: number;
+  drsActive?: boolean;
+  inDrsZone?: boolean;
+  bottoming?: number;
+  series?: 'f4' | 'f3' | 'f2' | 'f1';
+  dt?: number;
   wheelSurfaces?: readonly [string, string, string, string];
 }
 
@@ -271,7 +280,10 @@ export class F1AudioEngine {
   private squealGain: GainNode | null = null;
   private squealFilter: BiquadFilterNode | null = null;
   private brakeSquealOsc: OscillatorNode | null = null;
+  private brakeFilter: BiquadFilterNode | null = null;
   private brakeSquealGain: GainNode | null = null;
+  private rainSprayFilter: BiquadFilterNode | null = null;
+  private rainSprayGain: GainNode | null = null;
 
   // Pooled 3D positional rival engine voices (zero-GC hot path)
   private rivalVoices: PooledRivalVoice[] = [];
@@ -280,16 +292,21 @@ export class F1AudioEngine {
 
   private muted = false;
   private unlocked = false;
+  private isSilenced = false;
   private lowPowerMode = false;
   private cameraMode: AudioCameraMode = 'cockpit';
   private lastGear = 1;
   private lastSpeedMs = 0;
   private lastThrottle = 0;
+  private lastDrsActive = false;
+  private lastInDrsZone = false;
   private cracklePhase = 0;
   private lastOverrunPopTime = 0;
   private lastTurboFlutterTime = 0;
   private lastKerbPulseTime = 0;
   private lastFlybyTime = 0;
+  private lastImpactTime = 0;
+  private lastBottomingTime = 0;
 
   private createExhaustWaveshaper(ctx: AudioContext): WaveShaperNode {
     const shaper = ctx.createWaveShaper();
@@ -545,6 +562,7 @@ export class F1AudioEngine {
       brakeGain.connect(master);
       brakeOsc.start();
       this.brakeSquealOsc = brakeOsc;
+      this.brakeFilter = brakeFilter;
       this.brakeSquealGain = brakeGain;
 
       const bufferSize = ctx.sampleRate * 2;
@@ -589,6 +607,23 @@ export class F1AudioEngine {
       squealSrc.start();
       this.squealFilter = squealFilter;
       this.squealGain = squealGain;
+
+      // Continuous rain patter + wet-asphalt hydro-spray hiss channel
+      const rainSrc = ctx.createBufferSource();
+      rainSrc.buffer = noiseBuf;
+      rainSrc.loop = true;
+      const rainFilter = ctx.createBiquadFilter();
+      rainFilter.type = 'bandpass';
+      rainFilter.frequency.value = 1850;
+      rainFilter.Q.value = 0.85;
+      const rainGain = ctx.createGain();
+      rainGain.gain.value = 0;
+      rainSrc.connect(rainFilter);
+      rainFilter.connect(rainGain);
+      rainGain.connect(master);
+      rainSrc.start();
+      this.rainSprayFilter = rainFilter;
+      this.rainSprayGain = rainGain;
 
       // Allocate pooled continuous spatial rival engine voices (4 on desktop, 2 on mobile)
       const voiceBudget = this.lowPowerMode ? 2 : 4;
@@ -763,6 +798,14 @@ export class F1AudioEngine {
 
   public silenceEngine(): void {
     if (!this.ctx) return;
+    this.lastGear = 1;
+    this.lastSpeedMs = 0;
+    this.lastThrottle = 0;
+    this.lastDrsActive = false;
+    this.lastInDrsZone = false;
+    if (this.isSilenced) return;
+    this.isSilenced = true;
+
     const t = this.ctx.currentTime;
     this.sampleEngineBus?.gain.setTargetAtTime(0, t, 0.04);
     this.engineGain?.gain.setTargetAtTime(0, t, 0.04);
@@ -771,6 +814,7 @@ export class F1AudioEngine {
     this.surfaceGain?.gain.setTargetAtTime(0, t, 0.04);
     this.squealGain?.gain.setTargetAtTime(0, t, 0.04);
     this.brakeSquealGain?.gain.setTargetAtTime(0, t, 0.04);
+    this.rainSprayGain?.gain.setTargetAtTime(0, t, 0.06);
 
     for (const ch of Object.values(this.loopChannels)) {
       if (ch) {
@@ -899,6 +943,58 @@ export class F1AudioEngine {
   }
 
   /**
+   * Subtle FIA cockpit DRS-zone available chime & pneumatic flap actuator click.
+   */
+  private triggerDrsTone(isOpening: boolean): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    try {
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(isOpening ? 1680 : 1240, t);
+      osc.frequency.exponentialRampToValueAtTime(isOpening ? 2240 : 920, t + 0.065);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.09, t + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.075);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.085);
+    } catch {
+      // Ignore
+    }
+  }
+
+  /**
+   * Metallic titanium underfloor skid-block sizzle when bottoming out at 250+ km/h.
+   */
+  private triggerPlankBottomingSizzle(intensity: number): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    try {
+      const t = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(3800 + Math.random() * 1400, t);
+      filter.Q.value = 3.2;
+      const gain = this.ctx.createGain();
+      const peak = Math.min(0.16, 0.05 + intensity * 0.12);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(peak, t + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.075);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.masterGain);
+      src.start(t);
+      src.stop(t + 0.085);
+    } catch {
+      // Ignore
+    }
+  }
+
+  /**
    * Plays the real Ferrari F60 Formula 1 pass-by recording when overtaking/passing a rival or gantry at high speed.
    */
   public playRivalFlyby(relativeSpeedMs: number, pan = 0): void {
@@ -984,14 +1080,16 @@ export class F1AudioEngine {
       const pan = computeSpatialStereoPan(listenerX, listenerZ, listenerHeading, r.x, r.z);
 
       const speedNorm = Math.min(1, Math.abs(r.speedMs) / 92);
-      const baseHz = (165 + speedNorm * 245) * doppler;
+      // Simulate realistic 8-speed gear-stepped F1 rival RPM rather than a flat linear drone
+      const gearSaw = ((speedNorm * 6.8) % 1.0) * 0.35 + speedNorm * 0.65;
+      const baseHz = (165 + gearSaw * 265) * doppler;
       voice.oscPrimary.frequency.setTargetAtTime(baseHz, t, 0.03);
       voice.oscHarmonic.frequency.setTargetAtTime(baseHz * 2.01, t, 0.03);
-      voice.filter.frequency.setTargetAtTime(420 + speedNorm * 1150 * doppler, t, 0.035);
+      voice.filter.frequency.setTargetAtTime(480 + gearSaw * 1350 * doppler, t, 0.035);
       if (voice.panner) {
         voice.panner.pan.setTargetAtTime(pan, t, 0.025);
       }
-      const vol = atten * (0.045 + speedNorm * 0.085);
+      const vol = atten * (0.048 + speedNorm * 0.09);
       voice.gain.gain.setTargetAtTime(vol, t, 0.035);
     }
   }
@@ -1052,7 +1150,9 @@ export class F1AudioEngine {
       this.silenceEngine();
       return;
     }
+    this.isSilenced = false;
 
+    const dt = Math.max(0.002, Math.min(0.05, telemetry?.dt ?? 1 / 60));
     const clampedRpm = Math.max(0, Math.min(1, rpmNorm));
     const absSpeed = Math.abs(speedMs);
     const camProfile = AUDIO_CAMERA_PROFILES[this.cameraMode];
@@ -1061,6 +1161,43 @@ export class F1AudioEngine {
     const brakeLockup = telemetry?.brakeLockup ?? 0;
     const revLimiterActive = telemetry?.revLimiterActive ?? (clampedRpm > 0.98 && throttle > 0.7);
     const engineLoad = telemetry?.engineLoad ?? throttle;
+    const downshiftBlip = telemetry?.downshiftBlip ?? false;
+    const shiftCutTimer = telemetry?.shiftCutTimer ?? 0;
+    const drsActive = telemetry?.drsActive ?? false;
+    const inDrsZone = telemetry?.inDrsZone ?? false;
+    const bottoming = telemetry?.bottoming ?? 0;
+    const series = telemetry?.series ?? 'f1';
+    const pitLimiterActive = telemetry?.pitLimiterActive ?? false;
+    const trackWetness = telemetry?.trackWetness ?? 0;
+
+    // Continuous wet-weather rain patter + speed-dependent rooster-tail tire spray hiss
+    if (this.rainSprayGain && this.rainSprayFilter) {
+      if (trackWetness > 0.05) {
+        const sprayFactor = Math.min(1.25, absSpeed / 58);
+        const rainVol = Math.min(0.24, trackWetness * (0.045 + sprayFactor * 0.16));
+        const sprayFreq = 1350 + sprayFactor * 1650 + (this.cameraMode === 'helmet' ? -320 : 0);
+        this.rainSprayFilter.frequency.setTargetAtTime(sprayFreq, t, 0.06);
+        this.rainSprayGain.gain.setTargetAtTime(rainVol, t, 0.06);
+      } else {
+        this.rainSprayGain.gain.setTargetAtTime(0, t, 0.08);
+      }
+    }
+
+    // DRS availability beep & flap open/close cue
+    if (inDrsZone && !this.lastInDrsZone && absSpeed > 25) {
+      this.triggerDrsTone(true);
+    }
+    if (drsActive !== this.lastDrsActive && absSpeed > 25) {
+      this.triggerDrsTone(drsActive);
+    }
+    this.lastInDrsZone = inDrsZone;
+    this.lastDrsActive = drsActive;
+
+    // Titanium skid-block bottoming sizzle at high speed
+    if (bottoming > 0.18 && absSpeed > 45 && t - this.lastBottomingTime > 0.09) {
+      this.lastBottomingTime = t;
+      this.triggerPlankBottomingSizzle(bottoming);
+    }
 
     // Detect sequential gear transitions for authentic upshift cut / downshift blip
     if (gear > 0 && this.lastGear > 0 && gear !== this.lastGear) {
@@ -1069,11 +1206,11 @@ export class F1AudioEngine {
         this.triggerOverrunPop(0.85);
       }
     }
-    const gearJump = gear !== this.lastGear && gear > 0;
     this.lastGear = gear;
 
     // Detect rapid throttle lift at high boost for wastegate / compressor flutter
     if (
+      series !== 'f3' &&
       this.lastThrottle - throttle > 0.34 &&
       clampedRpm > 0.56 &&
       t - this.lastTurboFlutterTime > 0.45
@@ -1083,10 +1220,11 @@ export class F1AudioEngine {
     }
     this.lastThrottle = throttle;
 
-    // Off-throttle exhaust overrun crackle when lifting from high speed/RPM
-    const decelerating = speedMs < this.lastSpeedMs - 0.12 && throttle < 0.15 && clampedRpm > 0.45;
+    // Frame-rate independent off-throttle exhaust overrun crackle (>1.6 m/s^2 decel)
+    const decelRate = (this.lastSpeedMs - speedMs) / dt;
+    const decelerating = decelRate > 1.6 && throttle < 0.15 && clampedRpm > 0.45;
     this.lastSpeedMs = speedMs;
-    this.cracklePhase += 0.46;
+    this.cracklePhase += dt * 27.6;
     const crackleMod = decelerating
       ? 1 + Math.max(0, Math.sin(this.cracklePhase * 7.3)) * 0.3
       : 1;
@@ -1096,12 +1234,21 @@ export class F1AudioEngine {
       this.triggerOverrunPop(clampedRpm);
     }
 
-    // Rhythmic 16Hz rev-limiter ignition-cut stutter near redline
-    const limiterStutter = revLimiterActive
-      ? Math.sin(t * 102) > 0
-        ? 0.54
-        : 1.06
-      : 1.0;
+    // Rhythmic 16Hz rev-limiter ignition-cut stutter near redline OR 9.5Hz FIA pit-limiter burble
+    const limiterStutter =
+      pitLimiterActive && absSpeed > 18 && throttle > 0.15
+        ? Math.sin(t * 59.7) > 0
+          ? 0.36
+          : 1.08
+        : revLimiterActive
+        ? Math.sin(t * 102) > 0
+          ? 0.54
+          : 1.06
+        : 1.0;
+
+    // True ignition-cut duck on upshift (shiftCutTimer > 0) vs throttle flare on downshiftBlip
+    const shiftDuck = shiftCutTimer > 0 ? 0.38 : downshiftBlip ? 1.18 : 1.0;
+    const blipRpmBoost = downshiftBlip ? 0.06 : 0;
 
     // 5-camera acoustic profile multipliers (cockpit / helmet / tcam / nose / chase)
     const camEngineMult = camProfile.engineMult;
@@ -1110,7 +1257,7 @@ export class F1AudioEngine {
     const camWindMult = camProfile.windMult;
 
     // =========================================================================
-    // 1. REAL DOWNLOADED MULTI-RPM ENGINE SAMPLE CROSSFADE BANK
+    // 1. REAL DOWNLOADED MULTI-RPM ENGINE SAMPLE CROSSFADE BANK (Equal-Power)
     // =========================================================================
     const chIdle = this.loopChannels.engineIdle;
     const chMid = this.loopChannels.engineMid;
@@ -1120,38 +1267,44 @@ export class F1AudioEngine {
     const hasEngineSamples = Boolean(chIdle && chMid && chHigh && chScream);
 
     if (hasEngineSamples && this.sampleEngineBus && this.sampleEngineFilter) {
-      const wIdle = Math.max(0, 1 - clampedRpm / 0.36);
-      const wMid = Math.max(0, 1 - Math.abs(clampedRpm - 0.42) / 0.28);
-      const wHigh = Math.max(0, 1 - Math.abs(clampedRpm - 0.74) / 0.26);
-      const wScream = Math.max(0, (clampedRpm - 0.62) / 0.38);
+      // Equal-power 4-band crossfade (Idle 0..0.34, Mid 0.18..0.68, High 0.48..0.90, Scream 0.70..1.0)
+      const rEff = Math.min(1, clampedRpm + blipRpmBoost);
+      const linIdle = Math.max(0, 1 - rEff / 0.36);
+      const linMid = Math.max(0, 1 - Math.abs(rEff - 0.43) / 0.28);
+      const linHigh = Math.max(0, 1 - Math.abs(rEff - 0.73) / 0.26);
+      const linScream = Math.max(0, (rEff - 0.62) / 0.38);
+      const wIdle = Math.sin(linIdle * Math.PI * 0.5);
+      const wMid = Math.sin(linMid * Math.PI * 0.5);
+      const wHigh = Math.sin(linHigh * Math.PI * 0.5);
+      const wScream = Math.sin(linScream * Math.PI * 0.5);
 
-      const loadBoost = 0.64 + engineLoad * 0.48 + (ersActive ? 0.12 : 0);
-      const shiftDuck = gearJump ? 0.45 : 1.0;
+      const loadBoost = 0.66 + engineLoad * 0.46 + (ersActive ? 0.12 : 0);
+      const seriesPitch = series === 'f4' ? 0.84 : series === 'f3' ? 0.94 : series === 'f2' ? 0.97 : 1.0;
 
-      chIdle!.source.playbackRate.setTargetAtTime(0.82 + clampedRpm * 0.85, t, 0.022);
-      chMid!.source.playbackRate.setTargetAtTime(0.74 + clampedRpm * 0.78, t, 0.022);
-      chHigh!.source.playbackRate.setTargetAtTime(0.76 + clampedRpm * 0.68, t, 0.022);
+      chIdle!.source.playbackRate.setTargetAtTime((0.82 + rEff * 0.78) * seriesPitch, t, 0.022);
+      chMid!.source.playbackRate.setTargetAtTime((0.76 + rEff * 0.72) * seriesPitch, t, 0.022);
+      chHigh!.source.playbackRate.setTargetAtTime((0.78 + rEff * 0.64) * seriesPitch, t, 0.022);
       chScream!.source.playbackRate.setTargetAtTime(
-        0.78 + clampedRpm * 0.56 + (ersActive ? 0.05 : 0),
+        (0.80 + rEff * 0.52 + (ersActive ? 0.04 : 0)) * seriesPitch,
         t,
         0.022
       );
 
-      chIdle!.gain.gain.setTargetAtTime(wIdle * 0.58 * loadBoost, t, 0.025);
-      chMid!.gain.gain.setTargetAtTime(wMid * 0.66 * loadBoost, t, 0.025);
+      chIdle!.gain.gain.setTargetAtTime(wIdle * 0.62 * loadBoost, t, 0.025);
+      chMid!.gain.gain.setTargetAtTime(wMid * 0.68 * loadBoost, t, 0.025);
       chHigh!.gain.gain.setTargetAtTime(wHigh * 0.74 * loadBoost, t, 0.025);
-      chScream!.gain.gain.setTargetAtTime(wScream * 0.85 * loadBoost, t, 0.025);
+      chScream!.gain.gain.setTargetAtTime(wScream * 0.82 * loadBoost, t, 0.025);
 
+      // Mute redundant static engineLoop when the 4 remastered RPM bands are active to prevent pitch beating
       if (chLoop) {
-        chLoop.source.playbackRate.setTargetAtTime(0.72 + clampedRpm * 0.82, t, 0.024);
-        chLoop.gain.gain.setTargetAtTime((0.2 + clampedRpm * 0.28) * loadBoost, t, 0.028);
+        chLoop.gain.gain.setTargetAtTime(0, t, 0.04);
       }
 
       // On-load opens the exhaust bright harmonic filter; off-load darkens into overrun burble
       const cutoff =
         camProfile.filterBaseHz +
-        engineLoad * 2750 +
-        clampedRpm * 2400 +
+        engineLoad * 2850 +
+        rEff * 2550 +
         (ersActive ? 600 : 0);
       this.sampleEngineFilter.frequency.setTargetAtTime(cutoff, t, 0.024);
       this.sampleEngineBus.gain.setTargetAtTime(
@@ -1164,7 +1317,8 @@ export class F1AudioEngine {
     // =========================================================================
     // 2. 90° V6 1.6L TURBO-HYBRID FIRING-ORDER SYNTH LAYER (1.5x, 3x, 4.5x, 6x, 9x)
     // =========================================================================
-    const crankHz = 66 + clampedRpm * 150 + (ersActive ? 8 : 0);
+    const seriesCrankMult = series === 'f4' ? 0.78 : series === 'f3' ? 0.92 : series === 'f2' ? 0.96 : 1.0;
+    const crankHz = (66 + (clampedRpm + blipRpmBoost) * 150 + (ersActive ? 8 : 0)) * seriesCrankMult;
     this.osc1x.frequency.setTargetAtTime(crankHz * 1.5, t, 0.02);
     this.osc2x.frequency.setTargetAtTime(crankHz * 3.0, t, 0.02);
     this.osc3x.frequency.setTargetAtTime(crankHz * 4.51, t, 0.02);
@@ -1184,7 +1338,7 @@ export class F1AudioEngine {
       0.026
     );
 
-    const synthScale = hasEngineSamples ? 0.36 : 1.0;
+    const synthScale = hasEngineSamples ? 0.34 : 1.0;
     const baseEngLevel =
       (0.11 + engineLoad * 0.19 + clampedRpm * 0.11) *
       camEngineMult *
@@ -1192,18 +1346,23 @@ export class F1AudioEngine {
       limiterStutter *
       synthScale;
     this.engineGain.gain.setTargetAtTime(
-      gearJump ? baseEngLevel * 0.52 : baseEngLevel,
+      baseEngLevel * shiftDuck,
       t,
-      0.02
+      0.018
     );
 
     // =========================================================================
     // 3. REAL TURBOCHARGER SPOOL, MGU-K WHINE, ERS BOOST, BRAKE SQUEAL & WIND
     // =========================================================================
+    const hasTurbo = series !== 'f3'; // F3 Dallara is naturally aspirated 3.4L V6
+    const hasHybridMguk = series === 'f1'; // Only F1 has MGU-K hybrid deploy/harvest whine
+
     const chTurbo = this.loopChannels.turboSpool;
     if (chTurbo) {
       const turboRate = 0.76 + clampedRpm * 0.68 + engineLoad * 0.24;
-      const turboVol = (engineLoad * clampedRpm * 0.24 + (ersActive ? 0.14 : 0.03)) * camTurboMult;
+      const turboVol = hasTurbo
+        ? (engineLoad * clampedRpm * 0.22 + (ersActive ? 0.12 : 0.025)) * camTurboMult
+        : 0;
       chTurbo.source.playbackRate.setTargetAtTime(turboRate, t, 0.04);
       chTurbo.gain.gain.setTargetAtTime(turboVol, t, 0.04);
       this.turboGain.gain.setTargetAtTime(0, t, 0.04);
@@ -1211,17 +1370,17 @@ export class F1AudioEngine {
       const turboFreq = 1450 + clampedRpm * 3100 + engineLoad * 550;
       this.oscTurbo.frequency.setTargetAtTime(turboFreq, t, 0.045);
       this.turboGain.gain.setTargetAtTime(
-        (engineLoad * clampedRpm * 0.024 + (ersActive ? 0.022 : 0)) * camTurboMult,
+        hasTurbo ? (engineLoad * clampedRpm * 0.024 + (ersActive ? 0.022 : 0)) * camTurboMult : 0,
         t,
         0.045
       );
     }
 
-    const mgukActive = ersActive || (throttle < 0.1 && absSpeed > 20);
+    const mgukActive = hasHybridMguk && (ersActive || (throttle < 0.1 && absSpeed > 20));
     const chMguk = this.loopChannels.mgukWhine;
     if (chMguk) {
-      const mgukRate = 0.72 + Math.min(1, absSpeed / 92) * 0.85;
-      const mgukVol = (ersActive ? 0.26 : mgukActive ? 0.12 : 0) * camMgukMult;
+      const mgukRate = 0.74 + Math.min(1, absSpeed / 92) * 0.82;
+      const mgukVol = (ersActive && hasHybridMguk ? 0.22 : mgukActive ? 0.10 : 0) * camMgukMult;
       chMguk.source.playbackRate.setTargetAtTime(mgukRate, t, 0.035);
       chMguk.gain.gain.setTargetAtTime(mgukVol, t, 0.035);
       this.mgukGain.gain.setTargetAtTime(0, t, 0.04);
@@ -1229,7 +1388,7 @@ export class F1AudioEngine {
       const mgukFreq = 780 + Math.min(1, absSpeed / 92) * 1450;
       this.oscMguk.frequency.setTargetAtTime(mgukFreq, t, 0.04);
       this.mgukGain.gain.setTargetAtTime(
-        (ersActive ? 0.045 : mgukActive ? 0.015 : 0) * camMgukMult,
+        (ersActive && hasHybridMguk ? 0.045 : mgukActive ? 0.015 : 0) * camMgukMult,
         t,
         0.04
       );
@@ -1238,23 +1397,34 @@ export class F1AudioEngine {
     const chBoost = this.loopChannels.ersBoost;
     if (chBoost) {
       chBoost.source.playbackRate.setTargetAtTime(0.92 + clampedRpm * 0.35, t, 0.04);
-      chBoost.gain.gain.setTargetAtTime(ersActive ? 0.22 : 0, t, 0.04);
+      chBoost.gain.gain.setTargetAtTime(ersActive ? 0.20 : 0, t, 0.04);
     }
 
     const chWind = this.loopChannels.aeroWind;
     const speedNorm = Math.min(1, absSpeed / 92);
+    const drsWindBoost = drsActive ? 1.24 : 1.0;
     if (chWind) {
-      chWind.source.playbackRate.setTargetAtTime(0.75 + speedNorm * 0.65, t, 0.04);
-      chWind.gain.gain.setTargetAtTime(Math.pow(speedNorm, 1.7) * 0.32 * camWindMult, t, 0.04);
+      chWind.source.playbackRate.setTargetAtTime(
+        (0.75 + speedNorm * 0.65) * (drsActive ? 1.12 : 1.0),
+        t,
+        0.04
+      );
+      chWind.gain.gain.setTargetAtTime(
+        Math.pow(speedNorm, 1.7) * 0.32 * camWindMult * drsWindBoost,
+        t,
+        0.04
+      );
     }
 
-    // Carbon-carbon brake rotor whistle when braking hard into hairpins with hot discs
+    // Carbon-carbon brake rotor whistle when braking hard into hairpins with hot discs (filter tracks oscillator!)
     if (this.brakeSquealOsc && this.brakeSquealGain) {
       const brakeWhistleActive = brake > 0.25 && absSpeed > 15 && brakeGlow > 0.16;
       const whistleVol = brakeWhistleActive
         ? Math.min(0.052, brake * brakeGlow * Math.min(1, absSpeed / 45) * 0.068)
         : 0;
-      this.brakeSquealOsc.frequency.setTargetAtTime(2850 + speedNorm * 780, t, 0.04);
+      const squealHz = 2850 + speedNorm * 780;
+      this.brakeSquealOsc.frequency.setTargetAtTime(squealHz, t, 0.04);
+      this.brakeFilter?.frequency.setTargetAtTime(squealHz, t, 0.04);
       this.brakeSquealGain.gain.setTargetAtTime(whistleVol, t, 0.03);
     }
 
@@ -1266,13 +1436,17 @@ export class F1AudioEngine {
     const leftKerb = ws ? ws[0] === 'kerb' || ws[2] === 'kerb' : false;
     const rightKerb = ws ? ws[1] === 'kerb' || ws[3] === 'kerb' : false;
     const anyKerb = surface === 'kerb' || leftKerb || rightKerb;
+    const anyGravel =
+      surface === 'gravel' || (ws ? ws.some((s) => s === 'gravel') : false);
+    const anyGrass =
+      surface === 'grass' || (ws ? ws.some((s) => s === 'grass') : false);
 
     if (anyKerb && absSpeed > 10) {
       const pulseInterval = Math.max(0.046, 0.14 - (absSpeed / 95) * 0.085);
       if (t - this.lastKerbPulseTime >= pulseInterval) {
         this.lastKerbPulseTime = t;
         const kerbPan = leftKerb && !rightKerb ? -0.72 : rightKerb && !leftKerb ? 0.72 : 0;
-        const kerbScale = surface === 'kerb' ? 1.0 : 0.74;
+        const kerbScale = surface === 'kerb' ? 1.0 : 0.76;
         this.playOneShot(
           'kerbHit',
           Math.min(0.46, (0.18 + speedFactor * 0.26) * kerbScale),
@@ -1284,14 +1458,16 @@ export class F1AudioEngine {
 
     const chGravel = this.loopChannels.gravelLoop;
     if (chGravel) {
-      const gravVol = surface === 'gravel' ? 0.52 * speedFactor : 0;
+      const gravScale = surface === 'gravel' ? 1.0 : 0.65;
+      const gravVol = anyGravel ? 0.52 * speedFactor * gravScale : 0;
       chGravel.source.playbackRate.setTargetAtTime(0.82 + speedFactor * 0.4, t, 0.03);
       chGravel.gain.gain.setTargetAtTime(gravVol, t, 0.03);
     }
 
     const chGrass = this.loopChannels.grassLoop;
     if (chGrass) {
-      const grassVol = surface === 'grass' ? 0.44 * speedFactor : 0;
+      const grassScale = surface === 'grass' ? 1.0 : 0.65;
+      const grassVol = anyGrass ? 0.44 * speedFactor * grassScale : 0;
       chGrass.source.playbackRate.setTargetAtTime(0.85 + speedFactor * 0.35, t, 0.03);
       chGrass.gain.gain.setTargetAtTime(grassVol, t, 0.03);
     }
@@ -1301,13 +1477,13 @@ export class F1AudioEngine {
       anyKerb && absSpeed > 8
         ? (0.09 + 0.08 * Math.abs(Math.sin(t * absSpeed * 1.45))) * (surface === 'kerb' ? 1 : 0.65)
         : 0;
-    const fallbackGravel = !chGravel && surface === 'gravel' ? 0.24 : 0;
-    const fallbackGrass = !chGrass && surface === 'grass' ? 0.17 : 0;
-    const fallbackWind = !chWind ? Math.pow(speedNorm, 1.8) * 0.075 * camWindMult : 0;
+    const fallbackGravel = !chGravel && anyGravel ? 0.24 : 0;
+    const fallbackGrass = !chGrass && anyGrass ? 0.17 : 0;
+    const fallbackWind = !chWind ? Math.pow(speedNorm, 1.8) * 0.075 * camWindMult * drsWindBoost : 0;
 
     const surfVol = (kerbPulse + fallbackGravel + fallbackGrass) * speedFactor + fallbackWind;
     const surfFreq =
-      anyKerb ? 165 : surface === 'gravel' ? 440 : surface === 'grass' ? 310 : 620;
+      anyKerb ? 165 : anyGravel ? 440 : anyGrass ? 310 : 620;
     this.surfaceFilter.frequency.setTargetAtTime(surfFreq, t, 0.03);
     this.surfaceGain.gain.setTargetAtTime(surfVol, t, 0.03);
 
@@ -1379,6 +1555,9 @@ export class F1AudioEngine {
     if (!this.ctx || !this.masterGain || this.muted || strength <= 0.05) return;
     try {
       const t = this.ctx.currentTime;
+      // Cooldown prevents stacking multiple crash WAVs on the same frame when wall + wing + wheel detach simultaneously
+      if (t - this.lastImpactTime < 0.09) return;
+      this.lastImpactTime = t;
       const clamped = Math.min(1, Math.max(0.08, strength));
 
       // Layer 1: Real downloaded crash WAV sample (light / heavy / extreme + crash tire screech)
@@ -1438,6 +1617,109 @@ export class F1AudioEngine {
       osc.start(t);
       osc.stop(t + 0.38);
     });
+  }
+
+  /**
+   * Authentic F1 Race Engineer walkie-talkie two-tone VHF squelch + bandpass static click.
+   */
+  public playRadioSquelch(open = true): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    try {
+      const t = this.ctx.currentTime;
+      const f1 = open ? 1320 : 1568;
+      const f2 = open ? 1760 : 1175;
+
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f1, t);
+      osc.frequency.setValueAtTime(f2, t + 0.052);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.14, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.115);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.13);
+
+      if (this.noiseBuffer) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.noiseBuffer;
+        const bp = this.ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = 2150;
+        bp.Q.value = 2.6;
+        const ng = this.ctx.createGain();
+        ng.gain.setValueAtTime(0.085, t);
+        ng.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+        src.connect(bp);
+        bp.connect(ng);
+        ng.connect(this.masterGain);
+        src.start(t);
+        src.stop(t + 0.1);
+      }
+    } catch {
+      // Ignore transient WebAudio scheduling errors
+    }
+  }
+
+  /**
+   * Rapid stereo-panned pneumatic Paoli wheel-gun impact wrench bursts during a 2.4s F1 pit stop!
+   */
+  public playPitStopWheelGuns(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    try {
+      const baseT = this.ctx.currentTime;
+      // Unfasten wheel nuts (0.12s..0.75s) + fasten fresh wheel nuts (1.25s..1.95s) panned L/R
+      const bursts: Array<[number, number, number]> = [
+        [0.12, -0.75, 1680],
+        [0.24, 0.75, 1740],
+        [0.42, -0.55, 1620],
+        [0.54, 0.55, 1790],
+        [1.26, -0.75, 1960],
+        [1.38, 0.75, 2040],
+        [1.56, -0.55, 1920],
+        [1.68, 0.55, 2110],
+      ];
+      for (const [offsetSec, pan, freq] of bursts) {
+        const t = baseT + offsetSec;
+        const osc = this.ctx.createOscillator();
+        const mod = this.ctx.createOscillator();
+        const modGain = this.ctx.createGain();
+        const g = this.ctx.createGain();
+
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(freq, t);
+        osc.frequency.exponentialRampToValueAtTime(freq * 1.24, t + 0.22);
+
+        // Rapid pneumatic hammer rattle modulation (~38 Hz)
+        mod.type = 'square';
+        mod.frequency.setValueAtTime(38, t);
+        modGain.gain.setValueAtTime(420, t);
+        mod.connect(modGain);
+        modGain.connect(osc.frequency);
+
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.14, t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+
+        osc.connect(g);
+        if (typeof this.ctx.createStereoPanner === 'function') {
+          const panner = this.ctx.createStereoPanner();
+          panner.pan.setValueAtTime(pan, t);
+          g.connect(panner);
+          panner.connect(this.masterGain);
+        } else {
+          g.connect(this.masterGain);
+        }
+        mod.start(t);
+        osc.start(t);
+        mod.stop(t + 0.26);
+        osc.stop(t + 0.26);
+      }
+    } catch {
+      // Ignore transient WebAudio scheduling errors
+    }
   }
 
   public dispose(): void {

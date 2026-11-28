@@ -10,17 +10,66 @@ import {
   type TrackData,
 } from './track';
 
-export type TireCompound = 'soft' | 'medium' | 'hard';
+export type TireCompound = 'soft' | 'medium' | 'hard' | 'inter' | 'wet';
 export type TireHealthStatus = 'OPTIMAL' | 'GOOD' | 'WORN' | 'CRITICAL';
+export type WeatherCondition = 'dry' | 'damp' | 'rain';
+export type AssistPresetId = 'off' | 'sport' | 'full';
+
+export interface WeatherSpec {
+  id: WeatherCondition;
+  label: string;
+  shortLabel: string;
+  wetness: number;
+  ambientTempC: number;
+  drsAllowed: boolean;
+}
+
+export const WEATHER_SPECS: Record<WeatherCondition, WeatherSpec> = {
+  dry: {
+    id: 'dry',
+    label: 'Dry',
+    shortLabel: 'DRY',
+    wetness: 0.0,
+    ambientTempC: 26,
+    drsAllowed: true,
+  },
+  damp: {
+    id: 'damp',
+    label: 'Damp',
+    shortLabel: 'DAMP',
+    wetness: 0.48,
+    ambientTempC: 17,
+    drsAllowed: false,
+  },
+  rain: {
+    id: 'rain',
+    label: 'Heavy Rain',
+    shortLabel: 'WET',
+    wetness: 0.92,
+    ambientTempC: 13,
+    drsAllowed: false,
+  },
+};
+
+export const WEATHER_LIST: WeatherSpec[] = [
+  WEATHER_SPECS.dry,
+  WEATHER_SPECS.damp,
+  WEATHER_SPECS.rain,
+];
+
+export function getWeatherWetness(weather: WeatherCondition): number {
+  return WEATHER_SPECS[weather]?.wetness ?? 0;
+}
 
 export interface TireCompoundSpec {
   id: TireCompound;
   label: string;
-  shortCode: 'S' | 'M' | 'H';
-  badge: 'S' | 'M' | 'H';
+  shortCode: 'S' | 'M' | 'H' | 'I' | 'W';
+  badge: 'S' | 'M' | 'H' | 'I' | 'W';
   colorHex: string;
   gripMult: number;
   wearMult: number;
+  isWetTire: boolean;
 }
 
 export const TIRE_COMPOUNDS: Record<TireCompound, TireCompoundSpec> = {
@@ -32,6 +81,7 @@ export const TIRE_COMPOUNDS: Record<TireCompound, TireCompoundSpec> = {
     colorHex: '#ef4444',
     gripMult: 1.06,
     wearMult: 1.28,
+    isWetTire: false,
   },
   medium: {
     id: 'medium',
@@ -41,6 +91,7 @@ export const TIRE_COMPOUNDS: Record<TireCompound, TireCompoundSpec> = {
     colorHex: '#facc15',
     gripMult: 1.01,
     wearMult: 1.0,
+    isWetTire: false,
   },
   hard: {
     id: 'hard',
@@ -50,6 +101,27 @@ export const TIRE_COMPOUNDS: Record<TireCompound, TireCompoundSpec> = {
     colorHex: '#f8fafc',
     gripMult: 0.97,
     wearMult: 0.74,
+    isWetTire: false,
+  },
+  inter: {
+    id: 'inter',
+    label: 'Inter',
+    shortCode: 'I',
+    badge: 'I',
+    colorHex: '#22c55e',
+    gripMult: 0.91,
+    wearMult: 1.12,
+    isWetTire: true,
+  },
+  wet: {
+    id: 'wet',
+    label: 'Wet',
+    shortCode: 'W',
+    badge: 'W',
+    colorHex: '#0ea5e9',
+    gripMult: 0.85,
+    wearMult: 1.04,
+    isWetTire: true,
   },
 };
 
@@ -57,7 +129,14 @@ export const TIRE_COMPOUND_LIST: TireCompoundSpec[] = [
   TIRE_COMPOUNDS.soft,
   TIRE_COMPOUNDS.medium,
   TIRE_COMPOUNDS.hard,
+  TIRE_COMPOUNDS.inter,
+  TIRE_COMPOUNDS.wet,
 ];
+
+export function nextTireCompound(current: TireCompound): TireCompound {
+  const idx = TIRE_COMPOUND_LIST.findIndex((c) => c.id === current);
+  return TIRE_COMPOUND_LIST[(idx + 1) % TIRE_COMPOUND_LIST.length].id;
+}
 
 export const SURFACE_WEAR_MULTIPLIER: Record<SurfaceType, number> = {
   asphalt: 1.0,
@@ -74,7 +153,48 @@ export function getTireHealthStatus(tireHealth: number): TireHealthStatus {
 }
 
 /**
- * Pure tire wear calculation driven by lap count, surface type, speed, slip scrub, and tire compound.
+ * Authentic Pirelli dry/damp/wet crossover multiplier:
+ * - Dry (w=0): Slicks (S/M/H) = 1.0; Inter = 0.90; Full Wet = 0.82 (tread block squirm)
+ * - Damp (w~0.48): Slicks hydroplane (~0.70); Inter hits peak crossover (~1.04); Full Wet (~0.97)
+ * - Heavy Rain (w~0.92): Slicks skate on standing water (~0.46); Inter saturates (~0.84); Full Wet evacuates water (~1.06)
+ * - Painted kerbs become treacherous in the wet, while off-line asphalt ("wet line") retains slightly higher grip than polished rubber apexes.
+ */
+export function computeWetTireGripMultiplier(
+  compound: TireCompound,
+  trackWetness: number,
+  surface: SurfaceType = 'asphalt',
+  absLateralRatio = 0
+): number {
+  const w = Math.max(0, Math.min(1, trackWetness));
+  let mult = 1.0;
+  if (compound === 'inter') {
+    // Bell-shaped peak around w = 0.48 (changeable / damp crossover)
+    const dampBell = Math.exp(-Math.pow((w - 0.48) / 0.34, 2));
+    mult = 0.86 + 0.19 * dampBell - Math.max(0, w - 0.68) * 0.32;
+  } else if (compound === 'wet') {
+    // Ramps monotonically with standing water depth; squirms on bone-dry asphalt
+    mult = 0.82 + 0.26 * Math.pow(w, 0.85);
+  } else {
+    // Dry slicks (S/M/H): catastrophic aquaplaning once standing water builds
+    if (w > 0.02) {
+      mult = Math.max(0.44, 1.0 - 0.56 * Math.pow(w, 1.08));
+    }
+  }
+
+  // Painted FIA kerbs become ice-slick when wet
+  if (surface === 'kerb' && w > 0.12) {
+    mult *= 1.0 - 0.32 * w;
+  } else if (surface === 'asphalt' && w > 0.35 && absLateralRatio > 0.42) {
+    // Real F1 "Wet Line" effect: un-rubbered outer asphalt has more macro-texture grip than polished dry apexes
+    mult += Math.min(0.04, (absLateralRatio - 0.42) * 0.08 * w);
+  }
+
+  return Math.max(0.35, Math.min(1.12, mult));
+}
+
+/**
+ * Pure tire wear calculation driven by lap count, surface type, speed, slip scrub, tire compound, and track wetness.
+ * Grooved Inter/Wet compounds overheat and shred rapidly if run on a dry circuit!
  * Returns updated tireHealth clamped in [0, 100].
  */
 export function computeTireWearStep(
@@ -84,7 +204,8 @@ export function computeTireWearStep(
   speedMs: number,
   slipRatio: number,
   compound: TireCompound,
-  dt: number
+  dt: number,
+  trackWetness = 0
 ): number {
   const absSpeed = Math.abs(speedMs);
   if (absSpeed < 1.0 || dt <= 0) {
@@ -96,8 +217,20 @@ export function computeTireWearStep(
   const speedFactor = Math.min(1.45, absSpeed / 58);
   const slipFactor = 1 + Math.min(1, Math.max(0, slipRatio)) * 2.2;
 
+  const w = Math.max(0, Math.min(1, trackWetness));
+  let wetWearMult = 1.0;
+  if (compound === 'inter') {
+    wetWearMult = w < 0.22 ? 2.35 - w * 4.5 : 0.88;
+  } else if (compound === 'wet') {
+    wetWearMult = w < 0.45 ? 3.15 - w * 4.2 : 0.84;
+  } else if (w > 0.25) {
+    // Cooler wet asphalt reduces thermal abrasion on slicks slightly (offset by higher slipRatio when sliding)
+    wetWearMult = 1.0 - 0.22 * w;
+  }
+
   // Base wear rate (~0.24% per second at racing speed on asphalt in Lap 1; much higher on gravel/kerbs & later laps)
-  const wearDelta = 0.24 * speedFactor * slipFactor * surfMult * lapMult * compMult * dt;
+  const wearDelta =
+    0.24 * speedFactor * slipFactor * surfMult * lapMult * compMult * wetWearMult * dt;
   return Math.max(0, Math.min(100, currentHealth - wearDelta));
 }
 
@@ -308,6 +441,9 @@ export interface ControlInputs {
   currentLap?: number; // 1-based lap count for tire wear scaling
   assists?: Partial<DrivingAssists>;
   brakeBias?: number; // 0.50..0.64 front brake bias override (default 0.56)
+  trackWetness?: number; // 0 (bone dry) .. 1 (heavy standing water)
+  pitRequested?: boolean; // True when driver arms "BOX THIS LAP"
+  nextPitCompound?: TireCompound; // Tire compound to fit at the next pit stop
 }
 
 export interface CarPhysicsState {
@@ -339,6 +475,7 @@ export interface CarPhysicsState {
   tireCompound: TireCompound;
   tireHealth: number; // 0..100 percentage remaining
   tireStatus: TireHealthStatus;
+  flatSpot: number; // 0..1 front-tire flat-spot vibration severity from heavy lockups (cleared on pit stop)
   brakeGlow: number; // 0..1 carbon brake rotor thermal glow
   bottoming: number; // 0..1 floor plank bottoming intensity for titanium sparks
   slipstreamActive: boolean;
@@ -355,8 +492,16 @@ export interface CarPhysicsState {
   rpmNorm: number; // 0..1 engine RPM bar
   ersBattery: number; // 0..100
   ersActive: boolean;
+  ersHarvesting: boolean; // True when MGU-K is actively regenerating energy under braking/lift-off
   inDrsZone: boolean;
   drsActive: boolean;
+  inPitLane: boolean; // True when driving inside the paved pit-lane corridor
+  pitLimiterActive: boolean; // True when FIA 80 km/h pit speed limiter is active
+  pitStopTimer: number; // Remaining stationary service duration in pit box (sec)
+  pitBoxServicedThisPass: boolean;
+  pitStopsCompleted: number;
+  pitStopJustStarted: boolean;
+  pitStopJustCompleted: boolean;
   surface: SurfaceType;
   wheels: [WheelTelemetry, WheelTelemetry, WheelTelemetry, WheelTelemetry]; // [FL, FR, RL, RR]
   substepAccum: number; // Fixed-timestep 240Hz physics accumulator (sec)
@@ -442,6 +587,7 @@ export function createInitialCarState(
     tireCompound,
     tireHealth: 100,
     tireStatus: 'OPTIMAL',
+    flatSpot: 0,
     brakeGlow: 0,
     bottoming: 0,
     slipstreamActive: false,
@@ -458,8 +604,16 @@ export function createInitialCarState(
     rpmNorm: 0.22,
     ersBattery: 100,
     ersActive: false,
+    ersHarvesting: false,
     inDrsZone: false,
     drsActive: false,
+    inPitLane: false,
+    pitLimiterActive: false,
+    pitStopTimer: 0,
+    pitBoxServicedThisPass: false,
+    pitStopsCompleted: 0,
+    pitStopJustStarted: false,
+    pitStopJustCompleted: false,
     surface: 'asphalt',
     wheels: [
       createInitialWheelTelemetry(staticFrontN),
@@ -663,11 +817,13 @@ export function stepCarPhysics(
   const spec = SERIES_PHYSICS[series];
   const isAi = options?.isAi === true;
   const maxSubsteps = options?.maxSubsteps ?? 8;
-  const throttle = state.retired ? 0 : Math.max(0, Math.min(1, inputs.throttle));
-  const brake = state.retired ? 1 : Math.max(0, Math.min(1, inputs.brake));
-  const steerInput = state.retired ? 0 : Math.max(-1, Math.min(1, inputs.steer));
+  const rawThrottle = state.retired ? 0 : Math.max(0, Math.min(1, inputs.throttle));
+  const rawBrake = state.retired ? 1 : Math.max(0, Math.min(1, inputs.brake));
+  const rawSteerInput = state.retired ? 0 : Math.max(-1, Math.min(1, inputs.steer));
   const slipstream = state.retired ? 0 : Math.max(0, Math.min(1, inputs.slipstreamFactor ?? 0));
   const currentLap = Math.max(1, inputs.currentLap ?? 1);
+  const trackWetness = Math.max(0, Math.min(1, inputs.trackWetness ?? 0));
+  const pitRequested = inputs.pitRequested === true;
   const tcAssist = Math.max(
     0,
     Math.min(1, inputs.assists?.tractionControl ?? options?.assists?.tractionControl ?? 0)
@@ -686,12 +842,14 @@ export function stepCarPhysics(
 
   state.wallImpact = 0;
   state.wallScrape = 0;
+  state.pitStopJustStarted = false;
+  state.pitStopJustCompleted = false;
 
   if (!canMove) {
     state.vx = 0;
     state.vz = 0;
     state.yawRate = 0;
-    state.steerFiltered = steerInput;
+    state.steerFiltered = rawSteerInput;
     state.speedMs = 0;
     state.totalSpeedMs = 0;
     state.aLong = 0;
@@ -705,16 +863,17 @@ export function stepCarPhysics(
     state.bottoming = 0;
     state.slipstreamActive = false;
     state.ersActive = false;
+    state.ersHarvesting = false;
     state.drsActive = false;
     state.downforceN = 0;
     state.rideHeightMm = series === 'f1' ? 34 : series === 'f2' ? 38 : 44;
     state.bankAngleRad = 0;
     state.gear = 1;
-    const targetRpm = 0.2 + throttle * 0.78;
+    const targetRpm = 0.2 + rawThrottle * 0.78;
     state.rpmNorm += (targetRpm - state.rpmNorm) * Math.min(1, dt * 10);
-    state.revLimiterActive = state.rpmNorm > 0.95 && throttle > 0.85;
-    state.engineLoad = throttle;
-    const targetVisSteer = -steerInput * 0.34;
+    state.revLimiterActive = state.rpmNorm > 0.95 && rawThrottle > 0.85;
+    state.engineLoad = rawThrottle;
+    const targetVisSteer = -rawSteerInput * 0.34;
     state.steerAngle += (targetVisSteer - state.steerAngle) * Math.min(1, dt * 12);
     const totalWeightN = (spec.massKg + state.fuelKg) * 9.81;
     for (let w = 0; w < 4; w++) {
@@ -762,8 +921,16 @@ export function stepCarPhysics(
   const halfTrackFront = series === 'f4' ? 0.78 : 0.92;
   const halfTrackRear = series === 'f4' ? 0.76 : 0.9;
   const baseRideHeightMm = series === 'f1' ? 34 : series === 'f2' ? 38 : series === 'f3' ? 42 : 48;
+  const pitEntryU = track.pitEntryU ?? 0.945;
+  const pitExitU = track.pitExitU ?? 0.055;
+  const pitLaneLat = track.barrierOffset + 4.9;
+  const PIT_LIMIT_SPEED_MS = 22.22; // FIA 80 km/h pit lane speed limit
 
   for (let step = 0; step < substeps; step++) {
+    let throttle = rawThrottle;
+    let brake = rawBrake;
+    let steerInput = rawSteerInput;
+
     state.impactJolt = Math.max(0, state.impactJolt - h * 3.8);
     if (state.retired) {
       state.retiredTimer += h;
@@ -775,6 +942,114 @@ export function stepCarPhysics(
       state.downshiftBlipTimer = Math.max(0, state.downshiftBlipTimer - h);
     }
 
+    // Chassis center track lookup first so pit-lane corridor & wetness rules have exact (u, lateral)
+    const surf = getSurfaceAtInto(state.x, state.z, state.trackIdx, track, scratchSurf);
+    state.trackIdx = surf.idx;
+    const sA = surf.sample;
+    const dAlong = (state.x - sA.x) * sA.tx + (state.z - sA.z) * sA.tz;
+    const segFrac = dAlong * invSegLen;
+    state.u = wrapU((surf.idx + segFrac) * invNSeg);
+
+    // ---- LIVE FIA PIT LANE ENTRY, 80 KM/H SPEED LIMITER & 2.4s PIT BOX STOP ----
+    if (!state.inPitLane && !state.retired) {
+      const inEntryGate = state.u >= pitEntryU - 0.006 && state.u <= 0.982;
+      if (
+        inEntryGate &&
+        (surf.lateral > track.halfWidth + 0.75 || (pitRequested && surf.lateral > -2.6))
+      ) {
+        state.inPitLane = true;
+        state.pitBoxServicedThisPass = false;
+      }
+    }
+
+    if (state.inPitLane && !state.retired) {
+      state.pitLimiterActive = true;
+      // Exit merge back onto main straight past pitExitU
+      if (state.u > pitExitU + 0.012 && state.u < 0.5) {
+        state.inPitLane = false;
+        state.pitLimiterActive = false;
+      } else if (state.pitStopTimer > 0) {
+        // Stationary 2.4-second F1 pit crew service in team pit box!
+        state.pitStopTimer = Math.max(0, state.pitStopTimer - h);
+        state.vx = 0;
+        state.vz = 0;
+        state.yawRate = 0;
+        state.speedMs = 0;
+        state.totalSpeedMs = 0;
+        state.gear = 1;
+        const idleRev = 0.28 + rawThrottle * 0.45;
+        state.rpmNorm += (idleRev - state.rpmNorm) * Math.min(1, h * 12);
+        state.revLimiterActive = false;
+        state.drsActive = false;
+        state.ersActive = false;
+        state.ersHarvesting = false;
+        state.surface = 'asphalt';
+        state.lateralOffset = surf.lateral;
+        if (state.pitStopTimer === 0) {
+          if (inputs.nextPitCompound) {
+            state.tireCompound = inputs.nextPitCompound;
+          }
+          state.tireHealth = 100;
+          state.tireStatus = 'OPTIMAL';
+          state.flatSpot = 0;
+          state.tireTemp = 0.76; // Warm out of FIA tire blankets
+          state.frontWingDamage = 0;
+          state.frontWingDetached = false;
+          state.floorDamage = Math.max(0, state.floorDamage - 0.5);
+          state.damage = Math.max(0, state.damage - 45);
+          state.suspensionBias *= 0.2;
+          state.pitStopsCompleted += 1;
+          state.pitStopJustCompleted = true;
+        }
+        continue;
+      } else {
+        // Guide smoothly along the paved 3D pit lane ribbon -> pit box (u ~ 0.012) -> pit exit merge
+        const inExitMerge = state.u >= 0.032 && state.u <= pitExitU + 0.015;
+        const targetPitLat = inExitMerge ? track.halfWidth * 0.55 : pitLaneLat;
+        const lookPitIdx = (surf.idx + 3) % nSeg;
+        const psLook = track.samples[lookPitIdx];
+        const goalPitX = psLook.x + psLook.rx * targetPitLat;
+        const goalPitZ = psLook.z + psLook.rz * targetPitLat;
+        const desiredPitHeading = Math.atan2(goalPitX - state.x, goalPitZ - state.z);
+        let hErr = desiredPitHeading - state.heading;
+        while (hErr > Math.PI) hErr -= Math.PI * 2;
+        while (hErr < -Math.PI) hErr += Math.PI * 2;
+        steerInput = Math.max(-1, Math.min(1, -hErr * 3.4));
+
+        // Decelerate smoothly into the team pit box around u = 0.012 if not yet serviced
+        if (!state.pitBoxServicedThisPass) {
+          const distToBoxU = state.u > 0.5 ? 1.0 - state.u + 0.012 : 0.012 - state.u;
+          const distToBoxM = distToBoxU * track.trackLength;
+          if (distToBoxM <= 2.4 && Math.abs(surf.lateral - pitLaneLat) < 3.6) {
+            state.pitStopTimer = 2.4;
+            state.pitBoxServicedThisPass = true;
+            state.pitStopJustStarted = true;
+            state.vx = 0;
+            state.vz = 0;
+            continue;
+          } else if (distToBoxM > 0 && distToBoxM < 34) {
+            const targetApproachSpd = Math.max(4.5, Math.sqrt(2 * 16.0 * Math.max(0, distToBoxM - 1.2)));
+            const curFwd = state.vx * Math.sin(state.heading) + state.vz * Math.cos(state.heading);
+            if (curFwd > targetApproachSpd) {
+              throttle = 0;
+              brake = Math.min(1, (curFwd - targetApproachSpd) * 0.22 + 0.25);
+            } else {
+              throttle = Math.max(throttle, 0.45);
+              brake = 0;
+            }
+          } else {
+            throttle = Math.max(throttle, 0.65);
+          }
+        } else {
+          // Accelerate cleanly down pit exit at 80 km/h
+          throttle = Math.max(throttle, 0.78);
+          brake = 0;
+        }
+      }
+    } else {
+      state.pitLimiterActive = false;
+    }
+
     const fx = Math.sin(state.heading);
     const fz = Math.cos(state.heading);
     const rx = -fz;
@@ -784,32 +1059,55 @@ export function stepCarPhysics(
     let vRight = state.vx * rx + state.vz * rz;
     const absCurrentSpeed = Math.abs(vForward);
 
+    // Enforce FIA 80 km/h (22.22 m/s) Pit Lane Speed Limiter
+    if (state.pitLimiterActive && vForward > PIT_LIMIT_SPEED_MS) {
+      throttle = 0;
+      if (vForward > PIT_LIMIT_SPEED_MS + 1.2) {
+        brake = Math.max(brake, Math.min(1, (vForward - PIT_LIMIT_SPEED_MS) * 0.18));
+      }
+    }
+
     // ERS / MGU-K Override state update (scaled by series regen & deployment characteristics)
     const wantsErs =
-      !state.retired && inputs.ers && throttle > 0.2 && vForward > 5 && state.ersBattery > 1.5;
+      !state.retired &&
+      !state.inPitLane &&
+      inputs.ers &&
+      throttle > 0.2 &&
+      vForward > 5 &&
+      state.ersBattery > 1.5;
     state.ersActive = wantsErs;
     if (wantsErs) {
       state.ersBattery = Math.max(0, state.ersBattery - h * 12.5);
+      state.ersHarvesting = false;
     } else if (!state.retired) {
-      const regenRate =
-        brake > 0.2 && vForward > 12
-          ? 10.2 * brake * spec.ersRegenMult
-          : 2.0 * spec.ersRegenMult;
+      const isBrakingHarvest = brake > 0.2 && vForward > 12;
+      const isLiftHarvest = throttle < 0.08 && vForward > 28;
+      const regenRate = isBrakingHarvest
+        ? 10.2 * brake * spec.ersRegenMult
+        : 2.0 * spec.ersRegenMult;
+      state.ersHarvesting = (isBrakingHarvest || isLiftHarvest) && state.ersBattery < 99.5 && series === 'f1';
       state.ersBattery = Math.min(100, state.ersBattery + h * regenRate);
+    } else {
+      state.ersHarvesting = false;
     }
 
-    state.slipstreamActive = !state.retired && slipstream > 0.14 && vForward > 25;
+    state.slipstreamActive = !state.retired && !state.inPitLane && slipstream > 0.14 && vForward > 25;
 
-    // Tire temperature warms through high-load cornering/braking toward optimal 0.75..0.86 window
+    // Tire temperature: water spray cools slicks below window in rain, whereas grooved wet tires overheat on dry asphalt!
+    const isGroovedWet = TIRE_COMPOUNDS[state.tireCompound]?.isWetTire === true;
+    const dryGrooveOverheat = isGroovedWet && trackWetness < 0.25 ? (0.25 - trackWetness) * 0.42 : 0;
     const workHeat =
       (Math.abs(state.aLat) / 28 +
         brake * 0.45 +
         state.slipRatio * 0.8 +
         state.brakeLockup * 0.65 +
         absCurrentSpeed / 140) *
-      0.11;
-    const ambientCool = (state.tireTemp - 0.58) * 0.045;
-    state.tireTemp = Math.max(0.45, Math.min(1.0, state.tireTemp + (workHeat - ambientCool) * h));
+        0.11 +
+      dryGrooveOverheat * (absCurrentSpeed / 65);
+    const ambientEquil = isGroovedWet ? 0.66 - trackWetness * 0.08 : 0.58 - trackWetness * 0.13;
+    const waterSprayCool = trackWetness * (0.025 + (absCurrentSpeed / 95) * 0.045);
+    const ambientCool = (state.tireTemp - ambientEquil) * (0.045 + waterSprayCool);
+    state.tireTemp = Math.max(0.42, Math.min(1.0, state.tireTemp + (workHeat - ambientCool) * h));
     const tireThermalMult =
       state.tireTemp < 0.65
         ? 0.92 + (state.tireTemp - 0.45) * 0.4
@@ -851,19 +1149,11 @@ export function stepCarPhysics(
     state.steerFiltered +=
       (effectiveSteerInput - state.steerFiltered) * Math.min(1, h * steerResponseRate);
 
-    // Chassis center track lookup
-    const surf = getSurfaceAtInto(state.x, state.z, state.trackIdx, track, scratchSurf);
-    state.trackIdx = surf.idx;
-    state.surface = surf.surface;
+    state.surface = state.inPitLane ? 'asphalt' : surf.surface;
     state.lateralOffset = surf.lateral;
 
-    const sA = surf.sample;
-    const dAlong = (state.x - sA.x) * sA.tx + (state.z - sA.z) * sA.tz;
-    const segFrac = dAlong * invSegLen;
-    state.u = wrapU((surf.idx + segFrac) * invNSeg);
-
     // Track lateral banking angle (rad; >0 right side higher, <0 left side higher)
-    const bankRad = getSampleBankRad(track, surf.idx, segFrac);
+    const bankRad = state.inPitLane ? 0 : getSampleBankRad(track, surf.idx, segFrac);
     state.bankAngleRad = bankRad;
 
     // Per-wheel contact patch surface lookup:
@@ -872,7 +1162,12 @@ export function stepCarPhysics(
     let surfFR: SurfaceType;
     let surfRL: SurfaceType;
     let surfRR: SurfaceType;
-    if (!isAi) {
+    if (state.inPitLane) {
+      surfFL = 'asphalt';
+      surfFR = 'asphalt';
+      surfRL = 'asphalt';
+      surfRR = 'asphalt';
+    } else if (!isAi) {
       const flX = state.x + fx * halfWheelbase - rx * halfTrackFront;
       const flZ = state.z + fz * halfWheelbase - rz * halfTrackFront;
       const frX = state.x + fx * halfWheelbase + rx * halfTrackFront;
@@ -898,13 +1193,21 @@ export function stepCarPhysics(
       surfRR = classifyLateralSurface(Math.abs(surf.lateral - dLatFwd + dLatRear), track);
     }
 
+    const absLatRatio = Math.min(1, Math.abs(surf.lateral) / Math.max(1, track.halfWidth));
+    const wetGripMult = computeWetTireGripMultiplier(
+      state.tireCompound,
+      trackWetness,
+      state.surface,
+      absLatRatio
+    );
+
     const gFL = surfaceGripFactor(surfFL);
     const gFR = surfaceGripFactor(surfFR);
     const gRL = surfaceGripFactor(surfRL);
     const gRR = surfaceGripFactor(surfRR);
     const frontSurfaceGrip = 0.5 * (gFL + gFR);
     const rearSurfaceGrip = 0.5 * (gRL + gRR);
-    const surfaceGripMult = 0.48 * frontSurfaceGrip + 0.52 * rearSurfaceGrip;
+    const surfaceGripMult = (0.48 * frontSurfaceGrip + 0.52 * rearSurfaceGrip) * wetGripMult;
     const surfaceDrag =
       0.25 *
       (surfaceDragFactor(surfFL) +
@@ -912,7 +1215,10 @@ export function stepCarPhysics(
         surfaceDragFactor(surfRL) +
         surfaceDragFactor(surfRR));
 
-    state.inDrsZone = !state.retired && spec.hasDrs && isInsideDrsZone(state.u, track);
+    // FIA Sporting Regs: Race Control disables DRS when track wetness >= 0.35 or inside pit lane
+    const drsWeatherAllowed = trackWetness < 0.35 && !state.inPitLane;
+    state.inDrsZone =
+      !state.retired && spec.hasDrs && drsWeatherAllowed && isInsideDrsZone(state.u, track);
     state.drsActive =
       !state.retired &&
       state.inDrsZone &&
@@ -923,13 +1229,16 @@ export function stepCarPhysics(
       (inputs.drsRequested ?? true);
 
     const towTopBonus = slipstream * (series === 'f1' ? 5.8 : series === 'f2' ? 4.4 : 3.6);
-    const topSpeed =
+    const rawTopSpeed =
       (spec.maxSpeedMs +
         (state.drsActive ? spec.drsBonusMs : 0) +
         (state.ersActive ? spec.ersBonusMs : 0) +
         towTopBonus) *
       topSpeedDamageMult *
-      (surf.surface === 'gravel' ? 0.56 : surf.surface === 'grass' ? 0.62 : 1.0);
+      (state.surface === 'gravel' ? 0.56 : state.surface === 'grass' ? 0.62 : 1.0);
+    const topSpeed = state.pitLimiterActive
+      ? Math.min(PIT_LIMIT_SPEED_MS, rawTopSpeed)
+      : rawTopSpeed;
 
     let aLong = 0;
     const speedAbs = Math.abs(vForward);
@@ -960,12 +1269,18 @@ export function stepCarPhysics(
     );
     const latLoadUtilization = Math.min(1, Math.abs(vForward * state.yawRate) / approxMaxLat);
 
-    // Aero-bleed braking threshold + ABS modulation + front brake bias influence
+    // Aero-bleed braking threshold + ABS modulation + front brake bias + wet aquaplaning lockup sensitivity
     const aeroLockupBuffer = Math.min(0.24, rawDownforceAccel / 140);
     const biasLockShift = (state.brakeBias - 0.56) * 0.45;
+    const wetLockPenalty = Math.max(0, 1 - wetGripMult) * 0.22;
     const lockupThreshold = Math.min(
       0.94,
-      0.74 + aeroLockupBuffer * 0.35 - latLoadUtilization * 0.14 - biasLockShift + absAssist * 0.14
+      0.74 +
+        aeroLockupBuffer * 0.35 -
+        latLoadUtilization * 0.14 -
+        biasLockShift -
+        wetLockPenalty +
+        absAssist * 0.14
     );
 
     const rawLockupDemand =
@@ -975,38 +1290,47 @@ export function stepCarPhysics(
           (0.42 +
             Math.abs(state.steerFiltered) * 0.95 +
             latLoadUtilization * 0.55 +
-            (1 - frontSurfaceGrip))
+            (1 - frontSurfaceGrip * wetGripMult))
         : 0;
     state.brakeLockup = Math.max(0, Math.min(1, rawLockupDemand * (1 - absAssist * 0.88)));
 
-    // Rear power-oversteer demand scaled by category torque characteristics & Traction Control assist
+    // Rear power-oversteer demand scaled by category torque, wet traction & Traction Control assist
     const rawPowerSlip =
       throttle > 0.74 &&
       vForward > 4 &&
       vForward < 58 &&
-      (Math.abs(state.steerFiltered) > 0.34 || latLoadUtilization > 0.45)
+      (Math.abs(state.steerFiltered) > 0.34 || latLoadUtilization > 0.45 || wetGripMult < 0.78)
         ? (throttle - 0.72) *
           1.75 *
           spec.powerOversteerGain *
-          (Math.abs(state.steerFiltered) + latLoadUtilization * 0.5) *
+          (Math.abs(state.steerFiltered) + latLoadUtilization * 0.5 + Math.max(0, 0.85 - wetGripMult) * 0.6) *
           (1.28 - Math.min(0.62, vForward / 72)) *
-          (2.0 - rearSurfaceGrip * tireWearGripMult)
+          (2.0 - rearSurfaceGrip * wetGripMult * tireWearGripMult)
         : 0;
     state.powerOversteer = Math.max(0, Math.min(1, rawPowerSlip * (1 - tcAssist * 0.86)));
 
-    // Rev limiter bounce near top gear redline / peak speed
+    // Rev limiter bounce near top gear redline / peak speed OR 80 km/h pit lane limiter
+    const atPitLimit =
+      state.pitLimiterActive && !state.retired && rawThrottle > 0.25 && vForward >= PIT_LIMIT_SPEED_MS - 0.8;
     const atRedline =
-      !state.retired &&
-      throttle > 0.55 &&
-      state.gear === spec.gearCount &&
-      (state.rpmNorm >= 0.975 || speedRatio >= 0.995);
+      (!state.retired &&
+        throttle > 0.55 &&
+        state.gear === spec.gearCount &&
+        (state.rpmNorm >= 0.975 || speedRatio >= 0.995)) ||
+      atPitLimit;
     state.revLimiterActive = atRedline;
     if (atRedline) {
-      state.limiterPhase += h * 95;
+      state.limiterPhase += h * (atPitLimit ? 58 : 95);
     } else {
       state.limiterPhase = 0;
     }
-    const limiterCutMult = atRedline && Math.sin(state.limiterPhase) > 0 ? 0.52 : 1.0;
+    const limiterCutMult = atPitLimit
+      ? vForward >= PIT_LIMIT_SPEED_MS
+        ? 0.0
+        : 0.42
+      : atRedline && Math.sin(state.limiterPhase) > 0
+      ? 0.52
+      : 1.0;
 
     if (throttle > 0 && !state.retired) {
       // Category-specific torque curve: punchy low/mid-speed turbo surge on F2 vs linear NA on F4/F3
@@ -1037,7 +1361,7 @@ export function stepCarPhysics(
         towBoost *
         lowSpeedCap *
         Math.max(0.65, combinedSlipTraction) *
-        Math.min(1.06, rearSurfaceGrip * tireThermalMult * tireWearGripMult + 0.08);
+        Math.min(1.06, rearSurfaceGrip * wetGripMult * tireThermalMult * tireWearGripMult + 0.08);
     } else if (!state.retired && vForward > 3 && brake < 0.05) {
       // Authentic throttle-off engine braking + MGU-K harvest drag
       aLong -= spec.engineBraking * (0.4 + 0.6 * state.rpmNorm) * airborneFactor;
@@ -1063,18 +1387,20 @@ export function stepCarPhysics(
           airborneFactor *
           aeroBrakeBonus *
           Math.max(0.62, lockupPenalty) *
-          Math.min(1.06, frontSurfaceGrip * tireThermalMult * tireWearGripMult + 0.06);
+          Math.min(1.06, frontSurfaceGrip * wetGripMult * tireThermalMult * tireWearGripMult + 0.06);
       } else {
         aLong -= brake * 8.5 * airborneFactor;
       }
     }
 
+    const standingWaterDrag = trackWetness > 0.3 ? trackWetness * 0.00008 * vForward * Math.abs(vForward) : 0;
     const aeroDragFactor =
       (state.drsActive ? 0.8 : 1.0) *
       (1 - slipstream * 0.26) *
       (1 + damageNorm * 0.08 + floorDamageNorm * 0.06);
     const drag =
       spec.dragCoeff * aeroDragFactor * vForward * Math.abs(vForward) +
+      standingWaterDrag +
       0.022 * vForward +
       surfaceDrag * airborneFactor * Math.sign(vForward) * Math.min(1, Math.abs(vForward) / 4);
     aLong -= drag;
@@ -1127,7 +1453,8 @@ export function stepCarPhysics(
     // Tire load sensitivity: excessive lateral transfer slightly reduces net axle grip (~0.97..1.0)
     const loadBalancePenalty = 1 - Math.abs(latTransferFrac) * 0.08;
 
-    // Trail-braking front bite bonus vs front-lockup & wing-damage understeer penalty
+    // Trail-braking front bite bonus vs front-lockup, flat-spot & wing-damage understeer penalty
+    const flatSpotUndersteer = 1 - state.flatSpot * 0.06;
     const trailBrakeBite =
       state.frontLoadRatio > 0.5
         ? 1 + (state.frontLoadRatio - 0.5) * 0.88 * (1 - state.brakeLockup * 1.45)
@@ -1152,6 +1479,7 @@ export function stepCarPhysics(
         tireThermalMult *
         tireWearGripMult *
         trailBrakeBite *
+        flatSpotUndersteer *
         wingUndersteerMult *
         loadBalancePenalty *
         pacejkaMult +
@@ -1293,7 +1621,7 @@ export function stepCarPhysics(
     state.pitchAngle = Math.max(-0.32, Math.min(0.32, state.pitchAngle + state.pitchVel * h));
     state.rollAngle = Math.max(-0.36, Math.min(0.36, state.rollAngle + state.rollVel * h));
 
-    // Energy-based barrier collision & crashing physics along track perimeter
+    // Energy-based barrier collision & crashing physics along track perimeter + pit lane corridor
     const barrierIdx = nearestSampleIndex(state.x, state.z, state.trackIdx, track);
     state.trackIdx = barrierIdx;
     const bs = track.samples[barrierIdx];
@@ -1301,10 +1629,17 @@ export function stepCarPhysics(
     const dz = state.z - bs.z;
     const lat = dx * bs.rx + dz * bs.rz;
     const wallLimit = track.barrierOffset - 1.15;
+    const inOpenPitEntry = !state.inPitLane && state.u >= pitEntryU - 0.006 && state.u <= 0.982;
+    const minLatLimit =
+      state.inPitLane && (state.u > 0.984 || state.u < 0.030)
+        ? track.barrierOffset + 0.95
+        : -wallLimit;
+    const maxLatLimit =
+      state.inPitLane || inOpenPitEntry ? track.barrierOffset + 8.4 : wallLimit;
 
-    if (Math.abs(lat) > wallLimit) {
-      const sign = Math.sign(lat);
-      const excess = Math.abs(lat) - wallLimit;
+    if (lat < minLatLimit || lat > maxLatLimit) {
+      const sign = lat > maxLatLimit ? 1 : -1;
+      const excess = lat > maxLatLimit ? lat - maxLatLimit : minLatLimit - lat;
       state.x -= bs.rx * sign * excess;
       state.z -= bs.rz * sign * excess;
 
@@ -1418,26 +1753,33 @@ export function stepCarPhysics(
     const newSegFrac = wrapU(
       (barrierIdx + ((state.x - bs.x) * bs.tx + (state.z - bs.z) * bs.tz) * invSegLen) * invNSeg
     );
-    const clampedLat = Math.max(-wallLimit, Math.min(wallLimit, lat));
+    const clampedLat = Math.max(minLatLimit, Math.min(maxLatLimit, lat));
     state.y = elevationAtU(newSegFrac, track) + clampedLat * Math.sin(bankRad);
     state.u = newSegFrac;
     state.lateralOffset = clampedLat;
 
-    // Update tire wear, brake rotor heat, steering angle, gearbox, and 4-wheel telemetry per fixed substep
+    // Update tire wear, flat-spotting, brake rotor heat, steering angle, gearbox, and 4-wheel telemetry per fixed substep
     const stepFx = Math.sin(state.heading);
     const stepFz = Math.cos(state.heading);
     const stepSpeedMs = state.vx * stepFx + state.vz * stepFz;
     const stepAbsSpeed = Math.abs(stepSpeedMs);
 
     if (!state.retired) {
+      // Sustained front brake lockups on dry/damp asphalt grind a flat spot onto the tire carcass!
+      if (state.brakeLockup > 0.30 && state.surface === 'asphalt' && stepSpeedMs > 16) {
+        const flatSpotGain =
+          (state.brakeLockup - 0.30) * (stepSpeedMs / 58) * (1 - trackWetness * 0.55) * 0.55 * h;
+        state.flatSpot = Math.min(1, state.flatSpot + flatSpotGain);
+      }
       state.tireHealth = computeTireWearStep(
         state.tireHealth,
         state.surface,
         currentLap,
         stepSpeedMs,
-        slipRatio,
+        slipRatio + state.flatSpot * 0.14,
         state.tireCompound,
-        h
+        h,
+        trackWetness
       );
       state.tireStatus = getTireHealthStatus(state.tireHealth);
     }

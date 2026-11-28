@@ -315,17 +315,24 @@ function upgradeMaterialPbr(
           map: (rawMat as THREE.MeshBasicMaterial).map ?? null,
         });
 
+  // Exclude 'street_lamp_01' cast-iron pole material while matching bulbs/glass and stadium 'pylon' floodlight heads
   const isLightEmissive =
-    matName.includes('light') ||
-    matName.includes('lamp') ||
-    matName.includes('bulb') ||
-    matName.includes('glow') ||
-    matName.includes('emiss');
+    matName !== 'street_lamp_01' &&
+    (matName.includes('light') ||
+      matName.includes('bulb') ||
+      matName.includes('glow') ||
+      matName.includes('emiss') ||
+      matName.includes('street_lamp_01_glass') ||
+      (category === 'lamp' && matName === 'pylon'));
   const isWindowEmissive =
     !isLightEmissive &&
     (matName.includes('window') ||
       matName.includes('glass') ||
-      (category === 'building' && (matName.includes('blue') || matName.includes('cyan'))));
+      (category === 'building' &&
+        (matName.includes('blue') ||
+          matName.includes('cyan') ||
+          matName.includes('yellow') ||
+          matName === 'colormap')));
   const isFoliage =
     category === 'foliage' &&
     !matName.includes('bark') &&

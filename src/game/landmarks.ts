@@ -50,14 +50,14 @@ function findClearLandmarkAnchor(
       }
     }
     if (ok) {
-      return { x, z, y: s.y, heading };
+      return { x, z, y: s.y - 0.35, heading };
     }
   }
   const fallbackDist = preferredDist + 220;
   return {
     x: s.x + s.rx * sideSign * fallbackDist,
     z: s.z + s.rz * sideSign * fallbackDist,
-    y: s.y,
+    y: s.y - 0.35,
     heading,
   };
 }
@@ -307,7 +307,7 @@ export function buildCircuitLandmarks(
     const towerAnchor = findClearLandmarkAnchor(track, startU + 0.022, -1, 36, 26);
     const tower = new THREE.Group();
     tower.name = 'Landmark_FIATimingTower';
-    tower.position.set(towerAnchor.x, groundY, towerAnchor.z);
+    tower.position.set(towerAnchor.x, towerAnchor.y, towerAnchor.z);
     tower.rotation.y = towerAnchor.heading;
 
     const btTpl = hasGlbModels ? models!.get('banner_tower') : null;
@@ -376,7 +376,7 @@ export function buildCircuitLandmarks(
     const medAnchor = findClearLandmarkAnchor(track, startU - 0.04, 1, 52, 34);
     const medGroup = new THREE.Group();
     medGroup.name = 'Landmark_FIAMedicalHelipad';
-    medGroup.position.set(medAnchor.x, groundY, medAnchor.z);
+    medGroup.position.set(medAnchor.x, medAnchor.y, medAnchor.z);
     medGroup.rotation.y = medAnchor.heading;
 
     const garTpl = hasGlbModels ? models!.get('pit_garage_closed') : null;
@@ -401,6 +401,17 @@ export function buildCircuitLandmarks(
       if (hallClone) {
         hallClone.scale.copy(fitModelScale(garTpl, { width: 16, height: 6.4, depth: 12 }));
         hallClone.position.set(0, 0, -6);
+        hallClone.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (mesh.isMesh && mesh.material instanceof THREE.MeshStandardMaterial) {
+            const lower = (mesh.material.name || '').toLowerCase();
+            if (lower.includes('tankco') || lower.includes('banner')) {
+              mesh.material.map = textures.paddockSponsorBanner ?? textures.sponsorAlbedo;
+              mesh.material.color.setHex(0xffffff);
+              mesh.material.needsUpdate = true;
+            }
+          }
+        });
         medGroup.add(hallClone);
       }
       const ambClone = cloneModelInstance(ambTpl, { castShadow: castShadows, isNight, disposables });
@@ -469,7 +480,7 @@ export function buildCircuitLandmarks(
     const tvAnchor = findClearLandmarkAnchor(track, startU + 0.075, 1, 58, 34);
     const tvGroup = new THREE.Group();
     tvGroup.name = 'Landmark_BroadcastCompound';
-    tvGroup.position.set(tvAnchor.x, groundY, tvAnchor.z);
+    tvGroup.position.set(tvAnchor.x, tvAnchor.y, tvAnchor.z);
     tvGroup.rotation.y = tvAnchor.heading;
 
     const truckTpl = hasGlbModels ? models!.get('paddock_truck') : null;
@@ -628,13 +639,13 @@ export function buildCircuitLandmarks(
     const lakeGeo = new THREE.CircleGeometry(72, 32);
     lakeGeo.rotateX(-Math.PI / 2);
     const lake = new THREE.Mesh(lakeGeo, waterPoolMat);
-    lake.position.set(lakeAnchor.x, groundY + 0.14, lakeAnchor.z);
+    lake.position.set(lakeAnchor.x, lakeAnchor.y + 0.14, lakeAnchor.z);
     heroGroup.add(lake);
 
     // Lakeside Boatshed Pavilion
     const shedAnchor = findClearLandmarkAnchor(track, 0.36, -1, 64, 38);
     const shed = new THREE.Group();
-    shed.position.set(shedAnchor.x, groundY, shedAnchor.z);
+    shed.position.set(shedAnchor.x, shedAnchor.y, shedAnchor.z);
     shed.rotation.y = shedAnchor.heading;
     const shedBodyGeo = new THREE.BoxGeometry(24, 7.5, 14);
     const shedRoofGeo = new THREE.ConeGeometry(16, 4.5, 4);
@@ -649,7 +660,7 @@ export function buildCircuitLandmarks(
     // Melbourne CBD Eureka Gold-Crown Skyscraper Cluster
     const cbdAnchor = findClearLandmarkAnchor(track, 0.16, 1, 145, 76);
     const cbd = new THREE.Group();
-    cbd.position.set(cbdAnchor.x, groundY, cbdAnchor.z);
+    cbd.position.set(cbdAnchor.x, cbdAnchor.y, cbdAnchor.z);
     const eurekaGeo = new THREE.BoxGeometry(22, 118, 22);
     const eureka = new THREE.Mesh(eurekaGeo, glassMat);
     eureka.position.y = 59;
@@ -694,7 +705,7 @@ export function buildCircuitLandmarks(
     // Shanghai Lotus-Petal Main Grandstand Sail Roofs
     const lotusAnchor = findClearLandmarkAnchor(track, 0.94, -1, 66, 40);
     const lotus = new THREE.Group();
-    lotus.position.set(lotusAnchor.x, groundY, lotusAnchor.z);
+    lotus.position.set(lotusAnchor.x, lotusAnchor.y, lotusAnchor.z);
     lotus.rotation.y = lotusAnchor.heading;
     const petalGeo = new THREE.ConeGeometry(14, 18, 6);
     petalGeo.rotateX(Math.PI);
@@ -713,7 +724,7 @@ export function buildCircuitLandmarks(
     addObservationWheel(
       heroGroup,
       wheelAnchor,
-      groundY,
+      wheelAnchor.y,
       29,
       'AnimatedLandmark_SuzukaWheel',
       steelMat,
@@ -727,7 +738,7 @@ export function buildCircuitLandmarks(
     // Motopia Theme Park Twin Coaster Loop Arches
     const coasterAnchor = findClearLandmarkAnchor(track, 0.26, 1, 88, 52);
     const coaster = new THREE.Group();
-    coaster.position.set(coasterAnchor.x, groundY, coasterAnchor.z);
+    coaster.position.set(coasterAnchor.x, coasterAnchor.y, coasterAnchor.z);
     coaster.rotation.y = coasterAnchor.heading;
     const loopGeo = new THREE.TorusGeometry(15, 0.95, 8, 28);
     const l1 = new THREE.Mesh(loopGeo, accentRedMat);
@@ -737,8 +748,8 @@ export function buildCircuitLandmarks(
     coaster.add(l1, l2);
     heroGroup.add(coaster);
 
-    // Architectural Figure-8 Crossover Bridge Piers & Concrete Deck Framing (u ~ 0.84 overpass)
-    const sOver = sampleAt(0.84, track);
+    // Architectural Figure-8 Crossover Bridge Piers & Concrete Deck Framing (u ~ 0.800 overpass crossing above u ~ 0.440 underpass)
+    const sOver = sampleAt(0.800, track);
     const bridgeGrp = new THREE.Group();
     bridgeGrp.position.set(sOver.x, sOver.y, sOver.z);
     bridgeGrp.rotation.y = Math.atan2(sOver.tx, sOver.tz);
@@ -765,7 +776,7 @@ export function buildCircuitLandmarks(
     // Iconic Fluted White Sakhir VIP Tower + Billowing Desert Bedouin Tent Canopies
     const sakhirAnchor = findClearLandmarkAnchor(track, 0.04, 1, 68, 42);
     const sakhir = new THREE.Group();
-    sakhir.position.set(sakhirAnchor.x, groundY, sakhirAnchor.z);
+    sakhir.position.set(sakhirAnchor.x, sakhirAnchor.y, sakhirAnchor.z);
 
     const baseGeo = new THREE.CylinderGeometry(11, 13.5, 10, 16);
     const base = new THREE.Mesh(baseGeo, whiteStuccoMat);
@@ -790,7 +801,7 @@ export function buildCircuitLandmarks(
     // Desert Bedouin Sail Canopies (4 sweeping tents near paddock)
     const sailAnchor = findClearLandmarkAnchor(track, 0.58, -1, 68, 42);
     const sailGroup = new THREE.Group();
-    sailGroup.position.set(sailAnchor.x, groundY, sailAnchor.z);
+    sailGroup.position.set(sailAnchor.x, sailAnchor.y, sailAnchor.z);
     sailGroup.rotation.y = sailAnchor.heading;
     const sailGeo = new THREE.ConeGeometry(13, 14, 5);
     for (let i = -1; i <= 1; i++) {
@@ -804,7 +815,7 @@ export function buildCircuitLandmarks(
     // Red Sea Corniche Glowing LED Lighthouse Tower + Curved Ribbon Media Center
     const lhAnchor = findClearLandmarkAnchor(track, 0.28, -1, 95, 56);
     const lh = new THREE.Group();
-    lh.position.set(lhAnchor.x, groundY, lhAnchor.z);
+    lh.position.set(lhAnchor.x, lhAnchor.y, lhAnchor.z);
     const shaftGeo = new THREE.CylinderGeometry(4.2, 7.8, 86, 16);
     const shaft = new THREE.Mesh(shaftGeo, whiteStuccoMat);
     shaft.position.y = 43;
@@ -825,7 +836,7 @@ export function buildCircuitLandmarks(
     // Curved Wave Media Pavilion
     const waveAnchor = findClearLandmarkAnchor(track, 0.68, 1, 68, 40);
     const wave = new THREE.Group();
-    wave.position.set(waveAnchor.x, groundY, waveAnchor.z);
+    wave.position.set(waveAnchor.x, waveAnchor.y, waveAnchor.z);
     wave.rotation.y = waveAnchor.heading;
     const hallGeo = new THREE.BoxGeometry(20, 12, 68);
     const hall = new THREE.Mesh(hallGeo, glassMat);
@@ -840,7 +851,7 @@ export function buildCircuitLandmarks(
     // Hard Rock Stadium (Massive Open-Air NFL Bowl + 4 Towering Cable-Stay Spires) + Fake Marina Yachts!
     const stadAnchor = findClearLandmarkAnchor(track, 0.42, 1, 125, 76);
     const stad = new THREE.Group();
-    stad.position.set(stadAnchor.x, groundY, stadAnchor.z);
+    stad.position.set(stadAnchor.x, stadAnchor.y, stadAnchor.z);
     stad.rotation.y = stadAnchor.heading;
 
     const bowlGeo = new THREE.CylinderGeometry(58, 52, 26, 24, 1, true);
@@ -870,7 +881,7 @@ export function buildCircuitLandmarks(
     // Iconic Miami Fake Marina Turquoise Lagoon + Dry-Docked Yachts
     const marinaAnchor = findClearLandmarkAnchor(track, 0.24, -1, 66, 42);
     const marina = new THREE.Group();
-    marina.position.set(marinaAnchor.x, groundY, marinaAnchor.z);
+    marina.position.set(marinaAnchor.x, marinaAnchor.y, marinaAnchor.z);
     marina.rotation.y = marinaAnchor.heading;
     const poolGeo = new THREE.BoxGeometry(36, 0.3, 62);
     const pool = new THREE.Mesh(poolGeo, waterPoolMat);
@@ -895,7 +906,7 @@ export function buildCircuitLandmarks(
     // Iconic Montreal Biosphere Geodesic Steel Lattice Dome + Olympic Rowing Basin + Wall of Champions Arch
     const bioAnchor = findClearLandmarkAnchor(track, 0.38, -1, 118, 68);
     const bio = new THREE.Group();
-    bio.position.set(bioAnchor.x, groundY, bioAnchor.z);
+    bio.position.set(bioAnchor.x, bioAnchor.y, bioAnchor.z);
     const domeGeo = new THREE.IcosahedronGeometry(34, 2);
     const wireMat = new THREE.MeshStandardMaterial({
       color: 0xdbeafe,
@@ -915,7 +926,7 @@ export function buildCircuitLandmarks(
     const basinAnchor = findClearLandmarkAnchor(track, 0.65, 1, 95, 58);
     const basinGeo = new THREE.BoxGeometry(48, 0.25, 220);
     const basin = new THREE.Mesh(basinGeo, waterPoolMat);
-    basin.position.set(basinAnchor.x, groundY + 0.16, basinAnchor.z);
+    basin.position.set(basinAnchor.x, basinAnchor.y + 0.16, basinAnchor.z);
     basin.rotation.y = basinAnchor.heading;
     heroGroup.add(basin);
     disposables.push(domeGeo, wireMat, innerCoreGeo, basinGeo);
@@ -962,7 +973,7 @@ export function buildCircuitLandmarks(
     // Monte Carlo Casino Beaux-Arts Palace with Twin Verdigris Copper Domes
     const casAnchor = findClearLandmarkAnchor(track, 0.28, -1, 56, 36);
     const casino = new THREE.Group();
-    casino.position.set(casAnchor.x, groundY, casAnchor.z);
+    casino.position.set(casAnchor.x, casAnchor.y, casAnchor.z);
     casino.rotation.y = casAnchor.heading;
     const mainHallGeo = new THREE.BoxGeometry(36, 16, 24);
     const mainHall = new THREE.Mesh(mainHallGeo, warmStoneMat);
@@ -993,7 +1004,7 @@ export function buildCircuitLandmarks(
     // Iconic Catalunya Multi-Tiered Scoring Tower + Mediterranean Paddock Villas
     const scAnchor = findClearLandmarkAnchor(track, 0.08, 1, 54, 34);
     const tower = new THREE.Group();
-    tower.position.set(scAnchor.x, groundY, scAnchor.z);
+    tower.position.set(scAnchor.x, scAnchor.y, scAnchor.z);
     const stemGeo = new THREE.CylinderGeometry(2.6, 3.8, 38, 12);
     const tierGeo = new THREE.BoxGeometry(10, 4.2, 6);
     const stem = new THREE.Mesh(stemGeo, whiteStuccoMat);
@@ -1011,7 +1022,7 @@ export function buildCircuitLandmarks(
     const villaGeo = new THREE.BoxGeometry(44, 11, 18);
     const roofGeo = new THREE.BoxGeometry(48, 1.4, 22);
     const villa = new THREE.Group();
-    villa.position.set(villaAnchor.x, groundY, villaAnchor.z);
+    villa.position.set(villaAnchor.x, villaAnchor.y, villaAnchor.z);
     villa.rotation.y = villaAnchor.heading;
     const vb = new THREE.Mesh(villaGeo, warmStoneMat);
     vb.position.y = 5.5;
@@ -1024,7 +1035,7 @@ export function buildCircuitLandmarks(
     // Monumental Charging Red Bull Sculpture on Concrete Plinth + Voestalpine Sweeping Wing Overpass + Alpine Chalets
     const bullAnchor = findClearLandmarkAnchor(track, 0.45, 1, 74, 46);
     const bull = new THREE.Group();
-    bull.position.set(bullAnchor.x, groundY, bullAnchor.z);
+    bull.position.set(bullAnchor.x, bullAnchor.y, bullAnchor.z);
     bull.rotation.y = bullAnchor.heading;
     const plinthGeo = new THREE.BoxGeometry(24, 3.2, 12);
     const plinth = new THREE.Mesh(plinthGeo, concreteMat);
@@ -1083,7 +1094,7 @@ export function buildCircuitLandmarks(
     // Iconic Jagged Silverstone Wing Pit Complex + British Airfield Hangars & BRDC Clubhouse
     const wingAnchor = findClearLandmarkAnchor(track, 0.04, 1, 56, 36);
     const wing = new THREE.Group();
-    wing.position.set(wingAnchor.x, groundY, wingAnchor.z);
+    wing.position.set(wingAnchor.x, wingAnchor.y, wingAnchor.z);
     wing.rotation.y = wingAnchor.heading;
 
     const baseGeo = new THREE.BoxGeometry(18, 12, 86);
@@ -1103,7 +1114,7 @@ export function buildCircuitLandmarks(
     // Classic RAF Silverstone Curved Airfield Hangars along Hangar Straight
     const hangAnchor = findClearLandmarkAnchor(track, 0.62, -1, 74, 44);
     const hangGroup = new THREE.Group();
-    hangGroup.position.set(hangAnchor.x, groundY, hangAnchor.z);
+    hangGroup.position.set(hangAnchor.x, hangAnchor.y, hangAnchor.z);
     hangGroup.rotation.y = hangAnchor.heading;
     const archHGeo = new THREE.CylinderGeometry(14, 14, 34, 16, 1, false, 0, Math.PI);
     archHGeo.rotateZ(Math.PI / 2);
@@ -1119,7 +1130,7 @@ export function buildCircuitLandmarks(
     // Iconic Eau Rouge / Raidillon Red-Roofed Ardennes Chalets + Towering Belgian Broadcast Tower
     const chaletAnchor = findClearLandmarkAnchor(track, 0.14, -1, 56, 36);
     const chalets = new THREE.Group();
-    chalets.position.set(chaletAnchor.x, groundY, chaletAnchor.z);
+    chalets.position.set(chaletAnchor.x, chaletAnchor.y, chaletAnchor.z);
     chalets.rotation.y = chaletAnchor.heading;
     const cWallGeo = new THREE.BoxGeometry(24, 9.5, 16);
     const cRoofGeo = new THREE.ConeGeometry(17.5, 6.5, 4);
@@ -1136,7 +1147,7 @@ export function buildCircuitLandmarks(
     // Towering Spa-Francorchamps Red-and-White Steel Radio/Timing Tower
     const tAnchor = findClearLandmarkAnchor(track, 0.06, 1, 74, 42);
     const spaTower = new THREE.Group();
-    spaTower.position.set(tAnchor.x, groundY, tAnchor.z);
+    spaTower.position.set(tAnchor.x, tAnchor.y, tAnchor.z);
     const mastGeo = new THREE.CylinderGeometry(2.2, 4.4, 54, 8);
     const mast = new THREE.Mesh(mastGeo, accentRedMat);
     mast.position.y = 27;
@@ -1150,7 +1161,7 @@ export function buildCircuitLandmarks(
     // Curved White Paddock Pavilion Arch + Budapest Bowl Watchtower
     const archAnchor = findClearLandmarkAnchor(track, 0.06, 1, 58, 36);
     const archGrp = new THREE.Group();
-    archGrp.position.set(archAnchor.x, groundY, archAnchor.z);
+    archGrp.position.set(archAnchor.x, archAnchor.y, archAnchor.z);
     archGrp.rotation.y = archAnchor.heading;
     const hallGeo = new THREE.BoxGeometry(22, 10, 62);
     const hall = new THREE.Mesh(hallGeo, whiteStuccoMat);
@@ -1169,7 +1180,7 @@ export function buildCircuitLandmarks(
     // Classic Dutch Coastal Windmill with Animated Sails + North Sea Dune Beach Pavilions
     const millAnchor = findClearLandmarkAnchor(track, 0.34, -1, 78, 46);
     const mill = new THREE.Group();
-    mill.position.set(millAnchor.x, groundY, millAnchor.z);
+    mill.position.set(millAnchor.x, millAnchor.y, millAnchor.z);
     mill.rotation.y = millAnchor.heading + 0.5;
     const bodyGeo = new THREE.CylinderGeometry(4.2, 7.6, 26, 10);
     const body = new THREE.Mesh(bodyGeo, warmStoneMat);
@@ -1197,7 +1208,7 @@ export function buildCircuitLandmarks(
     const fanAnchor = findClearLandmarkAnchor(track, 0.72, 1, 62, 38);
     const pavGeo = new THREE.BoxGeometry(20, 10, 56);
     const pav = new THREE.Mesh(pavGeo, orangeMat);
-    pav.position.set(fanAnchor.x, groundY + 5, fanAnchor.z);
+    pav.position.set(fanAnchor.x, fanAnchor.y + 5, fanAnchor.z);
     pav.rotation.y = fanAnchor.heading;
     heroGroup.add(pav);
     disposables.push(bodyGeo, capGeo, bladeGeo, orangeMat, pavGeo);
@@ -1223,7 +1234,7 @@ export function buildCircuitLandmarks(
     // Royal Villa di Monza Neoclassical Park Pavilion
     const villaAnchor = findClearLandmarkAnchor(track, 0.68, -1, 78, 46);
     const villa = new THREE.Group();
-    villa.position.set(villaAnchor.x, groundY, villaAnchor.z);
+    villa.position.set(villaAnchor.x, villaAnchor.y, villaAnchor.z);
     villa.rotation.y = villaAnchor.heading;
     const vBodyGeo = new THREE.BoxGeometry(46, 13, 20);
     const vBody = new THREE.Mesh(vBodyGeo, warmStoneMat);
@@ -1244,7 +1255,7 @@ export function buildCircuitLandmarks(
     // 2026 Circuito IFEMA Madrid Glass Exhibition Halls + Cuatro Torres Skyline Quartet
     const ifemaAnchor = findClearLandmarkAnchor(track, 0.14, 1, 72, 46);
     const ifema = new THREE.Group();
-    ifema.position.set(ifemaAnchor.x, groundY, ifemaAnchor.z);
+    ifema.position.set(ifemaAnchor.x, ifemaAnchor.y, ifemaAnchor.z);
     ifema.rotation.y = ifemaAnchor.heading;
     const hallGeo = new THREE.BoxGeometry(34, 15, 76);
     const hall = new THREE.Mesh(hallGeo, glassMat);
@@ -1258,7 +1269,7 @@ export function buildCircuitLandmarks(
     // Madrid Cuatro Torres Business Area 4 Iconic Skyscrapers
     const ctAnchor = findClearLandmarkAnchor(track, 0.62, -1, 148, 76);
     const ct = new THREE.Group();
-    ct.position.set(ctAnchor.x, groundY, ctAnchor.z);
+    ct.position.set(ctAnchor.x, ctAnchor.y, ctAnchor.z);
     ct.rotation.y = ctAnchor.heading;
     const tGeo = new THREE.BoxGeometry(16, 1, 16);
     [98, 114, 108, 92].forEach((h, idx) => {
@@ -1273,7 +1284,7 @@ export function buildCircuitLandmarks(
     // Iconic Baku Flame Towers (3 Sweeping Curved LED Glass Towers) + Medieval Icherisheher Fortress & Maiden Tower!
     const flameAnchor = findClearLandmarkAnchor(track, 0.42, -1, 138, 74);
     const flames = new THREE.Group();
-    flames.position.set(flameAnchor.x, groundY, flameAnchor.z);
+    flames.position.set(flameAnchor.x, flameAnchor.y, flameAnchor.z);
     flames.rotation.y = flameAnchor.heading;
     const flameGeo = new THREE.ConeGeometry(13, 98, 6);
     const flameMat = new THREE.MeshStandardMaterial({
@@ -1303,7 +1314,7 @@ export function buildCircuitLandmarks(
     // Medieval Icherisheher Old City Stone Fortress Wall + Iconic Maiden Tower Cylinder
     const castleAnchor = findClearLandmarkAnchor(track, 0.24, 1, 46, 30);
     const castle = new THREE.Group();
-    castle.position.set(castleAnchor.x, groundY, castleAnchor.z);
+    castle.position.set(castleAnchor.x, castleAnchor.y, castleAnchor.z);
     castle.rotation.y = castleAnchor.heading;
     const fortWallGeo = new THREE.BoxGeometry(6, 12, 54);
     const fortWall = new THREE.Mesh(fortWallGeo, warmStoneMat);
@@ -1318,7 +1329,7 @@ export function buildCircuitLandmarks(
     // Iconic Marina Bay Sands 3-Tower Hotel + Cantilevered SkyPark + Animated Singapore Flyer + ArtScience Lotus!
     const mbsAnchor = findClearLandmarkAnchor(track, 0.34, 1, 130, 72);
     const mbs = new THREE.Group();
-    mbs.position.set(mbsAnchor.x, groundY, mbsAnchor.z);
+    mbs.position.set(mbsAnchor.x, mbsAnchor.y, mbsAnchor.z);
     mbs.rotation.y = mbsAnchor.heading;
 
     const towerGeo = new THREE.BoxGeometry(16, 82, 22);
@@ -1358,7 +1369,7 @@ export function buildCircuitLandmarks(
     addObservationWheel(
       heroGroup,
       flyerAnchor,
-      groundY,
+      flyerAnchor.y,
       36,
       'AnimatedLandmark_SingaporeFlyer',
       steelMat,
@@ -1373,7 +1384,7 @@ export function buildCircuitLandmarks(
     // Iconic 77m COTA Red-and-White Observation Tower + Germania Amphitheater Stage Sail
     const cotaAnchor = findClearLandmarkAnchor(track, 0.42, 1, 82, 50);
     const obs = new THREE.Group();
-    obs.position.set(cotaAnchor.x, groundY, cotaAnchor.z);
+    obs.position.set(cotaAnchor.x, cotaAnchor.y, cotaAnchor.z);
 
     const shaftGeo = new THREE.CylinderGeometry(2.8, 4.4, 62, 12);
     const shaft = new THREE.Mesh(shaftGeo, concreteMat);
@@ -1396,7 +1407,7 @@ export function buildCircuitLandmarks(
     const ampAnchor = findClearLandmarkAnchor(track, 0.56, -1, 72, 44);
     const sailGeo = new THREE.ConeGeometry(22, 14, 6);
     const sail = new THREE.Mesh(sailGeo, whiteStuccoMat);
-    sail.position.set(ampAnchor.x, groundY + 12, ampAnchor.z);
+    sail.position.set(ampAnchor.x, ampAnchor.y + 12, ampAnchor.z);
     sail.scale.set(1.4, 0.65, 1.0);
     heroGroup.add(sail);
     disposables.push(shaftGeo, deckGeo, finGeo, sailGeo);
@@ -1426,7 +1437,7 @@ export function buildCircuitLandmarks(
     // São Paulo Dense Terraced High-Rise Backdrop + Interlagos Curved White Control Tower & Green/Yellow Canopies
     const spAnchor = findClearLandmarkAnchor(track, 0.25, -1, 128, 72);
     const skyline = new THREE.Group();
-    skyline.position.set(spAnchor.x, groundY, spAnchor.z);
+    skyline.position.set(spAnchor.x, spAnchor.y, spAnchor.z);
     skyline.rotation.y = spAnchor.heading;
     const bGeo = new THREE.BoxGeometry(18, 1, 18);
     const heights = [48, 66, 54, 78, 60, 44];
@@ -1444,7 +1455,7 @@ export function buildCircuitLandmarks(
     const pavGeo = new THREE.BoxGeometry(20, 9, 52);
     const roofGeo = new THREE.BoxGeometry(24, 1.4, 56);
     const br = new THREE.Group();
-    br.position.set(brAnchor.x, groundY, brAnchor.z);
+    br.position.set(brAnchor.x, brAnchor.y, brAnchor.z);
     br.rotation.y = brAnchor.heading;
     const p1 = new THREE.Mesh(pavGeo, brGreenMat);
     p1.position.y = 4.5;
@@ -1457,7 +1468,7 @@ export function buildCircuitLandmarks(
     // Animated Illuminated Las Vegas Sphere + Paris Las Vegas Eiffel Tower + High Roller Wheel!
     const spAnchor = findClearLandmarkAnchor(track, 0.28, -1, 115, 65);
     const sphereGroup = new THREE.Group();
-    sphereGroup.position.set(spAnchor.x, groundY, spAnchor.z);
+    sphereGroup.position.set(spAnchor.x, spAnchor.y, spAnchor.z);
 
     const domeGeo = new THREE.SphereGeometry(38, 28, 20, 0, Math.PI * 2, 0, Math.PI * 0.68);
     const domeMat = new THREE.MeshStandardMaterial({
@@ -1506,7 +1517,7 @@ export function buildCircuitLandmarks(
     // Paris Las Vegas Illuminated Eiffel Tower Replica along the Strip
     const eifAnchor = findClearLandmarkAnchor(track, 0.64, 1, 95, 54);
     const eiffel = new THREE.Group();
-    eiffel.position.set(eifAnchor.x, groundY, eifAnchor.z);
+    eiffel.position.set(eifAnchor.x, eifAnchor.y, eifAnchor.z);
     const eifMat = new THREE.MeshStandardMaterial({
       color: 0x785d3c,
       emissive: new THREE.Color(0xf59e0b),
@@ -1538,7 +1549,7 @@ export function buildCircuitLandmarks(
     addObservationWheel(
       heroGroup,
       hrAnchor,
-      groundY,
+      hrAnchor.y,
       32,
       'AnimatedLandmark_VegasWheel',
       steelMat,
@@ -1563,7 +1574,7 @@ export function buildCircuitLandmarks(
     // Lusail Iconic Twin Curved Crescent Katara Towers (Giant Glowing Scimitar Arch Hotel!)
     const katAnchor = findClearLandmarkAnchor(track, 0.36, 1, 132, 74);
     const katara = new THREE.Group();
-    katara.position.set(katAnchor.x, groundY, katAnchor.z);
+    katara.position.set(katAnchor.x, katAnchor.y, katAnchor.z);
     katara.rotation.y = katAnchor.heading;
 
     const crescentGeo = new THREE.TorusGeometry(42, 7.5, 10, 28, Math.PI * 0.85);
@@ -1617,7 +1628,7 @@ export function buildCircuitLandmarks(
     // Ferrari World Iconic Giant Crimson Tri-Lobe Sculpted Roof Pavilion
     const fwAnchor = findClearLandmarkAnchor(track, 0.24, -1, 138, 76);
     const fw = new THREE.Group();
-    fw.position.set(fwAnchor.x, groundY, fwAnchor.z);
+    fw.position.set(fwAnchor.x, fwAnchor.y, fwAnchor.z);
     const fwRoofGeo = new THREE.ConeGeometry(54, 16, 3);
     const fwRoof = new THREE.Mesh(fwRoofGeo, accentRedMat);
     fwRoof.position.y = 13;
@@ -1634,7 +1645,7 @@ export function buildCircuitLandmarks(
     // Iconic Sepang Sweeping Hibiscus-Petal Double-Cantilever Main Roof + Distant Petronas Twin Towers Skyline!
     const sepAnchor = findClearLandmarkAnchor(track, 0.04, 1, 62, 38);
     const sep = new THREE.Group();
-    sep.position.set(sepAnchor.x, groundY, sepAnchor.z);
+    sep.position.set(sepAnchor.x, sepAnchor.y, sepAnchor.z);
     sep.rotation.y = sepAnchor.heading;
     const petalGeo = new THREE.ConeGeometry(16, 9, 5);
     petalGeo.rotateX(Math.PI);
@@ -1652,7 +1663,7 @@ export function buildCircuitLandmarks(
     // Kuala Lumpur Petronas Twin Towers with Iconic Skybridge & Dual Spires
     const klAnchor = findClearLandmarkAnchor(track, 0.48, -1, 165, 82);
     const kl = new THREE.Group();
-    kl.position.set(klAnchor.x, groundY, klAnchor.z);
+    kl.position.set(klAnchor.x, klAnchor.y, klAnchor.z);
     const pTowerGeo = new THREE.CylinderGeometry(7.2, 9.6, 118, 12);
     const spireGeo = new THREE.ConeGeometry(2.4, 24, 8);
     const bridgeGeo = new THREE.BoxGeometry(24, 3.8, 4.5);
@@ -1673,7 +1684,7 @@ export function buildCircuitLandmarks(
     // Fallback VIP Hospitality Pavilion if an unknown custom track slug is ever added
     const pavAnchor = findClearLandmarkAnchor(track, 0.055, 1, 52, 34);
     const pav = new THREE.Group();
-    pav.position.set(pavAnchor.x, groundY, pavAnchor.z);
+    pav.position.set(pavAnchor.x, pavAnchor.y, pavAnchor.z);
     pav.rotation.y = pavAnchor.heading;
     const hallGeo = new THREE.BoxGeometry(15, 9.5, 44);
     const hall = new THREE.Mesh(hallGeo, concreteMat);
